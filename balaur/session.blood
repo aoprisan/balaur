@@ -1,0 +1,360 @@
+/// A session with a server (Part 4, 5.7) over a connection of its own. Browsing is in
+/// `browse.blood`, reading and writing in `attributes.blood`.
+///
+/// Every function sends its request and waits for the answer. Nothing runs in the background: a
+/// caller with nothing else to do has to call `Session.poll`, or the server ends the session.
+namespace balaur
+
+@derive(Eq, Show)
+pub enum ClientError {
+    /// The request couldn't be sent or got no answer. After most of these the connection is closed.
+    Channel(ChannelError)
+    /// The server refused the whole request; `service_result` says why. A bad StatusCode for one
+    /// item isn't an error: it's in the results.
+    Fault(balaur.ua.ResponseHeader)
+    Decode(DecodeError)
+    /// The response can be decoded but breaks the rules, for example with too few results.
+    BadResponse
+    /// The server has no endpoint for this channel that accepts this kind of login.
+    LoginNotOffered
+    /// The server asks for the password in clear text on a channel without encryption. The password
+    /// was not sent.
+    PasswordNotEncrypted
+    /// The server asks for an encrypted password, which isn't implemented yet. It was not sent.
+    PasswordEncryptionUnsupported
+}
+
+/// Never shown. The caller's copy stays the caller's to wipe.
+pub struct Password { priv bytes: std.bytes.Bytes }
+
+pub fn Password.new(utf8: [u8]) -> Password {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(utf8)
+    Password { bytes }
+}
+
+/// Overwrites the password. It's empty afterwards.
+pub fn Password.wipe(mut p: Password) { p.bytes.zeroize() }
+
+impl std.Show for Password {
+    fn show(_x: Password, mut s: str) { s.push("<redacted>") }
+}
+
+/// Who the user is.
+@derive(Show)
+pub enum Identity {
+    Anonymous
+    /// Refused for now: see `ClientError.PasswordNotEncrypted` and `PasswordEncryptionUnsupported`.
+    UserName { name: str, password: Password }
+}
+
+@derive(Eq, Show)
+pub struct SessionConfig {
+    pub channel: ChannelConfig = ChannelConfig {}
+    /// Should be unique to each installation of the program.
+    pub application_uri: str = "urn:balaur:client"
+    pub application_name: str = "balaur"
+    pub product_uri: Option<str> = .None
+    /// Without one, the server makes up a name.
+    pub session_name: Option<str> = .None
+    /// Languages for texts from the server, best first, such as "de-AT".
+    pub locales: Vec<str> = []
+    /// How long the server should keep an idle session. It may decide otherwise.
+    pub session_timeout_ms: u32 = 60_000
+    /// How long to wait for each answer.
+    pub request_timeout_ms: u32 = 10_000
+    /// Most items in one request, if the server doesn't set a lower limit; 0 for no limit.
+    pub max_items: u32 = 1000
+}
+
+/// Most items that the server takes in one request; 0 where it gives no limit.
+@derive(Copy, Eq, Show)
+pub struct OperationLimits {
+    pub read: u32 = 0
+    pub write: u32 = 0
+    /// For Browse and BrowseNext.
+    pub browse: u32 = 0
+    pub translate: u32 = 0
+    /// Continuation points of Browse that the session can have open.
+    pub continuation_points: u32 = 0
+}
+
+pub linear struct Session {
+    priv connection: Connection
+    priv config: SessionConfig
+    priv token: NodeId
+    priv id: NodeId
+    priv timeout_ms: f64
+    /// From CreateSession; 0 for no limit.
+    priv max_request: u32
+    priv last_handle: u32
+    /// When the last request was sent.
+    priv last_request: u64
+    priv limits: OperationLimits
+    /// Requests whose answers nobody needs.
+    priv loose: Vec<Ticket>
+}
+
+priv const TCP_BINARY: str = "http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary"
+
+/// Asks a server for its endpoints, on a connection without a session.
+pub fn get_endpoints(url: str, config: SessionConfig) -> Vec<balaur.ua.EndpointDescription>
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let s = unopened(url, config)?
+    let answer: Result<balaur.ua.GetEndpointsResponse, ClientError> =
+        try exchange(mut s, balaur.ua.GetEndpointsRequest { endpoint_url: .Some(s.connection.channel.url.clone()) })
+    drop_session(move s)
+    match answer {
+        .Ok(a) => a.endpoints ?? []
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// Connects, creates a session, logs in and reads the server's limits.
+pub fn Session.open(url: str, identity: Identity, config: SessionConfig) -> Session
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let s = unopened(url, config)?
+    match (try establish(mut s, identity)) {
+        .Ok(_) => s
+        .Err(e) => {
+            let error = e.clone()
+            if !s.token.is_null() { send_loose(mut s, balaur.ua.CloseSessionRequest { delete_subscriptions: true }) }
+            drop_session(move s)
+            fail error
+        }
+    }
+}
+
+/// Ends the session and the connection. The session's subscriptions go with it only if
+/// `delete_subscriptions`. This side is closed whatever happens; the result says whether the server
+/// confirmed it.
+pub fn Session.close(move s: Session, delete_subscriptions: bool = true) -> Result<(), ClientError> needs { Link, std.sys.Clock } {
+    let answer: Result<balaur.ua.CloseSessionResponse, ClientError> =
+        try exchange(mut s, balaur.ua.CloseSessionRequest { delete_subscriptions })
+    drop_session(move s)
+    match answer {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// The server's name for the session, as in its diagnostics and audit log. It isn't a secret.
+pub fn Session.id(s: Session) -> NodeId { s.id.clone() }
+
+/// How long the server keeps the session without a request.
+pub fn Session.timeout_ms(s: Session) -> f64 { s.timeout_ms }
+
+pub fn Session.limits(s: Session) -> OperationLimits { s.limits }
+
+/// Keeps the channel and the session alive for `ms`.
+pub fn Session.poll(mut s: Session, ms: u32) needs { Link, std.sys.Clock } fails { ClientError } {
+    let until = after_ms(std.sys.Clock.now(), ms)
+    while true {
+        tidy(mut s)
+        let now = std.sys.Clock.now()
+        let due = std.u64.saturating_add(s.last_request, keep_alive_ns(s.timeout_ms))
+        if now >= due {
+            let state = balaur.ua.ReadValueId {
+                node_id: NodeId.numeric(0, balaur.ids.SERVER_SERVER_STATUS_STATE), attribute_id: balaur.ids.ATTRIBUTE_VALUE,
+            }
+            let _answer: balaur.ua.ReadResponse =
+                exchange(mut s, balaur.ua.ReadRequest { timestamps_to_return: .Neither, nodes_to_read: .Some([state]) })?
+            continue
+        }
+        if now >= until { return }
+        let wait_ns = std.num.min<u64>(until, due) - now
+        // Rounded up, so that a rest below 1 ms can't make this spin.
+        s.connection.poll(((wait_ns + 999_999) / 1_000_000).to_u32()) catch { e => fail .Channel(e) }
+    }
+}
+
+/// Half the session's timeout, between 100 ms and an hour.
+priv fn keep_alive_ns(timeout_ms: f64) -> u64 {
+    let half = timeout_ms / 2.0
+    let ms: u64 = if half < 100.0 { 100 } else if half > 3_600_000.0 { 3_600_000 } else { half.to_u64() }
+    ms * 1_000_000
+}
+
+priv fn unopened(url: str, config: SessionConfig) -> Session needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let connection = Connection.open(url, config.channel) catch { e => fail .Channel(e) }
+    Session {
+        connection: move connection,
+        config: config.clone(),
+        token: NodeId {},
+        id: NodeId {},
+        timeout_ms: 0.0,
+        max_request: 0,
+        last_handle: 0,
+        last_request: 0,
+        limits: OperationLimits {},
+        loose: [],
+    }
+}
+
+priv fn drop_session(move s: Session) needs { Link, std.sys.Clock } {
+    let Session { connection, .. } = move s
+    connection.close()
+}
+
+priv fn establish(mut s: Session, identity: Identity) needs { Link, std.sys.Clock } fails { ClientError } {
+    // Without security there is nothing to sign, so no nonce and no certificate.
+    let created: balaur.ua.CreateSessionResponse = exchange(mut s, balaur.ua.CreateSessionRequest {
+        client_description: balaur.ua.ApplicationDescription {
+            application_uri: .Some(s.config.application_uri.clone()),
+            product_uri: s.config.product_uri.clone(),
+            application_name: LocalizedText.new(s.config.application_name),
+            application_type: .Client,
+        },
+        endpoint_url: .Some(s.connection.channel.url.clone()),
+        session_name: s.config.session_name.clone(),
+        requested_session_timeout: s.config.session_timeout_ms.to_f64(),
+        max_response_message_size: s.config.channel.limits.max_message.to_u32(),
+    })?
+    if created.authentication_token.is_null() { fail .BadResponse }
+    s.token = created.authentication_token.clone()
+    s.id = created.session_id.clone()
+    s.max_request = created.max_request_message_size
+    let timeout = created.revised_session_timeout
+    if !timeout.is_finite() || timeout <= 0.0 { fail .BadResponse }
+    s.timeout_ms = timeout
+
+    let token = identity_token(identity, s.config.channel.policy, created.server_endpoints ?? [], s.config.channel.limits)?
+    let locales: Vec<Option<str>> = []
+    for l in s.config.locales { locales.push(.Some(l.clone())) }
+    let _activated: balaur.ua.ActivateSessionResponse = exchange(mut s, balaur.ua.ActivateSessionRequest {
+        locale_ids: .Some(locales),
+        user_identity_token: token,
+    })?
+    s.limits = read_limits(mut s)?
+}
+
+/// The login for ActivateSession, by the rules of Part 4, 7.40.
+priv fn identity_token(
+    identity: Identity, channel: SecurityPolicy, endpoints: [balaur.ua.EndpointDescription], limits: Limits
+) -> ExtensionObject fails { ClientError } {
+    let wanted: balaur.ua.UserTokenType = match identity { .Anonymous => .Anonymous, .UserName { .. } => .UserName }
+    let policy = offered_policy(wanted, channel, endpoints) ?? { fail .LoginNotOffered }
+    match identity {
+        .Anonymous => {
+            let token = balaur.ua.AnonymousIdentityToken { policy_id: policy.policy_id.clone() }
+            ExtensionObject.from(token, limits) catch { e => fail .Channel(.Encode(e)) }
+        }
+        .UserName { .. } => {
+            // Table 189: without a policy of its own, the login uses the channel's.
+            let own = policy.security_policy_uri ?? ""
+            let uri = if own.is_empty() { channel.uri() } else { own }
+            if uri == SecurityPolicy.None.uri() { fail .PasswordNotEncrypted }
+            fail .PasswordEncryptionUnsupported
+        }
+    }
+}
+
+/// The first login of the kind `wanted` on an endpoint like the one in use.
+priv fn offered_policy(
+    wanted: balaur.ua.UserTokenType, channel: SecurityPolicy, endpoints: [balaur.ua.EndpointDescription]
+) -> Option<balaur.ua.UserTokenPolicy> {
+    for e in endpoints {
+        let transport = e.transport_profile_uri ?? ""
+        if !transport.is_empty() && transport != TCP_BINARY { continue }
+        // The channel supports no other mode yet.
+        if e.security_mode != .None || (e.security_policy_uri ?? "") != channel.uri() { continue }
+        for p in e.user_identity_tokens ?? [] {
+            if p.token_type == wanted { return .Some(p.clone()) }
+        }
+    }
+    .None
+}
+
+/// Servers don't have to give these limits, so a refusal means that there are none.
+priv fn read_limits(mut s: Session) -> OperationLimits needs { Link, std.sys.Clock } fails { ClientError } {
+    let ids = [
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_READ,
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_WRITE,
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_BROWSE,
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_TRANSLATE_BROWSE_PATHS_TO_NODE_IDS,
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_BROWSE_CONTINUATION_POINTS,
+    ]
+    let nodes: Vec<balaur.ua.ReadValueId> = []
+    for id in ids { nodes.push(value_of(NodeId.numeric(0, id))) }
+    let found: Vec<u32> = []
+    match (try s.read(nodes)) {
+        .Ok(values) => for v in values { found.push(limit_in(v)) }
+        .Err(.Fault(h)) => if h.service_result.base() == balaur.status.BAD_TOO_MANY_OPERATIONS {
+            // Even five are too many for this server.
+            for n in nodes {
+                match (try s.read([n.clone()])) {
+                    .Ok(values) => found.push(limit_in(values[0]))
+                    .Err(.Fault(_)) => found.push(0)
+                    .Err(e) => fail e.clone()
+                }
+            }
+        }
+        .Err(e) => fail e.clone()
+    }
+    if found.len() < 5 { return OperationLimits {} }
+    OperationLimits { read: found[0], write: found[1], browse: found[2], translate: found[3], continuation_points: found[4] }
+}
+
+priv fn limit_in(v: DataValue) -> u32 {
+    if !v.status.is_good() { return 0 }
+    match v.value {
+        .UInt32(n) => n
+        .UInt16(n) => n.to_u32()
+        _ => 0
+    }
+}
+
+/// How many items go into one request.
+priv fn batch_size(s: Session, server_limit: u32) -> u64 {
+    let own = s.config.max_items
+    let n = if own == 0 { server_limit } else if server_limit == 0 { own } else { std.num.min<u32>(own, server_limit) }
+    if n == 0 { std.u32.MAX.to_u64() } else { n.to_u64() }
+}
+
+/// Encodes and sends a request with a header of its own.
+priv fn send<Q: Codec + Structure + Request>(mut s: Session, move request: Q) -> Ticket
+    needs { Link, std.sys.Clock } fails { ClientError } {
+    s.last_handle = std.u32.wrapping_add(s.last_handle, 1)
+    let q = request
+    Request.set_header(mut q, balaur.ua.RequestHeader {
+        authentication_token: s.token.clone(),
+        timestamp: DateTime.from_timestamp(std.sys.Clock.wall()),
+        request_handle: s.last_handle,
+        timeout_hint: s.config.request_timeout_ms,
+    })
+    let body = encode_message(q, s.config.channel.limits) catch { e => fail .Channel(.Encode(e)) }
+    if s.max_request != 0 && body.len() > s.max_request.to_u64() { fail .Channel(.RequestTooLarge) }
+    s.last_request = std.sys.Clock.now()
+    s.connection.request(body, s.config.request_timeout_ms)
+}
+
+/// Sends a request and waits for its answer.
+priv fn exchange<Q: Codec + Structure + Request, A: Codec + Structure + Response>(mut s: Session, move request: Q) -> A
+    needs { Link, std.sys.Clock } fails { ClientError } {
+    tidy(mut s)
+    let ticket = send(mut s, move request)?
+    let body = s.connection.wait(ticket) catch { e => fail .Channel(e) }
+    decode_response<A>(body, s.config.channel.limits) catch {
+        ResponseError.Fault(h) => fail .Fault(h)
+        ResponseError.Decode(e) => fail .Decode(e)
+    }
+}
+
+/// Sends a request whose answer doesn't matter.
+priv fn send_loose<Q: Codec + Structure + Request>(mut s: Session, move request: Q) needs { Link, std.sys.Clock } {
+    // One that can't be sent has nobody to tell: its caller has already failed or is leaving.
+    if (try send(mut s, move request)) is .Ok(ticket) { s.loose.push(ticket) }
+}
+
+/// Drops the answers that don't matter, and frees what late ones hold in the server.
+priv fn tidy(mut s: Session) needs { Link, std.sys.Clock } {
+    let open: Vec<Ticket> = []
+    for t in s.loose.clone() {
+        if s.connection.take(t) is .None { open.push(t) }
+    }
+    s.loose = open
+    while s.connection.take_late() is .Some((_, body)) {
+        let held = points_in_late(body, s.config.channel.limits)
+        release(mut s, held)
+    }
+}

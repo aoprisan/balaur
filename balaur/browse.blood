@@ -1,0 +1,225 @@
+/// Browse, BrowseNext and TranslateBrowsePathsToNodeIds (Part 4, 5.9.2 to 5.9.4).
+///
+/// A continuation point takes a place in the server, of which it may have only one. None is ever
+/// handed to the caller: each is used up or released here, also after a failure.
+namespace balaur
+
+/// Every field of a ReferenceDescription.
+priv const ALL_FIELDS: u32 = 0x3f
+
+/// Asks for everything below a node in the hierarchy.
+pub fn children_of(node: NodeId) -> balaur.ua.BrowseDescription {
+    balaur.ua.BrowseDescription {
+        node_id: node.clone(),
+        browse_direction: .Forward,
+        reference_type_id: NodeId.numeric(0, balaur.ids.HIERARCHICAL_REFERENCES),
+        include_subtypes: true,
+        // An unset mask would give references without names.
+        result_mask: ALL_FIELDS,
+    }
+}
+
+@derive(Eq, Show)
+pub struct BrowseOptions {
+    /// Null for the whole address space.
+    pub view: balaur.ua.ViewDescription = balaur.ua.ViewDescription {}
+    /// Most references for one node in one response; 0 leaves it to the server.
+    pub page: u32 = 0
+    /// Most references to collect for one node.
+    pub max_references: u64 = 100_000
+}
+
+/// What a node's references are.
+@derive(Eq, Show)
+pub struct Browsed {
+    /// Uncertain if the server couldn't look everywhere. If it's bad, `references` holds what came
+    /// before the problem.
+    pub status: StatusCode
+    pub references: Vec<balaur.ua.ReferenceDescription>
+    /// True if there were more than `BrowseOptions.max_references`.
+    pub truncated: bool
+}
+
+/// A node whose references aren't all here.
+priv struct Paused { priv item: u64, priv point: Vec<u8> }
+
+priv struct BrowseRun {
+    priv out: Vec<Browsed>
+    /// Counts the references of each node, and at least 1 for each response, so that a server that
+    /// goes on without giving any can't keep this going for ever.
+    priv used: Vec<u64>
+    /// Every continuation point that the server holds for this run.
+    priv paused: Vec<Paused>
+}
+
+/// Browses any number of nodes and follows each to its end. Results come in the order of `items`.
+/// If one request fails, the call fails.
+pub fn Session.browse(mut s: Session, items: [balaur.ua.BrowseDescription], options: BrowseOptions = BrowseOptions {}) -> Vec<Browsed>
+    needs { Link, std.sys.Clock } fails { ClientError } {
+    let run = BrowseRun { out: [], used: [], paused: [] }
+    for _ in items {
+        run.out.push(Browsed { status: StatusCode {}, references: [], truncated: false })
+        run.used.push(0)
+    }
+    browse_all(mut s, mut run, items, options) catch {
+        e => {
+            let points: Vec<Vec<u8>> = []
+            for p in run.paused { points.push(p.point.clone()) }
+            release(mut s, points)
+            fail e
+        }
+    }
+    run.out
+}
+
+priv fn browse_all(mut s: Session, mut run: BrowseRun, items: [balaur.ua.BrowseDescription], options: BrowseOptions)
+    needs { Link, std.sys.Clock } fails { ClientError } {
+    // Every node of a request may need a continuation point (Part 4, 7.9).
+    let points = s.limits.continuation_points
+    let size = batch_size(s, s.limits.browse)
+    if points != 0 { size = std.num.min<u64>(size, points.to_u64()) }
+    let at: u64 = 0
+    while at < items.len() {
+        let end = std.num.min<u64>(items.len(), at + size)
+        let batch: Vec<u64> = []
+        for i in at..end { batch.push(i) }
+        browse_batch(mut s, mut run, items, batch, options)?
+        at = end
+    }
+    // The limit is only what the server expects to manage, or it gave none. Now nothing is open, so
+    // one node at a time has the best chance.
+    if items.len() == 1 { return }
+    for i in 0..items.len() {
+        if run.out[i].status.base() == balaur.status.BAD_NO_CONTINUATION_POINTS {
+            run.out[i].references.clear()
+            run.used[i] = 0
+            browse_batch(mut s, mut run, items, [i], options)?
+        }
+    }
+}
+
+/// Browses the nodes at `batch` until none is paused.
+priv fn browse_batch(mut s: Session, mut run: BrowseRun, items: [balaur.ua.BrowseDescription], batch: [u64], options: BrowseOptions)
+    needs { Link, std.sys.Clock } fails { ClientError } {
+    let nodes: Vec<balaur.ua.BrowseDescription> = []
+    for i in batch { nodes.push(items[i].clone()) }
+    let answer: balaur.ua.BrowseResponse = exchange(mut s, balaur.ua.BrowseRequest {
+        view: options.view.clone(), requested_max_references_per_node: options.page, nodes_to_browse: .Some(nodes),
+    })?
+    collect(mut s, mut run, batch, answer.results ?? [], options)?
+
+    let most = batch_size(s, s.limits.browse)
+    while run.paused.len() > 0 {
+        let n = std.num.min<u64>(run.paused.len(), most)
+        let asked: Vec<u64> = []
+        let points: Vec<Option<Vec<u8>>> = []
+        for p in run.paused[0..n] {
+            asked.push(p.item)
+            points.push(.Some(p.point.clone()))
+        }
+        // These stay in `paused` until there is an answer: a failure has to release them.
+        let answer: balaur.ua.BrowseNextResponse = exchange(mut s, balaur.ua.BrowseNextRequest { continuation_points: .Some(points) })?
+        run.paused.drop_front(n)
+        collect(mut s, mut run, asked, answer.results ?? [], options)?
+    }
+}
+
+/// Files the results for the nodes at `batch`.
+priv fn collect(mut s: Session, mut run: BrowseRun, batch: [u64], move results: Vec<balaur.ua.BrowseResult>, options: BrowseOptions)
+    needs { Link, std.sys.Clock } fails { ClientError } {
+    if results.len() != batch.len() {
+        // Nobody can tell whose these are, but the server holds them.
+        release(mut s, points_of(results))
+        fail .BadResponse
+    }
+    let over: Vec<Vec<u8>> = []
+    for k in 0..batch.len() {
+        let i = batch[k]
+        let more = point_of(results[k])
+        let balaur.ua.BrowseResult { status_code, references: given, .. } = results[k].clone()
+        let references = given ?? []
+        let room = options.max_references - std.num.min<u64>(run.used[i], options.max_references)
+        let cut = references.len() > room
+        run.used[i] = std.u64.saturating_add(run.used[i], std.num.max<u64>(references.len(), 1))
+        if cut { references.truncate(room) }
+        run.out[i].status = status_code
+        run.out[i].references.append_move(references)
+        if more is .Some(point) {
+            if cut || run.used[i] >= options.max_references {
+                over.push(point.clone())
+                cut = true
+            } else {
+                run.paused.push(Paused { item: i, point: point.clone() })
+            }
+        }
+        if cut { run.out[i].truncated = true }
+    }
+    release(mut s, over)
+}
+
+/// The continuation point of a result. Null and empty both mean that there is none.
+priv fn point_of(r: balaur.ua.BrowseResult) -> Option<Vec<u8>> {
+    if r.continuation_point is .Some(p) && p.len() > 0 { .Some(p.clone()) } else { .None }
+}
+
+priv fn points_of(results: [balaur.ua.BrowseResult]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for r in results { if point_of(r) is .Some(p) { out.push(p.clone()) } }
+    out
+}
+
+/// The continuation points in a response that came after its request had timed out.
+priv fn points_in_late(body: [u8], limits: Limits) -> Vec<Vec<u8>> {
+    if (try decode_response<balaur.ua.BrowseResponse>(body, limits)) is .Ok(a) { return points_of(a.results ?? []) }
+    if (try decode_response<balaur.ua.BrowseNextResponse>(body, limits)) is .Ok(a) { return points_of(a.results ?? []) }
+    []
+}
+
+/// Frees continuation points. It doesn't wait for the answer, which says nothing useful.
+priv fn release(mut s: Session, points: [Vec<u8>]) needs { Link, std.sys.Clock } {
+    let size = batch_size(s, s.limits.browse)
+    let at: u64 = 0
+    while at < points.len() {
+        let end = std.num.min<u64>(points.len(), at + size)
+        let some: Vec<Option<Vec<u8>>> = []
+        for p in points[at..end] { some.push(.Some(p.clone())) }
+        send_loose(mut s, balaur.ua.BrowseNextRequest { release_continuation_points: true, continuation_points: .Some(some) })
+        at = end
+    }
+}
+
+/// `BrowsePathTarget.remaining_path_index` of a target that was reached. Any other value means that
+/// the path goes on in another server, from that element on.
+pub const PATH_COMPLETE: u32 = 0xffff_ffff
+
+/// A path down the hierarchy from `start`, by browse names.
+pub fn path_from(start: NodeId, names: [QualifiedName]) -> balaur.ua.BrowsePath {
+    let elements: Vec<balaur.ua.RelativePathElement> = []
+    for name in names {
+        elements.push(balaur.ua.RelativePathElement {
+            reference_type_id: NodeId.numeric(0, balaur.ids.HIERARCHICAL_REFERENCES),
+            include_subtypes: true,
+            target_name: name.clone(),
+        })
+    }
+    balaur.ua.BrowsePath { starting_node: start.clone(), relative_path: balaur.ua.RelativePath { elements: .Some(elements) } }
+}
+
+/// Finds the nodes that paths lead to, one result for each path. A path can have several targets;
+/// check their `remaining_path_index` against `PATH_COMPLETE`.
+pub fn Session.translate(mut s: Session, paths: [balaur.ua.BrowsePath]) -> Vec<balaur.ua.BrowsePathResult>
+    needs { Link, std.sys.Clock } fails { ClientError } {
+    let size = batch_size(s, s.limits.translate)
+    let out: Vec<balaur.ua.BrowsePathResult> = []
+    while out.len() < paths.len() {
+        let end = std.num.min<u64>(paths.len(), out.len() + size)
+        let asked = end - out.len()
+        let answer: balaur.ua.TranslateBrowsePathsToNodeIdsResponse = exchange(mut s, 
+            balaur.ua.TranslateBrowsePathsToNodeIdsRequest { browse_paths: .Some(paths[out.len()..end].to_vec()) }
+        )?
+        let results = answer.results ?? []
+        if results.len() != asked { fail .BadResponse }
+        out.append_move(results)
+    }
+    out
+}

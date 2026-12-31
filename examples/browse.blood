@@ -1,0 +1,146 @@
+/// Prints the nodes of a server as a tree, with the values of its variables:
+///
+///     blood run examples.browse.main -- opc.tcp://localhost:4840 [DEPTH]
+namespace examples.browse
+
+/// Most nodes to show, in case the server is large.
+priv const MAX_NODES: u64 = 2000
+priv const MAX_VALUE: u64 = 80
+
+priv struct Entry {
+    priv node: balaur.NodeId
+    priv name: str
+    priv class: balaur.ua.NodeClass
+    /// Where its children are in the list.
+    priv children: Vec<u64>
+    priv value: Option<balaur.DataValue>
+}
+
+/// Text from the server could hold sequences that control the terminal, or that turn it around.
+priv fn printable(text: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == max { out.push("..."); break }
+        let hidden = c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if hidden { out.push("?") } else { out.push_char(c) }
+        n += 1
+    }
+    out
+}
+
+/// The nodes below Objects, down to `depth` levels. Each level takes as few requests as possible.
+priv fn collect(mut s: balaur.Session, depth: u64) -> Vec<Entry>
+    needs { balaur.Link, std.sys.Clock } fails { balaur.ClientError } {
+    let root = balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER)
+    let all: Vec<Entry> = [Entry { node: root.clone(), name: "Objects", class: .Object, children: [], value: .None }]
+    let seen: Map<balaur.NodeId, bool> = Map.new()
+    seen.insert(root, true)
+    let level: Vec<u64> = [0]
+    for _ in 0..depth {
+        let ask: Vec<balaur.ua.BrowseDescription> = []
+        for i in level { ask.push(balaur.children_of(all[i].node)) }
+        let found = s.browse(ask)?
+        let next: Vec<u64> = []
+        for k in 0..level.len() {
+            for r in found[k].references {
+                // A node of another server, or one that already has its place: the hierarchy can loop.
+                if r.node_id.server_index != 0 || r.node_id.namespace_uri is .Some(_) || seen.contains(r.node_id.node) { continue }
+                if all.len() == MAX_NODES { return all }
+                seen.insert(r.node_id.node.clone(), true)
+                all[level[k]].children.push(all.len())
+                next.push(all.len())
+                let name = r.display_name.text ?? r.browse_name.name ?? "?"
+                all.push(Entry { node: r.node_id.node.clone(), name: name.clone(), class: r.node_class, children: [], value: .None })
+            }
+        }
+        level = next
+    }
+    all
+}
+
+/// One Read for all variables. A value that can't be read has its own status.
+priv fn read_values(mut s: balaur.Session, mut all: Vec<Entry>)
+    needs { balaur.Link, std.sys.Clock } fails { balaur.ClientError } {
+    let variables: Vec<u64> = []
+    let ask: Vec<balaur.ua.ReadValueId> = []
+    for i in 0..all.len() {
+        if all[i].class == .Variable {
+            variables.push(i)
+            ask.push(balaur.value_of(all[i].node))
+        }
+    }
+    let values = s.read(ask)?
+    for k in 0..variables.len() { all[variables[k]].value = .Some(values[k].clone()) }
+}
+
+/// Common values the way people write them, and the rest as Blood shows them.
+priv fn text_of(v: balaur.Variant) -> str {
+    match v {
+        .Empty => "(no value)"
+        .Boolean(x) => "$x"
+        .SByte(x) => "$x"
+        .Byte(x) => "$x"
+        .Int16(x) => "$x"
+        .UInt16(x) => "$x"
+        .Int32(x) => "$x"
+        .UInt32(x) => "$x"
+        .Int64(x) => "$x"
+        .UInt64(x) => "$x"
+        .Float(x) => "$x"
+        .Double(x) => "$x"
+        .Text(x) => if x is .Some(t) { t.clone() } else { "(null)" }
+        .LocalizedText(x) => if x.text is .Some(t) { t.clone() } else { "(null)" }
+        .DateTime(x) => if x.to_timestamp() is .Some(t) { std.time.format_rfc3339(t) } else { "$x" }
+        .NodeId(x) => "$x"
+        .StatusCode(x) => "$x"
+        .ExtensionObject(x) => "$x"
+        .Array(a) => "(array of ${a.values.len()})"
+        _ => "$v"
+    }
+}
+
+priv fn print(all: [Entry], i: u64, depth: u64, mut out: str) {
+    let e = all[i]
+    for _ in 0..depth { out.push("  ") }
+    out.push("${printable(e.name, MAX_VALUE)}  [${printable("${e.node}", MAX_VALUE)}]")
+    if e.value is .Some(v) {
+        if !v.status.is_bad() { out.push(" = ${printable(text_of(v.value), MAX_VALUE)}") }
+        if !v.status.is_good() { out.push("  (${v.status})") }
+    }
+    out.push("\n")
+    for child in e.children { print(all, child, depth + 1, mut out) }
+}
+
+priv fn show_tree(url: str, depth: u64) -> str needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { balaur.ClientError } {
+    let s = balaur.Session.open(url, .Anonymous, balaur.SessionConfig {})?
+    let result: Result<Vec<Entry>, balaur.ClientError> = try {
+        let all = collect(mut s, depth)?
+        read_values(mut s, mut all)?
+        all
+    }
+    let _ = s.close()
+    let all = result?
+    let out = ""
+    print(all, 0, 0, mut out)
+    if all.len() == MAX_NODES { out.push("(stopped at $MAX_NODES nodes)\n") }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Link.Tcp } {
+        let args = std.os.args()
+        let depth: u64 = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 3 }
+        if args.len() == 0 || args.len() > 2 || depth == 0 {
+            std.sys.Stdio.eprintln("usage: browse opc.tcp://host:port/path [DEPTH]")
+            return 2
+        }
+        try {
+            std.sys.Stdio.write_out(show_tree(args[0], depth)?)?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+            e => { std.sys.Stdio.eprintln("${args[0]}: ${printable("$e", 500)}"); 1 }
+        }
+    }
+}

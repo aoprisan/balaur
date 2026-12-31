@@ -41,13 +41,15 @@ Findings: `docs/phase2.md`.
 
 ## Phase 3: sessions and basic services
 
-- [ ] GetEndpoints, CreateSession, ActivateSession, CloseSession
-- [ ] Browse and BrowseNext, always releasing continuation points; TranslateBrowsePathsToNodeIds
-- [ ] Read and Write, with per-item status and both timestamps
-- [ ] Anonymous login; username/password refused on an unencrypted channel
-- [ ] Split requests by the server's OperationLimits
-- [ ] Example: `browse opc.tcp://localhost:4840`
-- [ ] Interop with two servers
+- [x] GetEndpoints, CreateSession, ActivateSession, CloseSession
+- [x] Browse and BrowseNext, always releasing continuation points; TranslateBrowsePathsToNodeIds
+- [x] Read and Write, with per-item status and both timestamps
+- [x] Anonymous login; username/password refused until phase 5
+- [x] Split requests by the server's OperationLimits
+- [x] Example: `browse opc.tcp://localhost:4840`
+- [x] Interop with two servers
+
+Findings: `docs/phase3.md`.
 
 ## Phase 4: subscriptions
 

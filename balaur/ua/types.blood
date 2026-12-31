@@ -85,6 +85,10 @@ impl balaur.Structure for ServiceFault {
     fn binary_id() -> u32 { 397 }
 }
 
+impl balaur.Response for ServiceFault {
+    fn header(x: ServiceFault) -> ResponseHeader { x.response_header.clone() }
+}
+
 /// `Show` hides the secret fields.
 @derive(Eq)
 pub struct RequestHeader {
@@ -247,6 +251,10 @@ impl balaur.Structure for OpenSecureChannelRequest {
     fn binary_id() -> u32 { 446 }
 }
 
+impl balaur.Request for OpenSecureChannelRequest {
+    fn set_header(mut x: OpenSecureChannelRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Copy, Eq, Show)
 pub struct ChannelSecurityToken {
     pub channel_id: u32 = 0
@@ -317,6 +325,10 @@ impl balaur.Structure for OpenSecureChannelResponse {
     fn binary_id() -> u32 { 449 }
 }
 
+impl balaur.Response for OpenSecureChannelResponse {
+    fn header(x: OpenSecureChannelResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 @derive(Eq, Show)
 pub struct CloseSecureChannelRequest {
     pub request_header: RequestHeader = RequestHeader {}
@@ -337,6 +349,10 @@ impl balaur.Structure for CloseSecureChannelRequest {
     fn binary_id() -> u32 { 452 }
 }
 
+impl balaur.Request for CloseSecureChannelRequest {
+    fn set_header(mut x: CloseSecureChannelRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct CloseSecureChannelResponse {
     pub response_header: ResponseHeader = ResponseHeader {}
@@ -355,6 +371,10 @@ impl balaur.Codec for CloseSecureChannelResponse {
 
 impl balaur.Structure for CloseSecureChannelResponse {
     fn binary_id() -> u32 { 455 }
+}
+
+impl balaur.Response for CloseSecureChannelResponse {
+    fn header(x: CloseSecureChannelResponse) -> ResponseHeader { x.response_header.clone() }
 }
 
 @derive(Eq, Show)
@@ -384,6 +404,10 @@ impl balaur.Codec for GetEndpointsRequest {
 
 impl balaur.Structure for GetEndpointsRequest {
     fn binary_id() -> u32 { 428 }
+}
+
+impl balaur.Request for GetEndpointsRequest {
+    fn set_header(mut x: GetEndpointsRequest, move h: RequestHeader) { x.request_header = h }
 }
 
 @derive(Copy, Eq, Show)
@@ -586,6 +610,10 @@ impl balaur.Structure for GetEndpointsResponse {
     fn binary_id() -> u32 { 431 }
 }
 
+impl balaur.Response for GetEndpointsResponse {
+    fn header(x: GetEndpointsResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 /// `Show` hides the secret fields.
 @derive(Eq)
 pub struct CreateSessionRequest {
@@ -645,6 +673,10 @@ impl balaur.Codec for CreateSessionRequest {
 
 impl balaur.Structure for CreateSessionRequest {
     fn binary_id() -> u32 { 461 }
+}
+
+impl balaur.Request for CreateSessionRequest {
+    fn set_header(mut x: CreateSessionRequest, move h: RequestHeader) { x.request_header = h }
 }
 
 @derive(Eq, Show)
@@ -758,6 +790,10 @@ impl balaur.Structure for CreateSessionResponse {
     fn binary_id() -> u32 { 464 }
 }
 
+impl balaur.Response for CreateSessionResponse {
+    fn header(x: CreateSessionResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 @derive(Eq, Show)
 pub struct ActivateSessionRequest {
     pub request_header: RequestHeader = RequestHeader {}
@@ -791,6 +827,10 @@ impl balaur.Codec for ActivateSessionRequest {
 
 impl balaur.Structure for ActivateSessionRequest {
     fn binary_id() -> u32 { 467 }
+}
+
+impl balaur.Request for ActivateSessionRequest {
+    fn set_header(mut x: ActivateSessionRequest, move h: RequestHeader) { x.request_header = h }
 }
 
 /// `Show` hides the secret fields.
@@ -834,6 +874,10 @@ impl balaur.Structure for ActivateSessionResponse {
     fn binary_id() -> u32 { 470 }
 }
 
+impl balaur.Response for ActivateSessionResponse {
+    fn header(x: ActivateSessionResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 @derive(Eq, Show)
 pub struct CloseSessionRequest {
     pub request_header: RequestHeader = RequestHeader {}
@@ -857,6 +901,10 @@ impl balaur.Structure for CloseSessionRequest {
     fn binary_id() -> u32 { 473 }
 }
 
+impl balaur.Request for CloseSessionRequest {
+    fn set_header(mut x: CloseSessionRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct CloseSessionResponse {
     pub response_header: ResponseHeader = ResponseHeader {}
@@ -875,6 +923,10 @@ impl balaur.Codec for CloseSessionResponse {
 
 impl balaur.Structure for CloseSessionResponse {
     fn binary_id() -> u32 { 476 }
+}
+
+impl balaur.Response for CloseSessionResponse {
+    fn header(x: CloseSessionResponse) -> ResponseHeader { x.response_header.clone() }
 }
 
 @derive(Eq, Show)
@@ -1061,6 +1113,10 @@ impl balaur.Structure for BrowseRequest {
     fn binary_id() -> u32 { 527 }
 }
 
+impl balaur.Request for BrowseRequest {
+    fn set_header(mut x: BrowseRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Copy, Eq, Show)
 pub enum NodeClass {
     Unspecified
@@ -1199,6 +1255,10 @@ impl balaur.Structure for BrowseResponse {
     fn binary_id() -> u32 { 530 }
 }
 
+impl balaur.Response for BrowseResponse {
+    fn header(x: BrowseResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 @derive(Eq, Show)
 pub struct BrowseNextRequest {
     pub request_header: RequestHeader = RequestHeader {}
@@ -1225,6 +1285,10 @@ impl balaur.Structure for BrowseNextRequest {
     fn binary_id() -> u32 { 533 }
 }
 
+impl balaur.Request for BrowseNextRequest {
+    fn set_header(mut x: BrowseNextRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct BrowseNextResponse {
     pub response_header: ResponseHeader = ResponseHeader {}
@@ -1249,6 +1313,10 @@ impl balaur.Codec for BrowseNextResponse {
 
 impl balaur.Structure for BrowseNextResponse {
     fn binary_id() -> u32 { 536 }
+}
+
+impl balaur.Response for BrowseNextResponse {
+    fn header(x: BrowseNextResponse) -> ResponseHeader { x.response_header.clone() }
 }
 
 @derive(Eq, Show)
@@ -1346,6 +1414,10 @@ impl balaur.Structure for TranslateBrowsePathsToNodeIdsRequest {
     fn binary_id() -> u32 { 554 }
 }
 
+impl balaur.Request for TranslateBrowsePathsToNodeIdsRequest {
+    fn set_header(mut x: TranslateBrowsePathsToNodeIdsRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct BrowsePathTarget {
     pub target_id: balaur.ExpandedNodeId = balaur.ExpandedNodeId {}
@@ -1416,6 +1488,10 @@ impl balaur.Codec for TranslateBrowsePathsToNodeIdsResponse {
 
 impl balaur.Structure for TranslateBrowsePathsToNodeIdsResponse {
     fn binary_id() -> u32 { 557 }
+}
+
+impl balaur.Response for TranslateBrowsePathsToNodeIdsResponse {
+    fn header(x: TranslateBrowsePathsToNodeIdsResponse) -> ResponseHeader { x.response_header.clone() }
 }
 
 @derive(Copy, Eq, Show)
@@ -1512,6 +1588,10 @@ impl balaur.Structure for ReadRequest {
     fn binary_id() -> u32 { 631 }
 }
 
+impl balaur.Request for ReadRequest {
+    fn set_header(mut x: ReadRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct ReadResponse {
     pub response_header: ResponseHeader = ResponseHeader {}
@@ -1536,6 +1616,10 @@ impl balaur.Codec for ReadResponse {
 
 impl balaur.Structure for ReadResponse {
     fn binary_id() -> u32 { 634 }
+}
+
+impl balaur.Response for ReadResponse {
+    fn header(x: ReadResponse) -> ResponseHeader { x.response_header.clone() }
 }
 
 @derive(Eq, Show)
@@ -1590,6 +1674,10 @@ impl balaur.Structure for WriteRequest {
     fn binary_id() -> u32 { 673 }
 }
 
+impl balaur.Request for WriteRequest {
+    fn set_header(mut x: WriteRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct WriteResponse {
     pub response_header: ResponseHeader = ResponseHeader {}
@@ -1614,6 +1702,10 @@ impl balaur.Codec for WriteResponse {
 
 impl balaur.Structure for WriteResponse {
     fn binary_id() -> u32 { 676 }
+}
+
+impl balaur.Response for WriteResponse {
+    fn header(x: WriteResponse) -> ResponseHeader { x.response_header.clone() }
 }
 
 @derive(Eq, Show)
@@ -1654,6 +1746,10 @@ impl balaur.Structure for CreateSubscriptionRequest {
     fn binary_id() -> u32 { 787 }
 }
 
+impl balaur.Request for CreateSubscriptionRequest {
+    fn set_header(mut x: CreateSubscriptionRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct CreateSubscriptionResponse {
     pub response_header: ResponseHeader = ResponseHeader {}
@@ -1684,6 +1780,10 @@ impl balaur.Codec for CreateSubscriptionResponse {
 
 impl balaur.Structure for CreateSubscriptionResponse {
     fn binary_id() -> u32 { 790 }
+}
+
+impl balaur.Response for CreateSubscriptionResponse {
+    fn header(x: CreateSubscriptionResponse) -> ResponseHeader { x.response_header.clone() }
 }
 
 @derive(Eq, Show)
@@ -1724,6 +1824,10 @@ impl balaur.Structure for ModifySubscriptionRequest {
     fn binary_id() -> u32 { 793 }
 }
 
+impl balaur.Request for ModifySubscriptionRequest {
+    fn set_header(mut x: ModifySubscriptionRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct ModifySubscriptionResponse {
     pub response_header: ResponseHeader = ResponseHeader {}
@@ -1753,6 +1857,10 @@ impl balaur.Structure for ModifySubscriptionResponse {
     fn binary_id() -> u32 { 796 }
 }
 
+impl balaur.Response for ModifySubscriptionResponse {
+    fn header(x: ModifySubscriptionResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 @derive(Eq, Show)
 pub struct SetPublishingModeRequest {
     pub request_header: RequestHeader = RequestHeader {}
@@ -1777,6 +1885,10 @@ impl balaur.Codec for SetPublishingModeRequest {
 
 impl balaur.Structure for SetPublishingModeRequest {
     fn binary_id() -> u32 { 799 }
+}
+
+impl balaur.Request for SetPublishingModeRequest {
+    fn set_header(mut x: SetPublishingModeRequest, move h: RequestHeader) { x.request_header = h }
 }
 
 @derive(Eq, Show)
@@ -1805,6 +1917,10 @@ impl balaur.Structure for SetPublishingModeResponse {
     fn binary_id() -> u32 { 802 }
 }
 
+impl balaur.Response for SetPublishingModeResponse {
+    fn header(x: SetPublishingModeResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 @derive(Eq, Show)
 pub struct DeleteSubscriptionsRequest {
     pub request_header: RequestHeader = RequestHeader {}
@@ -1826,6 +1942,10 @@ impl balaur.Codec for DeleteSubscriptionsRequest {
 
 impl balaur.Structure for DeleteSubscriptionsRequest {
     fn binary_id() -> u32 { 847 }
+}
+
+impl balaur.Request for DeleteSubscriptionsRequest {
+    fn set_header(mut x: DeleteSubscriptionsRequest, move h: RequestHeader) { x.request_header = h }
 }
 
 @derive(Eq, Show)
@@ -1854,6 +1974,10 @@ impl balaur.Structure for DeleteSubscriptionsResponse {
     fn binary_id() -> u32 { 850 }
 }
 
+impl balaur.Response for DeleteSubscriptionsResponse {
+    fn header(x: DeleteSubscriptionsResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 @derive(Eq, Show)
 pub struct TransferSubscriptionsRequest {
     pub request_header: RequestHeader = RequestHeader {}
@@ -1878,6 +2002,10 @@ impl balaur.Codec for TransferSubscriptionsRequest {
 
 impl balaur.Structure for TransferSubscriptionsRequest {
     fn binary_id() -> u32 { 841 }
+}
+
+impl balaur.Request for TransferSubscriptionsRequest {
+    fn set_header(mut x: TransferSubscriptionsRequest, move h: RequestHeader) { x.request_header = h }
 }
 
 @derive(Eq, Show)
@@ -1927,6 +2055,10 @@ impl balaur.Codec for TransferSubscriptionsResponse {
 
 impl balaur.Structure for TransferSubscriptionsResponse {
     fn binary_id() -> u32 { 844 }
+}
+
+impl balaur.Response for TransferSubscriptionsResponse {
+    fn header(x: TransferSubscriptionsResponse) -> ResponseHeader { x.response_header.clone() }
 }
 
 @derive(Copy, Eq, Show)
@@ -2046,6 +2178,10 @@ impl balaur.Structure for CreateMonitoredItemsRequest {
     fn binary_id() -> u32 { 751 }
 }
 
+impl balaur.Request for CreateMonitoredItemsRequest {
+    fn set_header(mut x: CreateMonitoredItemsRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct MonitoredItemCreateResult {
     pub status_code: balaur.StatusCode = balaur.StatusCode {}
@@ -2104,6 +2240,10 @@ impl balaur.Structure for CreateMonitoredItemsResponse {
     fn binary_id() -> u32 { 754 }
 }
 
+impl balaur.Response for CreateMonitoredItemsResponse {
+    fn header(x: CreateMonitoredItemsResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 @derive(Eq, Show)
 pub struct MonitoredItemModifyRequest {
     pub monitored_item_id: u32 = 0
@@ -2154,6 +2294,10 @@ impl balaur.Codec for ModifyMonitoredItemsRequest {
 
 impl balaur.Structure for ModifyMonitoredItemsRequest {
     fn binary_id() -> u32 { 763 }
+}
+
+impl balaur.Request for ModifyMonitoredItemsRequest {
+    fn set_header(mut x: ModifyMonitoredItemsRequest, move h: RequestHeader) { x.request_header = h }
 }
 
 @derive(Eq, Show)
@@ -2211,6 +2355,10 @@ impl balaur.Structure for ModifyMonitoredItemsResponse {
     fn binary_id() -> u32 { 766 }
 }
 
+impl balaur.Response for ModifyMonitoredItemsResponse {
+    fn header(x: ModifyMonitoredItemsResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 @derive(Eq, Show)
 pub struct DeleteMonitoredItemsRequest {
     pub request_header: RequestHeader = RequestHeader {}
@@ -2237,6 +2385,10 @@ impl balaur.Structure for DeleteMonitoredItemsRequest {
     fn binary_id() -> u32 { 781 }
 }
 
+impl balaur.Request for DeleteMonitoredItemsRequest {
+    fn set_header(mut x: DeleteMonitoredItemsRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct DeleteMonitoredItemsResponse {
     pub response_header: ResponseHeader = ResponseHeader {}
@@ -2261,6 +2413,10 @@ impl balaur.Codec for DeleteMonitoredItemsResponse {
 
 impl balaur.Structure for DeleteMonitoredItemsResponse {
     fn binary_id() -> u32 { 784 }
+}
+
+impl balaur.Response for DeleteMonitoredItemsResponse {
+    fn header(x: DeleteMonitoredItemsResponse) -> ResponseHeader { x.response_header.clone() }
 }
 
 @derive(Copy, Eq, Show)
@@ -2307,6 +2463,10 @@ impl balaur.Codec for PublishRequest {
 
 impl balaur.Structure for PublishRequest {
     fn binary_id() -> u32 { 826 }
+}
+
+impl balaur.Request for PublishRequest {
+    fn set_header(mut x: PublishRequest, move h: RequestHeader) { x.request_header = h }
 }
 
 @derive(Eq, Show)
@@ -2373,6 +2533,10 @@ impl balaur.Structure for PublishResponse {
     fn binary_id() -> u32 { 829 }
 }
 
+impl balaur.Response for PublishResponse {
+    fn header(x: PublishResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
 @derive(Eq, Show)
 pub struct RepublishRequest {
     pub request_header: RequestHeader = RequestHeader {}
@@ -2399,6 +2563,10 @@ impl balaur.Structure for RepublishRequest {
     fn binary_id() -> u32 { 832 }
 }
 
+impl balaur.Request for RepublishRequest {
+    fn set_header(mut x: RepublishRequest, move h: RequestHeader) { x.request_header = h }
+}
+
 @derive(Eq, Show)
 pub struct RepublishResponse {
     pub response_header: ResponseHeader = ResponseHeader {}
@@ -2420,6 +2588,10 @@ impl balaur.Codec for RepublishResponse {
 
 impl balaur.Structure for RepublishResponse {
     fn binary_id() -> u32 { 835 }
+}
+
+impl balaur.Response for RepublishResponse {
+    fn header(x: RepublishResponse) -> ResponseHeader { x.response_header.clone() }
 }
 
 @derive(Eq, Show)

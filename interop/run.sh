@@ -64,18 +64,19 @@ done
 
 runs=()
 for s in "${servers[@]}"; do
+    # `level` is the path from Objects to an Int32 variable that can be written.
     # Milo gives tokens at least 60 s, so its first renewal comes after 45 s.
     case $s in
-        asyncua) url=opc.tcp://127.0.0.1:48401/asyncua seconds=5
+        asyncua) url=opc.tcp://127.0.0.1:48401/asyncua seconds=5 level=1:Numbers/1:Level
             start "$s" 48401 "$work/venv/bin/python" interop/servers/asyncua_server.py 48401 ;;
-        open62541) url=opc.tcp://localhost:48402 seconds=5
+        open62541) url=opc.tcp://localhost:48402 seconds=5 level=1:Numbers/1:Level
             start "$s" 48402 "$work/open62541_server" 48402 ;;
-        milo) url=opc.tcp://localhost:12686/milo seconds=48
+        milo) url=opc.tcp://localhost:12686/milo seconds=48 level=2:HelloWorld/2:ScalarTypes/2:Int32
             mkdir -p "$work/milo-tmp"
             start "$s" 12686 java -Djava.io.tmpdir="$work/milo-tmp" -cp "$work/milo-lib/*" \
                 org.eclipse.milo.examples.server.ExampleServer ;;
     esac
-    timeout 100 "$work/client" "$url" "$seconds" > "$work/$s.txt" 2>&1 &
+    timeout 100 "$work/client" "$url" "$seconds" "$level" > "$work/$s.txt" 2>&1 &
     runs+=($!)
 done
 

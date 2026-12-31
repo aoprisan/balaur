@@ -3,7 +3,7 @@
 OPC UA client library in Blood (blood-lang.org). `solomonar` is a separate SOAP library; don't mix
 them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
-override the original brief: `docs/phase0.md`, `docs/phase1.md`, `docs/phase2.md`.
+override the original brief: `docs/phase0.md` to `docs/phase3.md`.
 
 ## Ground rules
 
@@ -38,8 +38,13 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - `Channel` (`channel.blood`) is pure: event and time in, actions out. `Connection` runs it over a
   `Link`. A change to the channel's life also has to go into `channel_model_tests.blood`.
 
+- `Session` owns a `Connection`. Services use `exchange`, which adds the request header and turns
+  faults into errors. Test them against `ToyLink` in `toy_server_tests.blood`.
+
 ## Rules that are easy to break
 
+- Continuation points never reach the caller, and every path out of a browse releases them, late
+  answers included.
 - Null (length -1) and empty are different values; keep them distinct.
 - Numeric ids come from `NodeIds.csv` through codegen, never from memory. Generated files are
   committed, marked as generated, and never edited by hand.

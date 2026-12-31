@@ -1,0 +1,155 @@
+/// Sessions and the basic services against a real server.
+namespace interop_client
+
+priv const STATE_PATH: str = "0:Server/0:ServerStatus/0:State"
+
+/// Splits a path such as `2:HelloWorld/2:Int32`.
+priv fn names_in(path: str) -> Vec<balaur.QualifiedName> fails { Broken } {
+    let out: Vec<balaur.QualifiedName> = []
+    for part in path.split("/") {
+        let bad = Broken { step: "arguments", why: "$part isn't INDEX:NAME" }
+        let colon = part.find(":") ?? { fail bad }
+        let index = std.num.parse_u64(part[0..colon]) ?? { fail bad }
+        out.push(balaur.QualifiedName.new(index.to_u16(), part[colon + 1..part.len()].clone()))
+    }
+    out
+}
+
+priv fn objects() -> balaur.NodeId { balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER) }
+
+priv fn broken(step: str, why: str) -> Broken { Broken { step: step.clone(), why: why.clone() } }
+
+/// All nodes below Objects, one level at a time, as text in the order they came.
+priv fn walk(mut s: balaur.Session, page: u32) -> Vec<str> needs { balaur.Link, std.sys.Clock } fails { Broken } {
+    let out: Vec<str> = []
+    let seen: Map<balaur.NodeId, bool> = Map.new()
+    let level = [objects()].to_vec()
+    while level.len() > 0 {
+        let ask: Vec<balaur.ua.BrowseDescription> = []
+        for n in level { ask.push(balaur.children_of(n)) }
+        let found = s.browse(ask, .{ page }) catch { e => fail broken("browse", "$e") }
+        let next: Vec<balaur.NodeId> = []
+        for k in 0..found.len() {
+            if !found[k].status.is_good() || found[k].truncated { fail broken("browse", "${level[k]}: ${found[k].status}") }
+            for r in found[k].references {
+                out.push("${level[k]} > ${r.node_id.node} ${r.browse_name.name ?? ""}")
+                if seen.contains(r.node_id.node) { continue }
+                seen.insert(r.node_id.node.clone(), true)
+                next.push(r.node_id.node.clone())
+            }
+        }
+        level = next
+    }
+    out
+}
+
+priv fn browse(mut s: balaur.Session) needs { balaur.Link, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let whole = walk(mut s, 0)?
+    let paged = walk(mut s, 2)?
+    if whole.len() < 20 { fail broken("browse", "only ${whole.len()} references") }
+    if whole != paged { fail broken("browse", "${whole.len()} references, but ${paged.len()} two at a time") }
+    // More than any server's continuation points, if one had been left behind each time.
+    for _ in 0..300 {
+        let found = s.browse([balaur.children_of(objects())], .{ page: 1, max_references: 1 }) catch { e => fail broken("browse", "$e") }
+        if !found[0].truncated || found[0].references.len() != 1 { fail broken("releasing", "$found") }
+    }
+    let missing = s.browse([balaur.children_of(balaur.NodeId.numeric(0, 4_000_000_000)), balaur.children_of(objects())]) catch {
+        e => fail broken("browse a missing node", "$e")
+    }
+    if !missing[0].status.is_bad() || !missing[1].status.is_good() { fail broken("browse a missing node", "$missing") }
+    say("browse: ok, ${whole.len()} references, the same two at a time; 300 continuation points released; a missing node is ${missing[0].status}")
+}
+
+/// The nodes at both paths below Objects.
+priv fn translate(mut s: balaur.Session, level: str) -> balaur.NodeId needs { balaur.Link, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let paths: Vec<balaur.ua.BrowsePath> = []
+    for p in [STATE_PATH, level.clone(), "0:Nowhere"] { paths.push(balaur.path_from(objects(), names_in(p)?)) }
+    let found = s.translate(paths) catch { e => fail broken("translate", "$e") }
+    let state = found[0].targets ?? []
+    let target = found[1].targets ?? []
+    let ok = state.len() == 1 && state[0].target_id.node == balaur.NodeId.numeric(0, balaur.ids.SERVER_SERVER_STATUS_STATE)
+        && state[0].remaining_path_index == balaur.PATH_COMPLETE && target.len() == 1 && found[2].status_code.is_bad()
+    if !ok { fail broken("translate", "$found") }
+    say("translate: ok, $level is ${target[0].target_id.node}; a missing path is ${found[2].status_code}")
+    target[0].target_id.node.clone()
+}
+
+priv fn read_and_write(mut s: balaur.Session, level: balaur.NodeId) needs { balaur.Link, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let now = balaur.value_of(balaur.NodeId.numeric(0, balaur.ids.SERVER_SERVER_STATUS_CURRENT_TIME))
+    let missing = balaur.value_of(balaur.NodeId.numeric(0, 4_000_000_000))
+    let name = balaur.ua.ReadValueId { node_id: objects(), attribute_id: balaur.ids.ATTRIBUTE_BROWSE_NAME }
+    let ask: Vec<balaur.ua.ReadValueId> = []
+    for _ in 0..10 { ask.append_move([now.clone(), missing.clone(), name.clone()]) }
+    let values = s.read(ask) catch { e => fail broken("read", "$e") }
+    for i in 0..10 {
+        let time = values[3 * i]
+        let ok = time.status.is_good() && time.value is .DateTime(_) && time.source_timestamp != balaur.DATE_TIME_MIN
+            && time.server_timestamp != balaur.DATE_TIME_MIN && values[3 * i + 1].status.is_bad()
+            && values[3 * i + 2].value == .QualifiedName(balaur.QualifiedName.new(0, "Objects"))
+        if !ok { fail broken("read", "$values") }
+    }
+    say("read: ok, ${values.len()} attributes, both times; a missing node is ${values[1].status}")
+
+    // Five values for one variable: in order, the last one stays.
+    let writes: Vec<balaur.ua.WriteValue> = []
+    for n in 41..46i32 {
+        writes.push(balaur.ua.WriteValue {
+            node_id: level.clone(), attribute_id: balaur.ids.ATTRIBUTE_VALUE, value: balaur.DataValue { value: .Int32(n) },
+        })
+    }
+    writes.insert(2, balaur.ua.WriteValue {
+        node_id: now.node_id.clone(), attribute_id: balaur.ids.ATTRIBUTE_VALUE, value: balaur.DataValue { value: .Int32(1) },
+    }) ?? ()
+    let results = s.write(writes) catch { e => fail broken("write", "$e") }
+    for i in 0..6 { if results[i].is_good() != (i != 2) { fail broken("write", "$results") } }
+    let back = s.read_value(level) catch { e => fail broken("read back", "$e") }
+    if back.value != .Int32(45) { fail broken("read back", "$back") }
+    let wrong = s.write_value(level, .Text(.Some("x"))) catch { e => fail broken("write", "$e") }
+    if !wrong.is_bad() { fail broken("write of the wrong type", "$wrong") }
+    say("write: ok, 5 of 6; a read-only node is ${results[2]}, the wrong type is $wrong")
+}
+
+priv fn use_session(mut s: balaur.Session, level: str) needs { balaur.Link, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    say("session: ok, timeout ${s.timeout_ms()} ms, ${s.limits()}")
+    browse(mut s)?
+    let node = translate(mut s, level)?
+    read_and_write(mut s, node)?
+}
+
+priv fn exercise_session(url: str, level: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let config = balaur.SessionConfig { session_name: .Some("balaur interop") }
+    let endpoints = balaur.get_endpoints(url, config) catch { e => fail broken("endpoints", "$e") }
+    say("endpoints: ok, ${endpoints.len()}")
+    let s = balaur.Session.open(url, .Anonymous, config) catch { e => fail broken("open a session", "$e") }
+    let result = try use_session(mut s, level)
+    let closed = s.close()
+    result?
+    if closed is .Err(e) { fail broken("close the session", "$e") }
+
+    let who = balaur.Identity.UserName { name: "user", password: balaur.Password.new(b"password1") }
+    match move (try balaur.Session.open(url, who, config)) {
+        .Ok(s) => {
+            let _ = s.close()
+            fail broken("password", "it was sent")
+        }
+        .Err(e) => match e {
+            .PasswordNotEncrypted | .PasswordEncryptionUnsupported | .LoginNotOffered => say("password: ok, not sent: $e")
+            _ => fail broken("password", "$e")
+        }
+    }
+
+    // Longer than the shortest timeout that a server gave us, with nothing but `poll`.
+    let s = balaur.Session.open(url, .Anonymous, balaur.SessionConfig { session_timeout_ms: 2000 }) catch {
+        e => fail broken("open again", "$e")
+    }
+    let timeout = s.timeout_ms()
+    let polled = try s.poll(4500)
+    let value = try s.read_value(balaur.NodeId.numeric(0, balaur.ids.SERVER_SERVER_STATUS_STATE))
+    let _ = s.close()
+    if polled is .Err(e) { fail broken("idling in a session", "$e") }
+    match value {
+        .Ok(v) => if !v.status.is_good() { fail broken("read after idling", "$v") }
+        .Err(e) => fail broken("read after idling", "$e")
+    }
+    say("idle session: ok, 4500 ms with a timeout of $timeout ms")
+}

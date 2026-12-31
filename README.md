@@ -7,18 +7,26 @@ In Romanian folklore a balaur is a many-headed dragon, ridden by those who learn
 > **Not for production or critical infrastructure.** Blood is pre-alpha. This library and the
 > crypto bindings it uses are unaudited.
 
-**Status: phase 2 finished.** It opens a secure channel without security, keeps it alive, and
-exchanges messages. There are no sessions yet, so it can't browse, read or write. See
-[docs/PLAN.md](docs/PLAN.md) for the plan, and [phase0](docs/phase0.md), [phase1](docs/phase1.md) and
-[phase2](docs/phase2.md) for what was found on the way.
+**Status: phase 3 finished.** It opens a session without security, browses, reads and writes. There
+are no subscriptions yet, and no encryption, so it refuses to send passwords. See
+[docs/PLAN.md](docs/PLAN.md) for the plan, and [phase0](docs/phase0.md), [phase1](docs/phase1.md),
+[phase2](docs/phase2.md) and [phase3](docs/phase3.md) for what was found on the way.
+
+## Try it
+
+```sh
+blood run examples.browse.main -- opc.tcp://localhost:4840
+```
+
+It prints the nodes below Objects, three levels deep, with the values of the variables.
 
 ## Tested with
 
 | Security policy | Server | Version | Result |
 |---|---|---|---|
-| None | asyncua | 3.0.1 | channel only: passed |
-| None | open62541 | 1.5.11 | channel only: passed |
-| None | Eclipse Milo | 1.1.8 | channel only: passed |
+| None | asyncua | 3.0.1 | channel, session, browse, read, write: passed |
+| None | open62541 | 1.5.11 | channel, session, browse, read, write: passed |
+| None | Eclipse Milo | 1.1.8 | channel, session, browse, read, write: passed |
 
 What exactly was tested: [docs/interop.md](docs/interop.md).
 

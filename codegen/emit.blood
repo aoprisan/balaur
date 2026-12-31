@@ -288,6 +288,13 @@ priv fn emit_structure(schema: Schema, def: Definition, fields: [Field], id: u32
     }
     out.push("        out\n    }\n}\n\n")
     out.push("impl balaur.Structure for $name {\n    fn binary_id() -> u32 { $id }\n}\n")
+    if fields.len() == 0 { return }
+    if fields[0].type_name == "RequestHeader" {
+        out.push("\nimpl balaur.Request for $name {\n    fn set_header(mut x: $name, move h: RequestHeader) { x.request_header = h }\n}\n")
+    }
+    if fields[0].type_name == "ResponseHeader" {
+        out.push("\nimpl balaur.Response for $name {\n    fn header(x: $name) -> ResponseHeader { x.response_header.clone() }\n}\n")
+    }
 }
 
 priv fn emit_redacted_show(name: str, fields: [Field], mut out: str) {

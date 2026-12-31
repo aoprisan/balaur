@@ -1,0 +1,85 @@
+/// Read and Write (Part 4, 5.11.2 and 5.11.4).
+///
+/// Results come in the order of the request, one for each item, and each has its own StatusCode: a
+/// bad one says nothing about the others.
+namespace balaur
+
+/// Names the Value attribute of a node.
+pub fn value_of(node: NodeId) -> balaur.ua.ReadValueId {
+    balaur.ua.ReadValueId { node_id: node.clone(), attribute_id: balaur.ids.ATTRIBUTE_VALUE }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReadOptions {
+    /// Which times to ask for. They come with Value attributes only.
+    pub timestamps: balaur.ua.TimestampsToReturn = .Both
+    /// Oldest cached value to accept, in ms. 0 asks the server to read the source, and Int32.Max or
+    /// more asks for a cached value.
+    pub max_age_ms: u32 = 0
+}
+
+/// Reads any number of attributes, in as many requests as the server's limits need. If one request
+/// fails, the call fails.
+pub fn Session.read(mut s: Session, items: [balaur.ua.ReadValueId], options: ReadOptions = ReadOptions {}) -> Vec<DataValue>
+    needs { Link, std.sys.Clock } fails { ClientError } {
+    let size = batch_size(s, s.limits.read)
+    let out: Vec<DataValue> = []
+    while out.len() < items.len() {
+        let end = std.num.min<u64>(items.len(), out.len() + size)
+        let asked = end - out.len()
+        let answer: balaur.ua.ReadResponse = exchange(mut s, balaur.ua.ReadRequest {
+            max_age: options.max_age_ms.to_f64(),
+            timestamps_to_return: options.timestamps,
+            nodes_to_read: .Some(items[out.len()..end].to_vec()),
+        })?
+        let results = answer.results ?? []
+        if results.len() != asked { fail .BadResponse }
+        out.append_move(results)
+    }
+    out
+}
+
+/// Reads the Value attribute of one node.
+pub fn Session.read_value(mut s: Session, node: NodeId) -> DataValue needs { Link, std.sys.Clock } fails { ClientError } {
+    let values = s.read([value_of(node)])?
+    values[0].clone()
+}
+
+/// A write that failed as a whole. Items before the failed request may have been written.
+@derive(Eq, Show)
+pub struct WriteError {
+    /// Results of the first items, from requests that were answered. Of the next ones, up to the
+    /// limit for one request, nothing is known unless `error` is a `Fault`. The rest weren't sent.
+    pub done: Vec<StatusCode>
+    pub error: ClientError
+}
+
+/// Writes any number of attributes, in order, in as many requests as the server's limits need.
+///
+/// Many servers refuse a value that comes with a status or a time (`Bad_WriteNotSupported`), so set
+/// those only if they matter.
+pub fn Session.write(mut s: Session, items: [balaur.ua.WriteValue]) -> Vec<StatusCode>
+    needs { Link, std.sys.Clock } fails { WriteError } {
+    let size = batch_size(s, s.limits.write)
+    let done: Vec<StatusCode> = []
+    while done.len() < items.len() {
+        let end = std.num.min<u64>(items.len(), done.len() + size)
+        let asked = end - done.len()
+        let request = balaur.ua.WriteRequest { nodes_to_write: .Some(items[done.len()..end].to_vec()) }
+        let answer: balaur.ua.WriteResponse = exchange(mut s, request) catch { e => fail WriteError { done, error: e } }
+        let results = answer.results ?? []
+        if results.len() != asked { fail WriteError { done, error: .BadResponse } }
+        done.append_move(results)
+    }
+    done
+}
+
+/// Writes the Value attribute of one node.
+pub fn Session.write_value(mut s: Session, node: NodeId, value: Variant) -> StatusCode
+    needs { Link, std.sys.Clock } fails { ClientError } {
+    let item = balaur.ua.WriteValue {
+        node_id: node.clone(), attribute_id: balaur.ids.ATTRIBUTE_VALUE, value: DataValue { value: value.clone() },
+    }
+    let results = s.write([item]) catch { WriteError { error, .. } => fail error }
+    results[0]
+}
