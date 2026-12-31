@@ -1,0 +1,111 @@
+/// Decides whether a server's certificate is good enough (Part 4, 6.1.3, table 100), and in the same
+/// order as there: so the first problem found is the same as with other stacks.
+namespace balaur_certs
+
+/// The most certificates from an application to the root.
+priv const MAX_DEPTH: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub struct Strictness {
+    /// The certificate has to name the host in the URL. The specification lets a client ignore this one,
+    /// and many devices behind address translation need that. The application URI is always checked.
+    pub host: bool = true
+    /// Refuse certificates issued by a CA, because this library can't read revocation lists. Without
+    /// this, a certificate that its CA has revoked is still accepted.
+    pub revocation: bool = true
+}
+
+/// `trusted` are the applications and CAs to trust; `issuers` only help to complete a chain.
+pub fn check(
+    q: balaur.CertificateQuestion, trusted: [Certificate], issuers: [Certificate], strict: Strictness = Strictness {}
+) fails { balaur.TrustError } {
+    let sent = parse_chain(q.certificate) catch { Malformed {} => fail .Malformed }
+    let chain = build_chain(q.policy, sent, trusted, issuers)?
+    if chain.any({ c => c.unknown_critical || c.constrains_names }) { fail .Malformed }
+    if !chain.any({ c => trusted.any({ t => t.der == c.der }) }) { fail .Untrusted }
+    let now = (q.now.to_timestamp() ?? { fail .Expired }).ns / 1_000_000_000
+    for c in chain { if now < c.not_before || now > c.not_after { fail .Expired } }
+
+    let own = chain[0]
+    if strict.host && !names_host(own, q.host) { fail .WrongHost }
+    // Part 6, 6.2.2: exactly one URI.
+    if own.uris.len() != 1 || q.application_uri != .Some(own.uris[0].clone()) { fail .WrongApplicationUri }
+    if !usable(own) { fail .WrongUsage }
+    for i in 1..chain.len() { if !may_issue(chain[i], i - 1) { fail .WrongUsage } }
+    if strict.revocation && chain.len() > 1 { fail .RevocationUnknown }
+}
+
+/// The application's certificate and its issuers up to the root, with each signature checked.
+priv fn build_chain(
+    policy: balaur.SecurityPolicy, sent: [Certificate], trusted: [Certificate], issuers: [Certificate]
+) -> Vec<Certificate> fails { balaur.TrustError } {
+    let chain: Vec<Certificate> = [sent[0].clone()]
+    while true {
+        let last = chain[chain.len() - 1].clone()
+        // Also for the CAs: a chain is as strong as its weakest key.
+        if !key_allowed(policy, last) || last.algorithm == .Otherwise { fail .PolicyViolated }
+        if last.issuer == last.subject {
+            if !is_signed_by(last, last) { fail .BadSignature }
+            return chain
+        }
+        if chain.len() == MAX_DEPTH { fail .ChainIncomplete }
+        let found: Option<Certificate> = .None
+        let named = false
+        // Known issuers first, so that a sent one can't take their place.
+        for list in [trusted, issuers, sent] {
+            for c in list {
+                if found is .Some(_) || c.subject != last.issuer { continue }
+                named = true
+                if is_signed_by(last, c) { found = .Some(c.clone()) }
+            }
+        }
+        if found is .Some(c) { chain.push(c.clone()) } else if named { fail .BadSignature } else { fail .ChainIncomplete }
+    }
+    chain
+}
+
+priv fn is_signed_by(c: Certificate, issuer: Certificate) -> bool {
+    let n = issuer.modulus
+    let e = issuer.exponent
+    // This also bounds how long a hostile key can keep the client busy.
+    if !tls.rsa_key_ok(n, e) || n.len() > 512 || c.signature.len() != n.len() { return false }
+    let done = match c.algorithm {
+        .Sha256 => try tls.rsa_pkcs1_verify(n, e, .Sha256, std.crypto.sha256(c.signed), c.signature)
+        .Sha384 => try tls.rsa_pkcs1_verify(n, e, .Sha384, std.crypto.sha384(c.signed), c.signature)
+        .Sha512 => try tls.rsa_pkcs1_verify(n, e, .Sha512, std.crypto.sha512(c.signed), c.signature)
+        .Otherwise => return false
+    }
+    done is .Ok(_)
+}
+
+/// From 2048 to 4096 bits, for each of the policies.
+priv fn key_allowed(policy: balaur.SecurityPolicy, c: Certificate) -> bool {
+    let top = c.modulus[0]
+    policy != .None && c.modulus.len() >= 256 && c.modulus.len() <= 512 && top >= 0x80
+}
+
+priv fn names_host(c: Certificate, host: str) -> bool {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) {
+        let address = match ip { .V4(a) => a.octets().to_vec(), .V6(a) => a.octets().to_vec() }
+        return c.addresses.contains(address)
+    }
+    // A name that looks like an address only to some programs is no name.
+    if tls.looks_like_ipv4(std.bytes.of_str(host)) { return false }
+    let wanted = std.text.ascii_lower_str(host)
+    c.dns_names.any({ n => std.text.ascii_lower_str(n) == wanted })
+}
+
+/// Part 6, 6.2.2 wants more bits, but these are what the protocol really uses the key for.
+priv fn usable(c: Certificate) -> bool {
+    if c.usage is .Some(bits) {
+        if bits & DIGITAL_SIGNATURE == 0 || bits & (KEY_ENCIPHERMENT | DATA_ENCIPHERMENT) == 0 { return false }
+    }
+    if c.purposes is .Some((server, _)) { server } else { true }
+}
+
+/// Whether `c` is a CA with room for `below` more CAs under it.
+priv fn may_issue(c: Certificate, below: u64) -> bool {
+    if c.usage is .Some(bits) && bits & KEY_CERT_SIGN == 0 { return false }
+    if c.path_len is .Some(n) && below > n { return false }
+    c.is_ca
+}

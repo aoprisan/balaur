@@ -1,13 +1,13 @@
 # Interoperability
 
-Run with `just interop`. All servers run on the same Linux machine, without security. The channel's part runs
-next to the session's, and the restart comes last.
+Run with `just interop`. All servers run on the same Linux machine. The channel's part
+runs next to the others, and the restarts come last.
 
 | Server | Version | Phase | Policy | Last run | Result |
 |---|---|---|---|---|---|
-| asyncua (Python) | 3.0.1 | 2, 3, 4 | None | 2026-12-31 | passed |
-| open62541 (C) | 1.5.11, commit `0efcedd79fde` | 2, 3, 4 | None | 2026-12-31 | passed |
-| Eclipse Milo (Java), `milo-server-examples` | 1.1.8 | 2, 3, 4 | None | 2026-12-31 | passed |
+| asyncua (Python) | 3.0.1 | 2 to 5 | None, and all three with both modes | 2026-12-31 | passed |
+| open62541 (C) | 1.5.11, commit `0efcedd79fde` | 2 to 5 | None, and all three with both modes | 2026-12-31 | passed |
+| Eclipse Milo (Java), `milo-server-examples` | 1.1.8 | 2 to 5 | None, `Basic256Sha256` with SignAndEncrypt | 2026-12-31 | passed |
 
 ## What phase 2 runs
 
@@ -28,7 +28,8 @@ After the steps of phase 2, in a session with an anonymous login:
 1. GetEndpoints, then open a session and read the server's limits. open62541 is set to low ones: 10
    nodes for Read, 2 for Write, 3 for Browse, 2 for TranslateBrowsePaths, 4 references at a time.
 2. Browse everything below Objects twice, the second time two references at a time. Both have to give
-   the same: 678 references on asyncua, 135 on open62541, 566 on Milo.
+   the same: 678 references on asyncua, 135 on open62541, 566 or 622 on Milo, which
+   adds nodes in the first seconds after its start.
 3. Stop a browse after one reference, 300 times, which is more than any of them has continuation
    points. A client changed to release none fails this on asyncua and Milo. open62541 frees old
    points itself, so it can't show a leak.
@@ -57,6 +58,24 @@ One session writes a variable, another watches it, with an interval of 100 ms:
 6. The server is killed and started again: `reconnect` needed several attempts and created the
    subscription anew.
 
+## What phase 5 runs
+
+First, for keys of 2048, 3072 and 4096 bits, `openssl` checks what the library made, and the other way round.
+Then, with a client key of 3072 bits, a certificate made by the library, and only that on the servers'
+lists. The servers' keys have 2048 bits, open62541's 4096.
+
+1. An unknown server is refused. Its certificate is moved from `rejected` to `trusted`.
+2. For each policy and mode that the server offers: log in, anonymous and with a password, then write and
+   read 2000 values at a time, with new keys every 1.5 s where the server allows it.
+3. A wrong password, another application URI than in the certificate (all three refuse it), and an encrypted
+   password on a channel without security (all three accept it).
+4. All of phase 4, encrypted and with a password. After the session had ended, **Milo transferred the
+   subscription** and no value was missing. open62541's source refuses a transfer once the old session
+   is gone. For asyncua it isn't known why it didn't.
+5. The restart, encrypted.
+
+`examples/secure.blood` was run against open62541, with a certificate from the library and one from `openssl`.
+
 ## What differs between servers
 
 - **asyncua doesn't mark a queue overflow**: it kept 3 of 10 values and never sets the bit. Its source
@@ -64,14 +83,13 @@ One session writes a variable, another watches it, with an interval of 100 ms:
 - open62541 answers `Bad_InvalidTimestamp` to a request whose header has no timestamp.
 - Milo gave a longer token lifetime than the 2 s asked for: no renewal was due in 5 s, one was in 48 s.
 - Writing to a read-only node is `Bad_UserAccessDenied` on Milo and `Bad_NotWritable` on the others.
-- For passwords, asyncua offers clear text, Milo wants them encrypted, and open62541 as set up here
-  takes none.
+- On a channel without security all three want passwords encrypted. Only open62541 leaves its certificate
+  out of the CreateSession response there.
 - Read without a session is `Bad_UserAccessDenied` on asyncua and `Bad_SessionIdInvalid` on the others.
 
 ## Not covered by a real server
 
 Sequence numbers that wrap, abort chunks, Error messages, use of the old token after a renewal,
 renewals that fail, and responses that come out of order. These have unit tests with a simulated
-server only. The same goes for late and wrong answers in a session, for lost and late notifications, and
-for a TransferSubscriptions that succeeds. No server disagreed, so nothing
+server only. The same goes for late and wrong answers in a session, and for lost and late notifications. No server disagreed, so nothing
 was captured with Wireshark.

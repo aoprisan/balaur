@@ -21,7 +21,7 @@ pub struct ReadOptions {
 /// Reads any number of attributes, in as many requests as the server's limits need. If one request
 /// fails, the call fails.
 pub fn Session.read(mut s: Session, items: [balaur.ua.ReadValueId], options: ReadOptions = ReadOptions {}) -> Vec<DataValue>
-    needs { Link, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let size = batch_size(s, s.limits.read)
     let out: Vec<DataValue> = []
     while out.len() < items.len() {
@@ -40,7 +40,7 @@ pub fn Session.read(mut s: Session, items: [balaur.ua.ReadValueId], options: Rea
 }
 
 /// Reads the Value attribute of one node.
-pub fn Session.read_value(mut s: Session, node: NodeId) -> DataValue needs { Link, std.sys.Clock } fails { ClientError } {
+pub fn Session.read_value(mut s: Session, node: NodeId) -> DataValue needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let values = s.read([value_of(node)])?
     values[0].clone()
 }
@@ -59,7 +59,7 @@ pub struct WriteError {
 /// Many servers refuse a value that comes with a status or a time (`Bad_WriteNotSupported`), so set
 /// those only if they matter.
 pub fn Session.write(mut s: Session, items: [balaur.ua.WriteValue]) -> Vec<StatusCode>
-    needs { Link, std.sys.Clock } fails { WriteError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { WriteError } {
     let size = batch_size(s, s.limits.write)
     let done: Vec<StatusCode> = []
     while done.len() < items.len() {
@@ -76,7 +76,7 @@ pub fn Session.write(mut s: Session, items: [balaur.ua.WriteValue]) -> Vec<Statu
 
 /// Writes the Value attribute of one node.
 pub fn Session.write_value(mut s: Session, node: NodeId, value: Variant) -> StatusCode
-    needs { Link, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let item = balaur.ua.WriteValue {
         node_id: node.clone(), attribute_id: balaur.ids.ATTRIBUTE_VALUE, value: DataValue { value: value.clone() },
     }

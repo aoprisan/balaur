@@ -3,7 +3,7 @@
 OPC UA client library in Blood (blood-lang.org). `solomonar` is a separate SOAP library; don't mix
 them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
-override the original brief: `docs/phase0.md` to `docs/phase4.md`.
+override the original brief: `docs/phase0.md` to `docs/phase5.md`.
 
 ## Ground rules
 
@@ -25,16 +25,19 @@ override the original brief: `docs/phase0.md` to `docs/phase4.md`.
 | Path | What |
 |---|---|
 | `balaur/` | the library: codec, transport, channel, session, client. No FFI, no C |
-| `balaur_awslc/` | `UaCrypto` layer over AWS-LC (needs `allow_ffi`), phase 5 |
+| `balaur_certs/` | certificates: parse, check, write; `Folder`, the trust list. No FFI |
+| `balaur_awslc/` | `UaCrypto` layer over AWS-LC (needs `allow_ffi`) |
 | `codegen/` | generates `balaur/ua/` from the official schemas in `codegen/schemas/` |
-| `examples/` | browse, read, subscribe |
+| `examples/` | browse, subscribe, secure |
 | `interop/` | `run.sh` builds and starts reference servers, `client/` is the program that runs against them |
 | `docs/phase0-probe/` | throwaway AWS-LC probe, its own workspace; not part of the build |
 
 Pure functions in the middle, I/O behind services, no host access chosen by the library.
 
 - `Link`: a byte stream. A live TCP layer, plus a scripted fake for tests.
-- `UaCrypto`: until phase 5 its only layer fails closed with `.Unsupported`.
+- `UaCrypto`: `.Unsupported` fails closed, `balaur_awslc.AwsLc` is the real one, `ToyCrypto` is for tests.
+- `Trust`: decides about server certificates. `.Nobody` is the default, `balaur_certs.Folder` the real one.
+- `sys.blood` keeps one C declaration per line, because `just check-bindings` reads it.
 - `Channel` (`channel.blood`) is pure: event and time in, actions out. `Connection` runs it over a
   `Link`. A change to the channel's life also has to go into `channel_model_tests.blood`.
 
@@ -67,4 +70,4 @@ JSON/XML encoding, ECC policies, Basic128Rsa15, Basic256. Leave room, but don't 
 
 ## Commands
 
-`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just interop`; `just all` is the finish gate.
+`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just crypto-vectors`, `just check-bindings`, `just interop`; `just all` is the finish gate.

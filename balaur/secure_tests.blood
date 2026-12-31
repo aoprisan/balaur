@@ -1,0 +1,278 @@
+/// The layout and the checks of secured messages, with `ToyCrypto` for the ciphers. The real ones are
+/// tested in `balaur_awslc`.
+namespace balaur
+
+priv const X_POLICIES: [SecurityPolicy; 3] = [.Basic256Sha256, .Aes128Sha256RsaOaep, .Aes256Sha256RsaPss]
+priv const X_MODES: [SecurityMode; 2] = [.Sign, .SignAndEncrypt]
+
+priv fn x_config(policy: SecurityPolicy, mode: SecurityMode, server_key: u64 = 256) -> ChannelConfig {
+    ChannelConfig {
+        lifetime_ms: 1000, open_timeout_ms: 100, receive_buffer: 8192, send_buffer: 8192, policy, mode,
+        server_certificate: toy_certificate("server", server_key),
+    }
+}
+
+/// A channel that waits for the answer to its first OPN.
+priv fn x_opening(config: ChannelConfig) -> Bench fails { ChannelError } {
+    let b = t_idle(config)?
+    t_step(mut b, .Connected)
+    t_step(mut b, .Received(t_ack()))
+    b
+}
+
+test "P_SHA256 gives the published values" {
+    // The vector for TLS 1.2 from the IETF TLS mailing list, checked against Python's hmac.
+    let secret = std.enc.hex_decode_vec("9bbe436ba940f017b17652849a71db35")?
+    let seed = std.bytes.of_str("test label")
+    seed.append_copy(std.enc.hex_decode_vec("a0ba9f936cda311827a6f796ffd5198c")?)
+    let expected = std.enc.hex_decode_vec("e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66")?
+    assert p_sha256(secret, seed, 100) == expected
+    for n in [0u64, 1, 31, 32, 33, 80, 96] { assert p_sha256(secret, seed, n) == expected[0..n].to_vec() }
+}
+
+test "keys are cut from the derived bytes in the order of table 66" {
+    for p in X_POLICIES {
+        let all = p_sha256([1, 2], [3], 80)
+        let k = derive_keys(p, [1, 2], [3])
+        let n = encryption_key_len(p)
+        assert k.sign == all[0..32].to_vec() && k.encrypt == all[32..32 + n].to_vec() && k.iv == all[32 + n..48 + n].to_vec()
+        assert "$k" == "<redacted>"
+        wipe_keys(mut k)
+        assert k.sign.len() == 0 && k.encrypt.len() == 0 && k.iv.len() == 0
+    }
+}
+
+test "a secured channel opens, carries messages both ways and renews" {
+    for policy in X_POLICIES { for mode in X_MODES {
+        let b = t_ready(x_config(policy, mode), t_ack())?
+        assert b.c.phase() == .Open
+        for size in [0u64, 1, 7, 8, 100, 8000, 8100, 8176, 30_000] {
+            let body: Vec<u8> = Vec.filled(size, 0xab)
+            let out = t_step(mut b, .Request { tag: size, body: body.clone(), timeout_ns: 1000 * T_MS })
+            let sent = if out[0] is .Transmit(bytes) { bytes.clone() } else { [] }
+            let heard: Vec<u8> = []
+            for f in frames_of(sent) {
+                assert f.rest.len() + 8 <= 8192
+                // Nothing is readable, except with Sign.
+                assert (size < 100 || f.rest[20..40].to_vec() == Vec.filled(20, 0xabu8)) == (size < 100 || mode == .Sign)
+                let (_, part) = t_read_chunk(b, f) ?? { assert false; break }
+                heard.append_copy(part)
+            }
+            assert heard == body
+            let id = b.last_id
+            let answer = t_chunk(mut b, FINAL, id, body[0..std.num.min<u64>(size, 8000)])
+            assert t_step(mut b, .Received(answer)) == [.Response { tag: size, body: body[0..std.num.min<u64>(size, 8000)].to_vec() }]
+        }
+        let id = t_request(mut b, 1, 5000)
+        let waiting = t_request(mut b, 2, 5000)
+        b.ns = 750 * T_MS
+        t_step(mut b, .Tick)
+        let opening = b.last_id
+        let m = t_open(mut b, opening, T_TOKEN + 1, 1000)
+        assert t_step(mut b, .Received(m)) == [.Renewed]
+        assert b.c.keys.len() == 2
+        // The old token's keys still work, and go with the first message under the new ones.
+        let old = t_chunk(mut b, FINAL, id, [1])
+        assert t_step(mut b, .Received(old)) == [.Response { tag: 1, body: [1] }]
+        assert b.c.keys.len() == 2
+        b.token = T_TOKEN + 1
+        let new = t_chunk(mut b, FINAL, waiting, [2])
+        assert t_step(mut b, .Received(new)) == [.Response { tag: 2, body: [2] }]
+        assert b.c.keys.len() == 1 && b.c.nonce.len() == 0
+        t_request(mut b, 3, 5000)
+        t_step(mut b, .Close)
+        assert b.c.keys.len() == 0
+    } }
+}
+
+test "a forged chunk with the new token doesn't retire the old one" {
+    let b = t_ready(x_config(.Basic256Sha256, .Sign), t_ack())?
+    b.ns = 750 * T_MS
+    t_step(mut b, .Tick)
+    let opening = b.last_id
+    let m = t_open(mut b, opening, T_TOKEN + 1, 1000)
+    t_step(mut b, .Received(m))
+    let head = SymmetricHeader { channel_id: T_CHANNEL, token_id: T_TOKEN + 1, sequence: Sequence { number: 1, request_id: 1 } }
+    let forged = std.bytes.Bytes.new()
+    put_symmetric(mut forged, .Message, FINAL, head, [0u8; 40])
+    assert closed_with(t_step(mut b, .Received(forged.into_vec()))) == .Some(.SecurityFailed)
+}
+
+test "every key size works, also together with another one" {
+    for policy in X_POLICIES { for server in [256u64, 384, 512] { for client in [256u64, 384, 512] {
+        let b = t_ready(x_config(policy, .SignAndEncrypt, server), t_ack(), toy_certificate("client", client))?
+        assert b.c.phase() == .Open
+    } } }
+    for bytes in [128u64, 255, 513, 1024] {
+        assert (try t_idle(x_config(.Basic256Sha256, .Sign, bytes))) is .Err(.Unsupported)
+        assert (try t_idle(x_config(.Basic256Sha256, .Sign), toy_certificate("client", bytes))) is .Err(.Unsupported)
+    }
+}
+
+test "OPN messages of every length are padded to whole blocks" {
+    for sizes in [(256u64, 256u64), (384u64, 512u64), (512u64, 256u64)] { for policy in X_POLICIES {
+        let own = toy_certificate("client", sizes.0)
+        let other = toy_certificate("server", sizes.1)
+        let there = Peers { own: own.clone(), own_bytes: sizes.0, other: other.clone(), other_bytes: sizes.1 }
+        let here = Peers { own: other.clone(), own_bytes: sizes.1, other: own.clone(), other_bytes: sizes.0 }
+        let s = Sequence { number: 1, request_id: 2 }
+        let sent: Vec<Vec<u8>> = []
+        provide { ToyCrypto(own.clone()) } {
+            for n in 0u64..480 { sent.push(seal_open(policy, there, 3, s, Vec.filled(n, 7u8))?) }
+        }
+        provide { ToyCrypto(other.clone()) } {
+            for n in 0u64..480 {
+                assert u32_at(sent[n], 4).to_u64() == sent[n].len()
+                let got = open_open(policy, here, sent[n][8..sent[n].len()])?
+                assert got.body == Vec.filled(n, 7u8) && got.sequence == s && got.channel_id == 3
+            }
+        }
+    } }
+}
+
+test "a changed bit anywhere in a chunk closes the channel, always with the same error" {
+    for mode in X_MODES {
+        let probe = t_ready(x_config(.Basic256Sha256, mode), t_ack())?
+        let id = t_request(mut probe, 1, 5000)
+        let good = t_chunk(mut probe, FINAL, id, b"0123456789")
+        // The message type and size are for the framing and give their own errors.
+        for i in 8..good.len() {
+            let bad = good.clone()
+            bad[i] ^= 1
+            let b = t_ready(x_config(.Basic256Sha256, mode), t_ack())?
+            t_request(mut b, 1, 5000)
+            let out = t_step(mut b, .Received(bad))
+            assert closed_with(out) == .Some(.SecurityFailed)
+            assert out[1] is .Failed { error: .SecurityFailed, .. }
+        }
+        // Another flag is covered by the signature, too.
+        let bad = good.clone()
+        bad[3] = INTERMEDIATE
+        assert closed_with(t_step(mut probe, .Received(bad))) == .Some(.SecurityFailed)
+    }
+}
+
+test "a changed bit anywhere in an OPN answer closes the channel, always with the same error" {
+    let probe = x_opening(x_config(.Aes256Sha256RsaPss, .Sign))?
+    let good = t_open(mut probe, 1, T_TOKEN, 1000)
+    for i in 8..good.len() {
+        let bad = good.clone()
+        bad[i] ^= 1
+        let b = x_opening(x_config(.Aes256Sha256RsaPss, .Sign))?
+        assert closed_with(t_step(mut b, .Received(bad))) == .Some(.SecurityFailed)
+    }
+}
+
+test "an OPN answer cut short, or with other fields, fails" {
+    let config = x_config(.Basic256Sha256, .SignAndEncrypt)
+    let b = x_opening(config)?
+    let good = t_open(mut b, 1, T_TOKEN, 1000)
+    for n in 0..good.len() - 8 {
+        let b = x_opening(config)?
+        let f = std.bytes.Bytes.new()
+        put_header(mut f, .Open, FINAL, 8 + n)
+        f.push_bytes(good[8..8 + n])
+        assert closed_with(t_step(mut b, .Received(f.into_vec()))) == .Some(.SecurityFailed)
+    }
+
+    // Not secured at all, or by somebody else.
+    let b = x_opening(config)?
+    let plain = open_frame(T_CHANNEL, SecurityPolicy.None.uri(), Sequence { number: 1, request_id: 1 }, [1])
+    assert closed_with(t_step(mut b, .Received(plain))) == .Some(.SecurityFailed)
+    let b = x_opening(config)?
+    b.c.config.server_certificate = toy_certificate("mallory", 256)
+    let m = t_open(mut b, 1, T_TOKEN, 1000)
+    assert closed_with(t_step(mut b, .Received(m))) == .Some(.SecurityFailed)
+
+    // A nonce that is missing or too short makes keys that can be guessed.
+    let nonces: Vec<Option<Vec<u8>>> = [.None, .Some([]), .Some(Vec.filled(31, 1)), .Some(Vec.filled(33, 1))]
+    for nonce in nonces {
+        let b = x_opening(config)?
+        let body = encode_message(balaur.ua.OpenSecureChannelResponse {
+            security_token: balaur.ua.ChannelSecurityToken { channel_id: T_CHANNEL, token_id: T_TOKEN, revised_lifetime: 1000 },
+            server_nonce: nonce.clone(),
+        }, Limits {})?
+        let m = t_open_with(mut b, 1, body)
+        assert closed_with(t_step(mut b, .Received(m))) == .Some(.SecurityFailed)
+    }
+
+    // An honest refusal arrives secured, and is understood.
+    let b = x_opening(config)?
+    let fault = encode_message(balaur.ua.ServiceFault { response_header: t_result(balaur.status.BAD_CERTIFICATE_UNTRUSTED.code) }, Limits {})?
+    let m = t_open_with(mut b, 1, fault)
+    assert closed_with(t_step(mut b, .Received(m))) == .Some(.Refused { status: balaur.status.BAD_CERTIFICATE_UNTRUSTED })
+}
+
+/// Anybody can encrypt for the client. Only the signature says who did.
+test "an OPN message signed with another key fails, whatever certificate it shows" {
+    let s = Sequence { number: 1, request_id: 2 }
+    let body = std.bytes.of_str("body")
+    let thief = toy_certificate("thief", 256)
+    for policy in X_POLICIES {
+        let here = Peers { own: toy_client(), own_bytes: 256, other: toy_server(), other_bytes: 256 }
+        for (signer, shown, good) in [(toy_server(), toy_server(), true), (thief.clone(), toy_server(), false), (thief.clone(), thief.clone(), false)] {
+            let there = Peers { own: shown.clone(), own_bytes: 256, other: toy_client(), other_bytes: 256 }
+            let m = provide { ToyCrypto(signer.clone()) } { seal_open(policy, there, 3, s, body)? }
+            let got = provide { ToyCrypto(toy_client()) } { try open_open(policy, here, m[8..m.len()]) }
+            assert if good { got is .Ok(_) } else { got is .Err(.Failed) }
+        }
+    }
+}
+
+test "padding is checked, but only behind a valid signature" {
+    let c = x_config(.Basic256Sha256, .SignAndEncrypt)
+    let keys = derive_keys(c.policy, [1], [2])
+    provide { ToyCrypto(toy_client()) } {
+        // Signed correctly over padding that isn't.
+        for tail in [[1u8, 2, 3, 3], [4u8, 4, 4, 4], [9u8, 9, 9, 200], [0u8, 0, 0, 255]] {
+            let plain: Vec<u8> = Vec.filled(12, 4)
+            plain.append_copy(tail.to_vec())
+            let head = std.bytes.Bytes.new()
+            put_header(mut head, .Message, FINAL, 16 + 16 + 32)
+            head.push_bytes([7, 0, 0, 0, 100, 0, 0, 0])
+            let covered = head.view_of().to_vec()
+            covered.append_copy(plain)
+            let good_padding = tail[3] == 4
+            plain.append_copy(std.crypto.hmac_sha256(keys.sign, covered).to_vec())
+            let rest = head.view_of()[8..16].to_vec()
+            rest.append_copy(UaCrypto.symmetric_encrypt(c.policy, keys.encrypt, keys.iv, plain)?)
+            let opened = try open_symmetric(c.policy, c.mode, keys, Frame { kind: .Message, flag: FINAL, rest })
+            assert (opened is .Ok(_)) == good_padding
+        }
+    }
+    for extra in [false, true] { for n in 0u64..600 {
+        if !extra && n > 255 { continue }
+        let b = std.bytes.Bytes.new()
+        b.push_bytes([1, 2, 3])
+        put_padding(mut b, n, extra)
+        assert before_padding(b.view_of(), extra) == .Some(3)
+    } }
+    let bads: Vec<Vec<u8>> = [[], [1], [5, 1]]
+    for bad in bads { assert before_padding(bad, false) is .None && before_padding(bad[0..0], true) is .None }
+    assert before_padding([0, 0, 1], true) is .None
+}
+
+test "the client's nonce is new for each token" {
+    let b = t_ready(x_config(.Basic256Sha256, .Sign), t_ack())?
+    let first = b.nonce.clone()
+    assert first.len() == 32
+    b.client = toy_certificate("another", 256)
+    b.ns = 750 * T_MS
+    // `ToyCrypto` takes its random numbers from the certificate.
+    let out = provide { ToyCrypto(b.client.clone()) } { b.c.step(Now { ns: b.ns }, .Tick) }
+    assert out[0] is .Transmit(_) && b.c.nonce.len() == 32 && b.c.nonce != first
+}
+
+test "the certificate of a chain is its first one" {
+    let a = toy_certificate("a", 256)
+    let chain = a.clone()
+    chain.append_copy(toy_certificate("issuer", 256))
+    assert leaf_of(chain) == .Some(a)
+    let long: Vec<u8> = [0x30, 0x82, 1, 0]
+    long.append_copy(Vec.filled(300, 5))
+    assert (leaf_of(long) ?? []).len() == 260
+    let bads: Vec<Vec<u8>> = [[], [0x30], [0x31, 0, 0, 0], [0x30, 0x80, 0, 0], [0x30, 0x84, 0, 0, 0, 0], [0x30, 0x82, 1, 0], [0x30, 9, 1, 1]]
+    for bad in bads {
+        assert leaf_of(bad) is .None
+    }
+}

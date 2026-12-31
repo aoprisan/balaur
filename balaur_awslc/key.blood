@@ -1,0 +1,109 @@
+/// The client's RSA key: generate it, load it, save it.
+namespace balaur_awslc
+
+/// The same limits as in the security policies.
+priv const MIN_BITS: u32 = 2048
+priv const MAX_BITS: u32 = 4096
+/// Longest encoded private key that is looked at. One of 4096 bits has about 2,350 bytes.
+priv const MAX_KEY_DER: u64 = 8192
+
+/// A private key. Printing it shows nothing. `wipe` it when it's no longer needed; the garbage that
+/// AWS-LC leaves is wiped by AWS-LC.
+pub struct PrivateKey {
+    /// PKCS#1 RSAPrivateKey, checked.
+    priv der: Vec<u8>
+    /// PKCS#1 RSAPublicKey.
+    priv public: Vec<u8>
+}
+
+impl std.Show for PrivateKey {
+    fn show(_x: PrivateKey, mut s: str) { s.push("<redacted>") }
+}
+
+/// Not a key that can be used: another kind, another size, damaged, or protected by a password.
+@derive(Copy, Eq, Show)
+pub struct BadKey {}
+
+/// `bits` can be 2048, 3072 or 4096.
+pub fn PrivateKey.generate(bits: u32) -> PrivateKey needs { Sys } fails { BadKey } {
+    if bits != 2048 && bits != 3072 && bits != 4096 { fail BadKey {} }
+    Sys.err_clear()
+    defer Sys.err_clear()
+    let made = Sys.rsa_new()
+    defer Sys.rsa_free(made)
+    let rsa = made ?? { fail BadKey {} }
+    let number = Sys.bn_new()
+    defer Sys.bn_free(number)
+    let e = number ?? { fail BadKey {} }
+    if Sys.bn_set_word(e, 65537) != 1 || Sys.rsa_generate(rsa, bits.to_i32(), e, .None) != 1 { fail BadKey {} }
+    let der = private_der(rsa)?
+    PrivateKey { der, public: public_der(rsa)? }
+}
+
+/// Reads PKCS#1 or unencrypted PKCS#8, as DER or PEM.
+pub fn PrivateKey.parse(text: [u8]) -> PrivateKey needs { Sys } fails { BadKey } {
+    if text.len() == 0 || text.len() > 2 * MAX_KEY_DER { fail BadKey {} }
+    let der: Vec<u8> = []
+    if text[0] == 0x30 { der = text.to_vec() } else {
+        der = balaur_certs.from_pem("PRIVATE KEY", text)
+            ?? balaur_certs.from_pem("RSA PRIVATE KEY", text)
+            ?? { fail BadKey {} }
+    }
+    if balaur_certs.pkcs8_content(der) is .Some(inner) {
+        std.mem.volatile_zero(mut der)
+        der = inner
+    }
+    let public = try check_private(der)
+    match move public {
+        .Ok(public) => PrivateKey { der: move der, public }
+        .Err(e) => { std.mem.volatile_zero(mut der); fail e }
+    }
+}
+
+priv fn check_private(der: [u8]) -> Vec<u8> needs { Sys } fails { BadKey } {
+    Sys.err_clear()
+    defer Sys.err_clear()
+    let read = Sys.rsa_private(der)
+    defer Sys.rsa_free(read)
+    let rsa = read ?? { fail BadKey {} }
+    let bits = Sys.rsa_bits(rsa)
+    // OPC UA counts in whole bytes.
+    if bits < MIN_BITS || bits > MAX_BITS || bits % 8 != 0 || Sys.rsa_check(rsa) != 1 { fail BadKey {} }
+    public_der(rsa)?
+}
+
+/// As `-----BEGIN RSA PRIVATE KEY-----`, unencrypted: keep the file readable for its owner only.
+pub fn PrivateKey.to_pem(k: PrivateKey) -> str { balaur_certs.to_pem("RSA PRIVATE KEY", k.der) }
+
+/// PKCS#1 RSAPublicKey, for `balaur_certs.self_signed`.
+pub fn PrivateKey.public(k: PrivateKey) -> Vec<u8> { k.public.clone() }
+
+pub fn PrivateKey.wipe(mut k: PrivateKey) {
+    std.mem.volatile_zero(mut k.der)
+    k.der.clear()
+}
+
+priv fn public_der(rsa: Rsa) -> Vec<u8> needs { Sys } fails { BadKey } {
+    balaur_certs.rsa_public_der(number_of(Sys.rsa_n(rsa))?, number_of(Sys.rsa_e(rsa))?)
+}
+
+/// RSAPrivateKey (RFC 8017, A.1.2), with its parts in order.
+priv fn private_der(rsa: Rsa) -> Vec<u8> needs { Sys } fails { BadKey } {
+    let parts: Vec<Vec<u8>> = [
+        number_of(Sys.rsa_n(rsa))?, number_of(Sys.rsa_e(rsa))?, number_of(Sys.rsa_d(rsa))?,
+        number_of(Sys.rsa_p(rsa))?, number_of(Sys.rsa_q(rsa))?, number_of(Sys.rsa_dmp1(rsa))?,
+        number_of(Sys.rsa_dmq1(rsa))?, number_of(Sys.rsa_iqmp(rsa))?,
+    ]
+    let der = balaur_certs.rsa_private_der(parts)
+    for i in 0..parts.len() { std.mem.volatile_zero(mut parts[i]) }
+    der
+}
+
+priv fn number_of(n: Option<Bignum>) -> Vec<u8> needs { Sys } fails { BadKey } {
+    let number = n ?? { fail BadKey {} }
+    let size = Sys.bn_num_bytes(number).to_u64()
+    if size == 0 || size > 512 { fail BadKey {} }
+    let out: Vec<u8> = Vec.filled(size, 0)
+    if Sys.bn_to_bytes(mut out, number) != 1 { fail BadKey {} }
+    out
+}

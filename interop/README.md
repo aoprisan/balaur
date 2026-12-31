@@ -2,8 +2,9 @@
 
 `run.sh` (or `just interop [asyncua] [open62541] [milo]`) builds the reference servers into
 `out/interop` at pinned versions, starts them on this machine, and runs `client/` against each. It
-needs Python 3 with venv, git, CMake, a C compiler, a JDK and Maven, but only for the servers named.
+needs Python 3 with venv, OpenSSL 3 with its headers, git, CMake, a C compiler, a JDK and Maven, but only for the servers named.
 Ports 48401, 48402 and 12686 have to be free. Results: [docs/interop.md](../docs/interop.md).
 
 `vectors.py` writes `balaur/vectors_tests.blood`: every generated structure, and the frames of a
-connection, as asyncua encodes them.
+connection, as asyncua encodes them. `crypto_vectors.py` writes the test data of `balaur_awslc` and
+`balaur_certs`; it needs the network.

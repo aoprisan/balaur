@@ -1,5 +1,6 @@
 /// The client side of a secure channel (Part 6, 6.7 and 7.1; Part 4, 5.6) as a pure state machine:
-/// an event and the time go in, actions come out. It does no I/O and reads no clock.
+/// an event and the time go in, actions come out. It does no I/O and reads no clock. With a policy
+/// other than None it asks `UaCrypto` for nonces, RSA and AES.
 namespace balaur
 
 @derive(Eq, Show)
@@ -28,7 +29,8 @@ pub enum ChannelError {
     ResponseTooLarge
     /// Over a limit that the server set. Nothing was sent.
     RequestTooLarge
-    /// The one answer to every failed check on a received chunk.
+    /// The one answer to every failed check on a received chunk. Also if this side can't sign or
+    /// encrypt, or can't use the server's certificate.
     SecurityFailed
     TimedOut
     /// The token ran out before `step` was called to renew it.
@@ -43,6 +45,11 @@ pub enum ChannelError {
 @derive(Eq, Show)
 pub struct ChannelConfig {
     pub policy: SecurityPolicy = .None
+    /// Means nothing if the policy is None.
+    pub mode: SecurityMode = .SignAndEncrypt
+    /// DER. The channel takes no other than this one and trusts it blindly: check it before. A
+    /// `Session` finds the certificate itself and has it checked by `Trust`, whatever is here.
+    pub server_certificate: Vec<u8> = []
     /// Largest chunk to accept and to send, in bytes: from `MIN_BUFFER` to 16 MiB.
     pub receive_buffer: u32 = 65_536
     pub send_buffer: u32 = 65_536
@@ -179,15 +186,25 @@ pub struct Channel {
     priv last_received: Option<u32>
     priv last_request_id: u32
     priv pending: Vec<Pending>
+    /// `.None` for the policy None.
+    priv peers: Option<Peers>
+    /// For the OpenSecureChannel request that waits for its answer.
+    priv nonce: Vec<u8>
+    /// Keys of `current` and `previous`.
+    priv keys: Vec<TokenKeys>
+}
+
+priv struct TokenKeys {
+    priv token: u32
+    priv send: Keys
+    priv receive: Keys
 }
 
 priv const PROTOCOL_VERSION: u32 = 0
 priv const MAX_BUFFER: u32 = 16_777_216
 
 /// `url` is the endpoint's, as `EndpointUrl.parse` accepts it.
-pub fn Channel.new(url: str, config: ChannelConfig) -> Channel fails { ChannelError } {
-    // Policies other than None need signing and encryption, which don't exist yet (phase 5).
-    if config.policy != .None { fail .Unsupported }
+pub fn Channel.new(url: str, config: ChannelConfig) -> Channel needs { UaCrypto } fails { ChannelError } {
     if url.len() == 0 || url.len() >= MAX_URL { fail .BadUrl }
     for n in [config.receive_buffer, config.send_buffer] {
         if n < MIN_BUFFER || n > MAX_BUFFER { fail .BadConfig }
@@ -197,6 +214,8 @@ pub fn Channel.new(url: str, config: ChannelConfig) -> Channel fails { ChannelEr
     if config.max_in_flight == 0 { fail .BadConfig }
     let max_message = config.limits.max_message
     if max_message < 8192 || max_message > std.u32.MAX.to_u64() { fail .BadConfig }
+    let peers: Option<Peers> = .None
+    if config.policy != .None { peers = .Some(meet(config.policy, config.server_certificate) catch { e => fail crypto_error(e) }) }
     Channel {
         config: config.clone(),
         url: url.clone(),
@@ -216,7 +235,14 @@ pub fn Channel.new(url: str, config: ChannelConfig) -> Channel fails { ChannelEr
         last_received: .None,
         last_request_id: 0,
         pending: [],
+        peers,
+        nonce: [],
+        keys: [],
     }
+}
+
+priv fn crypto_error(e: CryptoError) -> ChannelError {
+    match e { .Unsupported => .Unsupported, .Failed => .SecurityFailed }
 }
 
 pub fn Channel.phase(c: Channel) -> Phase { c.phase }
@@ -241,7 +267,7 @@ pub fn Channel.next_deadline(c: Channel) -> Option<u64> {
 }
 
 /// The only way in. Time runs out first, then the event is handled.
-pub fn Channel.step(mut c: Channel, now: Now, move event: Event) -> Vec<Action> {
+pub fn Channel.step(mut c: Channel, now: Now, move event: Event) -> Vec<Action> needs { UaCrypto } {
     let out: Vec<Action> = []
     try { run_clock(mut c, now, mut out)? } catch { e => shut(mut c, now, e, mut out) }
     if event is .Request { tag, .. } && c.phase != .Open {
@@ -253,7 +279,7 @@ pub fn Channel.step(mut c: Channel, now: Now, move event: Event) -> Vec<Action> 
     out
 }
 
-priv fn handle(mut c: Channel, now: Now, move event: Event, mut out: Vec<Action>) fails { ChannelError } {
+priv fn handle(mut c: Channel, now: Now, move event: Event, mut out: Vec<Action>) needs { UaCrypto } fails { ChannelError } {
     match move event {
         .Tick => {}
         .Close => fail .Closed
@@ -290,7 +316,7 @@ priv fn handle(mut c: Channel, now: Now, move event: Event, mut out: Vec<Action>
 priv fn after_ms(ns: u64, ms: u32) -> u64 { std.u64.saturating_add(ns, ms.to_u64() * 1_000_000) }
 
 /// Everything that happens because of the time alone.
-priv fn run_clock(mut c: Channel, now: Now, mut out: Vec<Action>) fails { ChannelError } {
+priv fn run_clock(mut c: Channel, now: Now, mut out: Vec<Action>) needs { UaCrypto } fails { ChannelError } {
     if c.phase == .Greeting && now.ns >= c.greeting_deadline { fail .TimedOut }
     if c.opening is .Some(o) && now.ns >= o.deadline { fail .TimedOut }
     if c.phase != .Open { return }
@@ -300,7 +326,7 @@ priv fn run_clock(mut c: Channel, now: Now, mut out: Vec<Action>) fails { Channe
         c.pending[i].late = true
         out.push(.Failed { tag: p.tag, error: .TimedOut })
     }
-    if c.previous is .Some(t) && now.ns >= t.accept_until { c.previous = .None }
+    if c.previous is .Some(t) && now.ns >= t.accept_until { retire_previous(mut c) }
     let current = c.current ?? { return }
     if now.ns >= current.expires { fail .TokenExpired }
     if c.opening is .None && now.ns >= current.renew_at {
@@ -312,7 +338,7 @@ priv fn run_clock(mut c: Channel, now: Now, mut out: Vec<Action>) fails { Channe
 
 /// Ends the channel. A fatal error is followed by CloseSecureChannel (Part 6, 7.1.5), except where
 /// the other side is already gone.
-priv fn shut(mut c: Channel, now: Now, move why: ChannelError, mut out: Vec<Action>) {
+priv fn shut(mut c: Channel, now: Now, move why: ChannelError, mut out: Vec<Action>) needs { UaCrypto } {
     let gone = why is .Link(_) | .Server(_)
     if c.phase == .Open && !gone {
         // Nothing more can be done for a peer that doesn't get this.
@@ -329,7 +355,28 @@ priv fn shut(mut c: Channel, now: Now, move why: ChannelError, mut out: Vec<Acti
     c.opening = .None
     c.current = .None
     c.previous = .None
+    wipe(mut c.nonce)
+    drop_keys(mut c)
     out.push(.Closed(move why))
+}
+
+priv fn retire_previous(mut c: Channel) {
+    c.previous = .None
+    drop_keys(mut c)
+}
+
+/// Wipes the keys of tokens that aren't in use.
+priv fn drop_keys(mut c: Channel) {
+    let kept: Vec<TokenKeys> = []
+    while c.keys.len() > 0 {
+        let k = c.keys.pop() ?? { break }
+        let used = (c.current is .Some(t) && t.id == k.token) || (c.previous is .Some(p) && p.id == k.token)
+        if used { kept.push(k) } else {
+            wipe_keys(mut k.send)
+            wipe_keys(mut k.receive)
+        }
+    }
+    c.keys = kept
 }
 
 // ---- sending
@@ -359,21 +406,40 @@ priv fn send_open(
     request_type: balaur.ua.SecurityTokenRequestType,
     deadline: u64,
     mut out: Vec<Action>,
-) fails { ChannelError } {
+) needs { UaCrypto } fails { ChannelError } {
     let request_id = new_request_id(mut c)
+    let secured = c.config.policy != .None
+    wipe(mut c.nonce)
+    if secured {
+        c.nonce = UaCrypto.random(NONCE_LEN) catch { e => fail crypto_error(e) }
+        if c.nonce.len() != NONCE_LEN { fail .SecurityFailed }
+    }
     let body = encode_request(balaur.ua.OpenSecureChannelRequest {
         request_header: header(now, request_id, c.config.open_timeout_ms),
         client_protocol_version: PROTOCOL_VERSION,
         request_type,
-        security_mode: .None,
+        security_mode: mode_on_wire(c.config.policy, c.config.mode),
+        client_nonce: if secured { .Some(c.nonce.clone()) } else { .None },
         requested_lifetime: c.config.lifetime_ms,
     }, c.config.limits)?
     let sequence = Sequence { number: next_sent(mut c), request_id }
-    out.push(.Transmit(open_frame(c.id, c.config.policy.uri(), sequence, body)))
+    let frame: Vec<u8> = match c.peers {
+        .None => open_frame(c.id, c.config.policy.uri(), sequence, body)
+        .Some(peers) => seal_open(c.config.policy, peers, c.id, sequence, body) catch { e => fail crypto_error(e) }
+    }
+    wipe(mut body)
+    // The whole message has to be one chunk (Part 6, 6.7.2.3).
+    if frame.len() > c.send_buffer.to_u64() { fail .RequestTooLarge }
+    out.push(.Transmit(frame))
     c.opening = .Some(Opening { request_id, sent_at: now.ns, deadline })
 }
 
-priv fn send_close(mut c: Channel, now: Now, mut out: Vec<Action>) fails { ChannelError } {
+priv fn mode_on_wire(p: SecurityPolicy, m: SecurityMode) -> balaur.ua.MessageSecurityMode {
+    if p == .None { return .None }
+    match m { .Sign => .Sign, .SignAndEncrypt => .SignAndEncrypt }
+}
+
+priv fn send_close(mut c: Channel, now: Now, mut out: Vec<Action>) needs { UaCrypto } fails { ChannelError } {
     let request_id = new_request_id(mut c)
     let body = encode_request(
         balaur.ua.CloseSecureChannelRequest { request_header: header(now, request_id, 0) },
@@ -390,7 +456,8 @@ priv fn encode_request<T: Codec + Structure>(x: T, limits: Limits) -> Vec<u8> fa
     encode_message(x, limits) catch { e => fail .Encode(e) }
 }
 
-priv fn send_request(mut c: Channel, now: Now, tag: u64, body: [u8], timeout_ns: u64, mut out: Vec<Action>) fails { ChannelError } {
+priv fn send_request(mut c: Channel, now: Now, tag: u64, body: [u8], timeout_ns: u64, mut out: Vec<Action>)
+    needs { UaCrypto } fails { ChannelError } {
     if c.pending.len() >= c.config.max_in_flight { fail .TooManyRequests }
     let request_id = new_request_id(mut c)
     send_chunks(mut c, .Message, request_id, body, mut out)?
@@ -400,9 +467,10 @@ priv fn send_request(mut c: Channel, now: Now, tag: u64, body: [u8], timeout_ns:
 
 /// Splits a message into chunks. The server's limits are checked first, so there is never a reason
 /// to abort a message that is half sent.
-priv fn send_chunks(mut c: Channel, kind: MessageKind, request_id: u32, body: [u8], mut out: Vec<Action>) fails { ChannelError } {
+priv fn send_chunks(mut c: Channel, kind: MessageKind, request_id: u32, body: [u8], mut out: Vec<Action>)
+    needs { UaCrypto } fails { ChannelError } {
     let token = c.current ?? { fail .NotOpen }
-    let room = c.send_buffer.to_u64() - SYMMETRIC_LEN
+    let room = symmetric_room(c.config.policy, c.config.mode, c.send_buffer.to_u64())
     let chunks = if body.len() == 0 { 1 } else { (body.len() - 1) / room + 1 }
     if c.peer_max_message != 0 && body.len() > c.peer_max_message.to_u64() { fail .RequestTooLarge }
     if c.peer_max_chunks != 0 && chunks > c.peer_max_chunks.to_u64() { fail .RequestTooLarge }
@@ -413,14 +481,19 @@ priv fn send_chunks(mut c: Channel, kind: MessageKind, request_id: u32, body: [u
         let sequence = Sequence { number: next_sent(mut c), request_id }
         let flag = if i + 1 == chunks { FINAL } else { INTERMEDIATE }
         let head = SymmetricHeader { channel_id: c.id, token_id: token.id, sequence }
-        put_symmetric(mut bytes, kind, flag, head, body[from..to])
+        if c.config.policy == .None { put_symmetric(mut bytes, kind, flag, head, body[from..to]); continue }
+        let k = c.keys.find_index({ k => k.token == token.id }) ?? { fail .SecurityFailed }
+        let sealed = seal_symmetric(c.config.policy, c.config.mode, c.keys[k].send, kind, flag, head, body[from..to]) catch {
+            e => fail crypto_error(e)
+        }
+        bytes.push_bytes(sealed)
     }
     out.push(.Transmit(bytes.into_vec()))
 }
 
 // ---- receiving
 
-priv fn receive(mut c: Channel, now: Now, move frame: Frame, mut out: Vec<Action>) fails { ChannelError } {
+priv fn receive(mut c: Channel, now: Now, move frame: Frame, mut out: Vec<Action>) needs { UaCrypto } fails { ChannelError } {
     match frame.kind {
         .Error => fail .Server(read_peer_error(frame.rest)?)
         .Acknowledge => {
@@ -450,10 +523,13 @@ priv fn check_sequence(mut c: Channel, number: u32) fails { ChannelError } {
     c.last_received = .Some(number)
 }
 
-priv fn receive_open(mut c: Channel, now: Now, frame: Frame, mut out: Vec<Action>) fails { ChannelError } {
+priv fn receive_open(mut c: Channel, now: Now, frame: Frame, mut out: Vec<Action>) needs { UaCrypto } fails { ChannelError } {
     let opening = c.opening ?? { fail .Unexpected }
     if frame.flag != FINAL { fail .BadMessage }
-    let chunk = read_open(frame.rest)?
+    let chunk: OpenChunk = match c.peers {
+        .None => read_open(frame.rest)?
+        .Some(peers) => open_open(c.config.policy, peers, frame.rest) catch { _ => fail .SecurityFailed }
+    }
     let renewing = c.phase == .Open
     if chunk.policy_uri != std.bytes.of_str(c.config.policy.uri()) { fail .SecurityFailed }
     if renewing && chunk.channel_id != c.id { fail .SecurityFailed }
@@ -472,6 +548,17 @@ priv fn receive_open(mut c: Channel, now: Now, frame: Frame, mut out: Vec<Action
     if given.channel_id == 0 || given.channel_id != chunk.channel_id { fail .SecurityFailed }
     if given.revised_lifetime == 0 { fail .BadNegotiation }
     if c.current is .Some(t) && t.id == given.token_id { fail .SecurityFailed }
+    if c.config.policy != .None {
+        let theirs = answer.server_nonce ?? []
+        if theirs.len() != NONCE_LEN { fail .SecurityFailed }
+        c.keys.push(TokenKeys {
+            token: given.token_id,
+            send: derive_keys(c.config.policy, theirs, c.nonce),
+            receive: derive_keys(c.config.policy, c.nonce, theirs),
+        })
+        wipe(mut c.nonce)
+        wipe(mut theirs)
+    }
     let lifetime = given.revised_lifetime.to_u64() * 1_000_000
     c.previous = c.current
     c.current = .Some(Token {
@@ -480,23 +567,35 @@ priv fn receive_open(mut c: Channel, now: Now, frame: Frame, mut out: Vec<Action
         expires: std.u64.saturating_add(opening.sent_at, lifetime),
         accept_until: std.u64.saturating_add(now.ns, lifetime / 4 * 5),
     })
+    // A token that was previous until now is gone.
+    drop_keys(mut c)
     c.id = given.channel_id
     c.opening = .None
     c.phase = .Open
     out.push(if renewing { .Renewed } else { .Opened })
 }
 
-priv fn receive_chunk(mut c: Channel, frame: Frame, mut out: Vec<Action>) fails { ChannelError } {
+priv fn receive_chunk(mut c: Channel, frame: Frame, mut out: Vec<Action>) needs { UaCrypto } fails { ChannelError } {
     if c.phase != .Open { fail .Unexpected }
     if frame.flag != FINAL && frame.flag != INTERMEDIATE && frame.flag != ABORT { fail .BadMessage }
     let head = read_symmetric(frame.rest)?
     if head.channel_id != c.id { fail .SecurityFailed }
-    check_token(mut c, head.token_id)?
-    check_sequence(mut c, head.sequence.number)?
-    let request_id = head.sequence.request_id
+    check_token(c, head.token_id)?
+    let sequence = head.sequence
+    let body: Vec<u8> = []
+    if c.config.policy == .None { body = frame.rest[SYMMETRIC_LEN - HEADER_LEN..frame.rest.len()].to_vec() } else {
+        let k = c.keys.find_index({ k => k.token == head.token_id }) ?? { fail .SecurityFailed }
+        let opened = open_symmetric(c.config.policy, c.config.mode, c.keys[k].receive, frame) catch { _ => fail .SecurityFailed }
+        sequence = opened.0
+        body = opened.1.clone()
+    }
+    // The first chunk with the new token retires the old one (Part 6, 6.7.4), but only one that
+    // really comes from the server.
+    if c.current is .Some(t) && t.id == head.token_id { retire_previous(mut c) }
+    check_sequence(mut c, sequence.number)?
+    let request_id = sequence.request_id
     let index = c.pending.find_index({ p => p.request_id == request_id }) ?? { fail .SecurityFailed }
     let request = c.pending[index]
-    let body = frame.rest[SYMMETRIC_LEN - HEADER_LEN..frame.rest.len()]
 
     let held = Partial { request_id, chunks: 0, body: [] }
     if c.partial.take() is .Some(p) { held = p }
@@ -511,7 +610,7 @@ priv fn receive_chunk(mut c: Channel, frame: Frame, mut out: Vec<Action>) fails 
     if held.chunks >= c.config.max_chunks { fail .ResponseTooLarge }
     if body.len() > c.config.limits.max_message - held.body.len() { fail .ResponseTooLarge }
     held.chunks += 1
-    held.body.append_copy(body.to_vec())
+    held.body.append_move(move body)
     if frame.flag == INTERMEDIATE {
         c.partial = .Some(move held)
         return
@@ -521,13 +620,9 @@ priv fn receive_chunk(mut c: Channel, frame: Frame, mut out: Vec<Action>) fails 
     out.push(if request.late { .Late { tag: request.tag, body: whole } } else { .Response { tag: request.tag, body: whole } })
 }
 
-/// The first chunk with the new token retires the old one (Part 6, 6.7.4). `run_clock` has already
-/// dropped an old token that is past its time.
-priv fn check_token(mut c: Channel, id: u32) fails { ChannelError } {
-    if c.current is .Some(t) && t.id == id {
-        c.previous = .None
-        return
-    }
+/// `run_clock` has already dropped an old token that is past its time.
+priv fn check_token(c: Channel, id: u32) fails { ChannelError } {
+    if c.current is .Some(t) && t.id == id { return }
     if c.previous is .Some(t) && t.id == id { return }
     fail .SecurityFailed
 }

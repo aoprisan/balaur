@@ -4,15 +4,21 @@ namespace interop_client
 priv const FAST: balaur.SubscriptionSettings =
     balaur.SubscriptionSettings { interval_ms: 100.0, keep_alive_count: 10, lifetime_count: 600 }
 
+/// How to open a session.
+priv struct Access {
+    priv config: balaur.SessionConfig = balaur.SessionConfig {}
+    priv who: balaur.Identity = .Anonymous
+}
+
 /// A session that changes the variable, and one that watches it.
 priv linear struct Pair { priv writer: balaur.Session, priv watcher: balaur.Session }
 
-priv fn open(url: str, config: balaur.SessionConfig) -> balaur.Session
-    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
-    balaur.Session.open(url, .Anonymous, config) catch { e => fail broken("session", "$e") }
+priv fn open(url: str, config: balaur.SessionConfig, who: balaur.Identity) -> balaur.Session
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock } fails { Broken } {
+    balaur.Session.open(url, who, config) catch { e => fail broken("session", "$e") }
 }
 
-priv fn find(mut s: balaur.Session, level: str) -> balaur.NodeId needs { balaur.Link, std.sys.Clock } fails { Broken } {
+priv fn find(mut s: balaur.Session, level: str) -> balaur.NodeId needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
     let path = balaur.path_from(objects(), names_in(level)?)
     let found = s.translate([path]) catch { e => fail broken("translate", "$e") }
     let targets = found[0].targets ?? []
@@ -20,13 +26,13 @@ priv fn find(mut s: balaur.Session, level: str) -> balaur.NodeId needs { balaur.
     targets[0].target_id.node.clone()
 }
 
-priv fn put(mut s: balaur.Session, node: balaur.NodeId, value: i32) needs { balaur.Link, std.sys.Clock } fails { Broken } {
+priv fn put(mut s: balaur.Session, node: balaur.NodeId, value: i32) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
     let status = s.write_value(node, .Int32(value)) catch { e => fail broken("write", "$e") }
     if !status.is_good() { fail broken("write", "$status") }
 }
 
 /// Subscribes to the variable.
-priv fn watch(mut s: balaur.Session, node: balaur.NodeId, queue: u32) -> balaur.Subscription needs { balaur.Link, std.sys.Clock } fails { Broken } {
+priv fn watch(mut s: balaur.Session, node: balaur.NodeId, queue: u32) -> balaur.Subscription needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
     let key = s.subscribe(FAST) catch { e => fail broken("subscribe", "$e") }
     let item = balaur.watch(node)
     item.sampling_ms = 0.0
@@ -37,7 +43,7 @@ priv fn watch(mut s: balaur.Session, node: balaur.NodeId, queue: u32) -> balaur.
 }
 
 /// What arrives until the value `last`, as text: values, `+` for an overflow, and other notices.
-priv fn values_to(mut s: balaur.Session, last: i32) -> str needs { balaur.Link, std.sys.Clock } fails { Broken } {
+priv fn values_to(mut s: balaur.Session, last: i32) -> str needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
     let out = ""
     let until = std.sys.Clock.now() + 5_000_000_000
     while std.sys.Clock.now() < until {
@@ -62,7 +68,8 @@ priv fn values_to(mut s: balaur.Session, last: i32) -> str needs { balaur.Link, 
 
 priv fn expect(step: str, got: str, wanted: str) fails { Broken } { if got != wanted { fail broken(step, "got $got, not $wanted") } }
 
-priv fn use_pair(mut p: Pair, level: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+priv fn use_pair(mut p: Pair, level: str, who: balaur.Identity) -> balaur.Fate
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
     let node = find(mut p.writer, level)?
     put(mut p.writer, node, 0)?
     let key = watch(mut p.watcher, node, 10)?
@@ -80,7 +87,7 @@ priv fn use_pair(mut p: Pair, level: str) needs { balaur.Link, balaur.UaCrypto, 
     // Nobody listens, and then the connection is replaced. What the server sent into the old one has to
     // come again.
     for n in 6..9i32 { put(mut p.writer, node, n)?; p.writer.poll(250) catch { e => fail broken("idling", "$e") } }
-    let report = p.watcher.reconnect(.Anonymous) catch { e => fail broken("reconnect", "$e") }
+    let report = p.watcher.reconnect(who) catch { e => fail broken("reconnect", "$e") }
     if !report.same_session || report.subscriptions[0].fate != .Kept { fail broken("reconnect", "$report") }
     // The first is here already, so it came by Republish and not with the next Publish response.
     let first = p.watcher.next_notice(0) catch { e => fail broken("after reconnecting", "$e") }
@@ -127,29 +134,37 @@ priv fn use_pair(mut p: Pair, level: str) needs { balaur.Link, balaur.UaCrypto, 
     let away = (p.watcher.timeout_ms() * 1.6).to_u64() / 1000 + 1
     for n in 0..away.to_i32() { put(mut p.writer, node, 20 + n)?; p.writer.poll(1000) catch { e => fail broken("idling", "$e") } }
     put(mut p.writer, node, 100)?
-    let report = p.watcher.reconnect(.Anonymous) catch { e => fail broken("reconnect after the session's end", "$e") }
+    let report = p.watcher.reconnect(who) catch { e => fail broken("reconnect after the session's end", "$e") }
     let got = values_to(mut p.watcher, 100)?
     say("reconnect after $away s: same session ${report.same_session}, ${report.subscriptions[0].fate}, then $got")
+    report.subscriptions[0].fate
 }
 
-priv fn exercise_subscriptions(url: str, level: str)
-    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
-    let watcher = open(url, balaur.SessionConfig { session_name: .Some("balaur watcher"), session_timeout_ms: 5000 })?
-    let writer = match move (try open(url, balaur.SessionConfig { session_name: .Some("balaur writer") })) {
+/// Says what became of the subscription after the session had ended.
+priv fn exercise_subscriptions(url: str, level: str, access: Access = Access {}) -> balaur.Fate
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    let watcher_config = access.config.clone()
+    watcher_config.session_name = .Some("balaur watcher")
+    watcher_config.session_timeout_ms = 5000
+    let writer_config = access.config.clone()
+    writer_config.session_name = .Some("balaur writer")
+    let watcher = open(url, watcher_config, access.who)?
+    let writer = match move (try open(url, writer_config, access.who)) {
         .Ok(s) => move s
         .Err(e) => { let _ = watcher.close(); fail e }
     }
     let p = Pair { writer: move writer, watcher: move watcher }
-    let result = try use_pair(mut p, level)
+    let result = try use_pair(mut p, level, access.who)
     let Pair { writer, watcher } = move p
     let _ = writer.close()
     let closed = watcher.close()
-    result?
+    let fate = result?
     if closed is .Err(e) { fail broken("close", "$e") }
+    fate
 }
 
-priv fn restart_with(mut s: balaur.Session, level: str)
-    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+priv fn restart_with(mut s: balaur.Session, level: str, who: balaur.Identity)
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
     let node = find(mut s, level)?
     put(mut s, node, 1)?
     watch(mut s, node, 10)?
@@ -163,7 +178,7 @@ priv fn restart_with(mut s: balaur.Session, level: str)
         if result is .Err(e) { why = "$e" }
     }
     let backoff = balaur.Backoff { first_ms: 200, max_ms: 2000, attempts: 20 }
-    let r = s.reconnect(.Anonymous, backoff) catch { e => fail broken("reconnect", "$e") }
+    let r = s.reconnect(who, backoff) catch { e => fail broken("reconnect", "$e") }
     if r.same_session || r.subscriptions[0].fate != .Recreated || r.dropped.len() > 0 { fail broken("reconnect", "$r") }
     put(mut s, node, 77)?
     let got = values_to(mut s, 77)?
@@ -172,10 +187,10 @@ priv fn restart_with(mut s: balaur.Session, level: str)
 }
 
 /// The caller has to restart the server when it reads "waiting".
-priv fn survive_restart(url: str, level: str)
-    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
-    let s = open(url, balaur.SessionConfig {})?
-    let result = try restart_with(mut s, level)
+priv fn survive_restart(url: str, level: str, access: Access = Access {})
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    let s = open(url, access.config, access.who)?
+    let result = try restart_with(mut s, level, access.who)
     let _ = s.close()
     result?
 }

@@ -67,17 +67,19 @@ phase 5.
 
 ## Phase 5: security (`balaur_awslc`)
 
-- [ ] Direct AWS-LC bindings, no C shim: OAEP, CBC, PKCS#1 v1.5 and PSS (see phase0.md)
-- [ ] Test-only check of the bindings against the pinned headers
-- [ ] P_SHA256 key derivation, with vectors
-- [ ] `Basic256Sha256`, then `Aes128_Sha256_RsaOaep`, then `Aes256_Sha256_RsaPss`; Sign and SignAndEncrypt
-- [ ] Receive path: decrypt, verify in constant time, then padding; one error for every failure
-- [ ] 2048, 3072 and 4096-bit keys, including the extra padding-size byte
-- [ ] Encrypted passwords with the server nonce
-- [ ] Trust list, rejected folder, validity, key size, application URI; endpoint downgrade check
-- [ ] Own certificate: documented `openssl` commands, then pure Blood
-- [ ] NIST and Wycheproof vectors, plus checks both ways against OpenSSL
-- [ ] Interop with two servers, including an accepted TransferSubscriptions
+- [x] Direct AWS-LC bindings, no C shim: OAEP, CBC, PKCS#1 v1.5 and PSS (see phase0.md)
+- [x] Test-only check of the bindings against the pinned headers
+- [x] P_SHA256 key derivation, with vectors
+- [x] `Basic256Sha256`, then `Aes128_Sha256_RsaOaep`, then `Aes256_Sha256_RsaPss`; Sign and SignAndEncrypt
+- [x] Receive path: decrypt, verify in constant time, then padding; one error for every failure
+- [x] 2048, 3072 and 4096-bit keys, including the extra padding-size byte
+- [x] Encrypted passwords with the server nonce
+- [x] Trust list, rejected folder, validity, key size, application URI; endpoint downgrade check
+- [x] Own certificate: documented `openssl` commands, then pure Blood
+- [x] NIST and Wycheproof vectors, plus checks both ways against OpenSSL
+- [x] Interop with two servers, including an accepted TransferSubscriptions
+
+Findings: `docs/phase5.md`. Milo accepted the transfer; asyncua and open62541 did not.
 
 ## Phase 6 (optional, ask first): pure-Blood crypto
 

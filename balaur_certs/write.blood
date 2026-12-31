@@ -1,0 +1,233 @@
+/// Makes self-signed certificates for OPC UA clients, and PEM text.
+namespace balaur_certs
+
+pub struct Application {
+    pub name: str
+    pub organization: str
+    /// Has to be `SessionConfig.application_uri`, too, and unique to this installation: for example
+    /// `urn:` + host + `:` + program.
+    pub uri: str
+    pub dns_names: Vec<str> = []
+    /// 4 or 16 bytes each.
+    pub addresses: Vec<Vec<u8>> = []
+}
+
+@derive(Eq, Show)
+pub enum WriteError {
+    /// Which field, or how, is wrong.
+    Bad { field: str }
+    Crypto(balaur.CryptoError)
+}
+
+/// A certificate for `app` with the key that `UaCrypto` signs with. `public_key` is the same key as a
+/// PKCS#1 RSAPublicKey, `serial` has 16 random bytes, and the times are seconds since 1970.
+///
+/// It says what Part 6, 6.2.2 asks for, for a client only.
+pub fn self_signed(app: Application, public_key: [u8], serial: [u8; 16], from: i64, to: i64) -> Vec<u8>
+    needs { balaur.UaCrypto } fails { WriteError } {
+    let info = tbs(app, public_key, serial, from, to)?
+    let signature = balaur.UaCrypto.asymmetric_sign(.Basic256Sha256, info) catch { e => fail .Crypto(e) }
+    let parts = info
+    parts.append_move(pkcs1_algorithm(11))
+    parts.append_move(der_bit_string(signature, 0))
+    let der = der_value(SEQUENCE, parts)
+    // Whatever is written has to be readable, and signed with the key that it names.
+    let c = Certificate.parse(der) catch { Malformed {} => fail .Bad { field: "public_key" } }
+    if !is_signed_by(c, c) { fail .Bad { field: "public_key" } }
+    der
+}
+
+priv fn tbs(app: Application, public_key: [u8], serial: [u8; 16], from: i64, to: i64) -> Vec<u8> fails { WriteError } {
+    if !is_ia5(app.uri) || !app.uri.contains(":") { fail .Bad { field: "uri" } }
+    for d in app.dns_names { if !is_ia5(d) { fail .Bad { field: "dns_names" } } }
+    for a in app.addresses { if a.len() != 4 && a.len() != 16 { fail .Bad { field: "addresses" } } }
+    // X.520 limits both names to 64 characters.
+    for (field, text) in [("name", app.name.clone()), ("organization", app.organization.clone())] {
+        if text.is_empty() || text.len() > 64 { fail .Bad { field: field.clone() } }
+    }
+    if to <= from { fail .Bad { field: "to" } }
+    if public_key.len() == 0 || public_key[0] != SEQUENCE { fail .Bad { field: "public_key" } }
+
+    let name = der_name(app)
+    let validity = der_time(from)?
+    validity.append_move(der_time(to)?)
+    let key = der_value(SEQUENCE, joined([der_value(OID, OID_RSA), der_value(NULL, [])]))
+    key.append_move(der_bit_string(public_key, 0))
+    let spki = der_value(SEQUENCE, key)
+
+    let names: Vec<u8> = der_value(0x86, std.bytes.of_str(app.uri))
+    for d in app.dns_names { names.append_move(der_value(0x82, std.bytes.of_str(d))) }
+    for a in app.addresses { names.append_move(der_value(0x87, a)) }
+    // SHA-1 only names the key here (RFC 5280, 4.2.1.2).
+    let key_id = std.crypto.sha1(public_key).to_vec()
+    let extensions = joined([
+        // Not a CA, but the key may sign this certificate itself.
+        extension(EXT_CONSTRAINTS, true, der_value(SEQUENCE, [])),
+        // digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment and keyCertSign.
+        extension(EXT_KEY_USAGE, true, der_bit_string([0xf4], 2)),
+        extension(EXT_PURPOSES, false, der_value(SEQUENCE, der_value(OID, joined([OID_PURPOSE.to_vec(), [2]])))),
+        extension(EXT_NAMES, false, der_value(SEQUENCE, names)),
+        extension(14, false, der_value(OCTET_STRING, key_id)),
+        extension(35, false, der_value(SEQUENCE, der_value(0x80, key_id))),
+    ])
+    // Never zero.
+    let number = serial.to_vec()
+    number[0] = number[0] & 0x7f | 0x40
+    let body = joined([
+        der_value(0xa0, der_value(INTEGER, [2])),
+        der_value(INTEGER, number),
+        pkcs1_algorithm(11),
+        name.clone(),
+        der_value(SEQUENCE, validity),
+        name,
+        spki,
+        der_value(0xa3, der_value(SEQUENCE, extensions)),
+    ])
+    der_value(SEQUENCE, body)
+}
+
+priv fn is_ia5(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    bytes.len() > 0 && bytes.len() <= 1000 && bytes.all({ b => b > 0x20 && b < 0x7f })
+}
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.append_copy(p.clone()) }
+    out
+}
+
+priv fn der_value(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [tag]
+    let n = body.len()
+    if n < 0x80 { out.push(n.to_u8()) } else {
+        let digits: u64 = if n < 0x100 { 1 } else if n < 0x10000 { 2 } else { 3 }
+        out.push(0x80 | digits.to_u8())
+        for i in 0..digits { out.push((n >> (8 * (digits - 1 - i))).to_u8()) }
+    }
+    out.append_copy(body.to_vec())
+    out
+}
+
+/// A number without leading zeros, as INTEGER.
+priv fn der_unsigned(magnitude: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = if magnitude.len() == 0 || magnitude[0] >= 0x80 { [0] } else { [] }
+    body.append_copy(magnitude.to_vec())
+    der_value(INTEGER, body)
+}
+
+priv fn der_bit_string(bytes: [u8], unused: u8) -> Vec<u8> {
+    let body: Vec<u8> = [unused]
+    body.append_copy(bytes.to_vec())
+    der_value(BIT_STRING, body)
+}
+
+priv fn pkcs1_algorithm(n: u8) -> Vec<u8> {
+    der_value(SEQUENCE, joined([der_value(OID, joined([OID_PKCS1.to_vec(), [n]])), der_value(NULL, [])]))
+}
+
+priv fn extension(number: u8, critical: bool, value: Vec<u8>) -> Vec<u8> {
+    let parts = der_value(OID, joined([OID_EXTENSION.to_vec(), [number]]))
+    if critical { parts.append_move(der_value(BOOLEAN, [0xff])) }
+    parts.append_move(der_value(OCTET_STRING, value))
+    der_value(SEQUENCE, parts)
+}
+
+/// CN and O, as UTF8String.
+priv fn der_name(app: Application) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (kind, text) in [(10u8, app.organization.clone()), (3u8, app.name.clone())] {
+        let pair = der_value(OID, [0x55, 0x04, kind])
+        pair.append_move(der_value(0x0c, std.bytes.of_str(text)))
+        out.append_move(der_value(0x31, der_value(SEQUENCE, pair)))
+    }
+    der_value(SEQUENCE, out)
+}
+
+/// UTCTime until 2049, then GeneralizedTime (RFC 5280, 4.1.2.5).
+priv fn der_time(seconds: i64) -> Vec<u8> fails { WriteError } {
+    // From 1970 to the end of 2199.
+    if seconds < 0 || seconds >= 7_258_118_400 { fail .Bad { field: "from" } }
+    let text = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: seconds * 1_000_000_000 }), "%Y%m%d%H%M%SZ")
+    let digits = std.bytes.of_str(text)
+    if digits.len() != 15 { fail .Bad { field: "from" } }
+    if seconds < 2_524_608_000 { der_value(0x17, digits[2..15]) } else { der_value(0x18, digits) }
+}
+
+// ---- PEM
+
+pub fn to_pem(label: str, der: [u8]) -> str {
+    let body = std.enc.base64_str(der, .Standard)
+    let out = "-----BEGIN $label-----\n"
+    let i: u64 = 0
+    while i < body.len() {
+        let end = std.num.min<u64>(i + 64, body.len())
+        out.push(body[i..end])
+        out.push("\n")
+        i = end
+    }
+    out.push("-----END $label-----\n")
+    out
+}
+
+/// The first block with this label. Text around it is ignored.
+pub fn from_pem(label: str, text: [u8]) -> Vec<u8> fails { Malformed } {
+    let all = std.text.from_utf8_slice(text) catch { _ => fail Malformed {} }
+    let inside = false
+    let body: Vec<u8> = []
+    // Room for all of it, so that no copy stays behind when it grows.
+    body.reserve(text.len())
+    for line in all.lines() {
+        let row = line.trim()
+        if row == "-----BEGIN $label-----" { inside = true } else if row == "-----END $label-----" && inside {
+            let out = try std.enc.base64_decode_vec(body, .Standard)
+            // It may be a private key.
+            std.mem.volatile_zero(mut body)
+            return match move out { .Ok(der) => der, .Err(_) => fail Malformed {} }
+        } else if inside { body.append_copy(std.bytes.of_str(row)) }
+    }
+    fail Malformed {}
+}
+
+// ---- RSA keys
+
+/// PKCS#1 RSAPublicKey, from big-endian numbers.
+pub fn rsa_public_der(modulus: [u8], exponent: [u8]) -> Vec<u8> {
+    der_value(SEQUENCE, joined([der_unsigned(modulus), der_unsigned(exponent)]))
+}
+
+/// PKCS#1 RSAPrivateKey, from n, e, d, p, q, d mod p-1, d mod q-1 and q^-1 mod p. No copy stays behind.
+pub fn rsa_private_der(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.reserve(5000)
+    body.append_move(der_value(INTEGER, [0]))
+    for p in parts {
+        let number = der_unsigned(p)
+        body.append_copy(number.clone())
+        std.mem.volatile_zero(mut number)
+    }
+    let der = der_value(SEQUENCE, body)
+    std.mem.volatile_zero(mut body)
+    der
+}
+
+/// The PKCS#1 key inside an unencrypted PKCS#8 PrivateKeyInfo with an RSA key, `.None` for anything else.
+pub fn pkcs8_content(der: [u8]) -> Option<Vec<u8>> {
+    let found = try pkcs8_span(der)
+    if found is .Ok(s) { .Some(at(der, s)) } else { .None }
+}
+
+priv fn pkcs8_span(der: [u8]) -> std.bytes.Span fails { tls.BadDer } {
+    if der.len() > MAX_CERTIFICATE { fail tls.BadDer { at: 0 } }
+    let top = tls.DerReader.new(der)
+    let whole = top.expect(der, SEQUENCE)?
+    top.finish()?
+    let r = top.enter(whole)?
+    let version = r.expect(der, INTEGER)?
+    tls.der_u64(der, version)?
+    let algorithm = r.expect(der, SEQUENCE)?
+    let a = r.enter(algorithm)?
+    let name = a.expect(der, OID)?
+    if at(der, tls.der_oid(der, name)?) != OID_RSA.to_vec() { fail tls.BadDer { at: 0 } }
+    r.expect(der, OCTET_STRING)?.body
+}

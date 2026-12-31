@@ -5,7 +5,7 @@ default:
     @just --list
 
 # The finish gate for every phase
-all: check test lint gen-check
+all: check test lint gen-check check-bindings
 
 check:
     blood check --all-errors
@@ -24,9 +24,17 @@ gen:
 gen-check:
     blood run codegen -- --check
 
+# Compare the C declarations in Blood with the headers of the AWS-LC that is linked (needs Python and Clang)
+check-bindings:
+    python3 balaur_awslc/check_bindings.py
+
 # Rewrite the test vectors with another OPC UA stack (needs Python and asyncua 3.0.1)
 vectors:
     python3 interop/vectors.py
+
+# The same for cryptography (needs Python, asyncua 3.0.1, cryptography, and the network)
+crypto-vectors:
+    python3 interop/crypto_vectors.py
 
 # Run against real servers: all of them, or those named (asyncua, open62541, milo)
 interop *servers:

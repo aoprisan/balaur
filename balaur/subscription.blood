@@ -178,7 +178,7 @@ priv fn state_of(s: Session, key: Subscription) -> u64 fails { ClientError } {
 
 /// Creates a subscription, which watches nothing yet.
 pub fn Session.subscribe(mut s: Session, settings: SubscriptionSettings = SubscriptionSettings {}) -> Subscription
-    needs { Link, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let terms = create_remote(mut s, settings)?
     s.feed.last_key += 1
     let key = Subscription { key: s.feed.last_key }
@@ -190,7 +190,7 @@ pub fn Session.subscribe(mut s: Session, settings: SubscriptionSettings = Subscr
 }
 
 priv fn create_remote(mut s: Session, settings: SubscriptionSettings) -> SubscriptionTerms
-    needs { Link, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let a: balaur.ua.CreateSubscriptionResponse = exchange(mut s, balaur.ua.CreateSubscriptionRequest {
         requested_publishing_interval: settings.interval_ms,
         requested_lifetime_count: settings.lifetime_count,
@@ -219,7 +219,7 @@ pub fn Session.terms(s: Session, subscription: Subscription) -> SubscriptionTerm
 /// Changes the settings, except for `publishing` and `timestamps`: for the first there is
 /// `set_publishing`, and the second applies to items created or changed from now on.
 pub fn Session.modify_subscription(mut s: Session, subscription: Subscription, settings: SubscriptionSettings) -> SubscriptionTerms
-    needs { Link, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let i = state_of(s, subscription)?
     let id = s.feed.all[i].terms.id
     let a: balaur.ua.ModifySubscriptionResponse = exchange(mut s, balaur.ua.ModifySubscriptionRequest {
@@ -245,7 +245,7 @@ pub fn Session.modify_subscription(mut s: Session, subscription: Subscription, s
 
 /// Turns reporting on or off. While it's off, the server goes on filling the queues of the items.
 pub fn Session.set_publishing(mut s: Session, subscriptions: [Subscription], publishing: bool) -> Vec<StatusCode>
-    needs { Link, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     if subscriptions.len() == 0 { return [] }
     let ids: Vec<u32> = []
     for k in subscriptions { ids.push(s.feed.all[state_of(s, k)?].terms.id) }
@@ -262,7 +262,7 @@ pub fn Session.set_publishing(mut s: Session, subscriptions: [Subscription], pub
 
 /// Ends subscriptions. Notices that are already here can still be taken.
 pub fn Session.unsubscribe(mut s: Session, subscriptions: [Subscription]) -> Vec<StatusCode>
-    needs { Link, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     if subscriptions.len() == 0 { return [] }
     let ids: Vec<u32> = []
     for k in subscriptions { ids.push(s.feed.all[state_of(s, k)?].terms.id) }
@@ -294,7 +294,7 @@ priv fn drop_acks(mut f: Feed, id: u32) {
 /// If a request times out, the server may still have created its items: values can come with handles that
 /// aren't in any result.
 pub fn Session.monitor(mut s: Session, subscription: Subscription, items: [MonitorItem]) -> Vec<Monitored>
-    needs { Link, std.sys.Clock } fails { MonitorError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { MonitorError } {
     let handles: Vec<u32> = []
     for _ in items {
         s.feed.last_handle += 1
@@ -305,7 +305,7 @@ pub fn Session.monitor(mut s: Session, subscription: Subscription, items: [Monit
 
 /// Creates items with the given handles, and keeps those that the server takes.
 priv fn monitor_as(mut s: Session, key: Subscription, items: [MonitorItem], handles: [u32]) -> Vec<Monitored>
-    needs { Link, std.sys.Clock } fails { MonitorError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { MonitorError } {
     let size = batch_size(s, s.limits.monitored_items)
     let done: Vec<Monitored> = []
     while done.len() < items.len() {
@@ -360,7 +360,7 @@ pub struct ItemChange {
 /// Changes how items are watched, one result for each. If one request fails, the call fails, but
 /// changes from requests before it hold.
 pub fn Session.modify_items(mut s: Session, subscription: Subscription, changes: [ItemChange]) -> Vec<Monitored>
-    needs { Link, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let size = batch_size(s, s.limits.monitored_items)
     let out: Vec<Monitored> = []
     while out.len() < changes.len() {
@@ -411,7 +411,7 @@ priv fn remote_id(x: SubscriptionState, handle: u32) -> u32 {
 
 /// Stops watching items, one result for each. Values that the server has already sent can still come.
 pub fn Session.unmonitor(mut s: Session, subscription: Subscription, handles: [u32]) -> Vec<StatusCode>
-    needs { Link, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let size = batch_size(s, s.limits.monitored_items)
     let out: Vec<StatusCode> = []
     while out.len() < handles.len() {
@@ -442,7 +442,7 @@ pub fn Session.unmonitor(mut s: Session, subscription: Subscription, handles: [u
 /// can take longer than `ms`.
 ///
 /// After an error nothing is lost yet: `Session.reconnect` gets what the server still has.
-pub fn Session.next_notice(mut s: Session, ms: u32) -> Option<Notice> needs { Link, std.sys.Clock } fails { ClientError } {
+pub fn Session.next_notice(mut s: Session, ms: u32) -> Option<Notice> needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     if s.feed.out.len() == 0 {
         listen(mut s, ms, true) catch {
             e => {
@@ -458,11 +458,11 @@ pub fn Session.next_notice(mut s: Session, ms: u32) -> Option<Notice> needs { Li
 
 /// Keeps the channel, the session and the subscriptions alive for `ms`. Notices wait for
 /// `next_notice`.
-pub fn Session.poll(mut s: Session, ms: u32) needs { Link, std.sys.Clock } fails { ClientError } {
+pub fn Session.poll(mut s: Session, ms: u32) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     listen(mut s, ms, false)?
 }
 
-priv fn listen(mut s: Session, ms: u32, for_notice: bool) needs { Link, std.sys.Clock } fails { ClientError } {
+priv fn listen(mut s: Session, ms: u32, for_notice: bool) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     // Only time spent listening counts as silence.
     let started = std.sys.Clock.now()
     for i in 0..s.feed.all.len() {
@@ -477,7 +477,7 @@ priv fn listen(mut s: Session, ms: u32, for_notice: bool) needs { Link, std.sys.
     }
 }
 
-priv fn listen_until(mut s: Session, until: u64, for_notice: bool) needs { Link, std.sys.Clock } fails { ClientError } {
+priv fn listen_until(mut s: Session, until: u64, for_notice: bool) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     if s.feed.problem is .Some(e) {
         let error = e.clone()
         s.feed.problem = .None
@@ -523,7 +523,7 @@ priv fn period_ns(t: SubscriptionTerms) -> u64 {
 }
 
 /// Sends Publish requests until enough of them are waiting at the server.
-priv fn ask(mut s: Session) needs { Link, std.sys.Clock } fails { ClientError } {
+priv fn ask(mut s: Session) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let now = std.sys.Clock.now()
     if s.feed.all.len() == 0 || now < s.feed.pause_until || s.feed.out.len() >= s.config.max_notices.to_u64() { return }
     let wanted = std.num.max<u64>(s.config.publish_requests.to_u64(), s.feed.all.len() + 1)
@@ -700,7 +700,7 @@ priv enum Repeated {
 }
 
 /// Asks for the next message of the subscription at `i` again.
-priv fn republish(mut s: Session, i: u64) -> Repeated needs { Link, std.sys.Clock } fails { ClientError } {
+priv fn republish(mut s: Session, i: u64) -> Repeated needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let number = s.feed.all[i].queue.expected
     let id = s.feed.all[i].terms.id
     let key = s.feed.all[i].key
@@ -745,7 +745,7 @@ priv fn ends_session(status: StatusCode) -> bool {
 
 /// Closes the gaps: each missing message comes by Republish, or counts as lost. No Publish request goes
 /// out meanwhile, since new messages could push the old ones out of the server's queue.
-priv fn repair(mut s: Session) needs { Link, std.sys.Clock } fails { ClientError } {
+priv fn repair(mut s: Session) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     while s.feed.all.find_index({ x => missing(x.queue) is .Some(_) }) is .Some(i) {
         let key = s.feed.all[i].key
         let number = s.feed.all[i].queue.expected

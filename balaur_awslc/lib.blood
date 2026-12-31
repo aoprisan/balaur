@@ -1,4 +1,0 @@
-/// `UaCrypto` over AWS-LC, called directly without a C shim (see docs/phase0.md).
-///
-/// Skeleton only. Arrives in phase 5.
-namespace balaur_awslc

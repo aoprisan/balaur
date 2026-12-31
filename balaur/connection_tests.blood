@@ -106,22 +106,19 @@ priv layer BoastfulCrypto: UaCrypto {
     fn check_policy(_policy: SecurityPolicy) {}
     fn random(_n: u64) -> Vec<u8> { [] }
     fn certificate() -> Vec<u8> { [] }
-    fn thumbprint(_certificate: [u8]) -> Vec<u8> { [] }
+    fn key_bytes(_certificate: [u8]) -> u64 { 256 }
     fn asymmetric_sign(_policy: SecurityPolicy, _data: [u8]) -> Vec<u8> { [] }
     fn asymmetric_verify(_policy: SecurityPolicy, _certificate: [u8], _data: [u8], _signature: [u8]) {}
     fn asymmetric_encrypt(_policy: SecurityPolicy, _certificate: [u8], _plain: [u8]) -> Vec<u8> { [] }
     fn asymmetric_decrypt(_policy: SecurityPolicy, _cipher: [u8]) -> Vec<u8> { [] }
-    fn derive(_policy: SecurityPolicy, _secret: [u8], _seed: [u8], _n: u64) -> Vec<u8> { [] }
-    fn symmetric_sign(_policy: SecurityPolicy, _key: [u8], _data: [u8]) -> Vec<u8> { [] }
-    fn symmetric_verify(_policy: SecurityPolicy, _key: [u8], _data: [u8], _signature: [u8]) {}
     fn symmetric_encrypt(_policy: SecurityPolicy, _key: [u8], _iv: [u8], _plain: [u8]) -> Vec<u8> { [] }
     fn symmetric_decrypt(_policy: SecurityPolicy, _key: [u8], _iv: [u8], _cipher: [u8]) -> Vec<u8> { [] }
 }
 
-priv fn s_refused() -> bool needs { Link, LinkScript, UaCrypto, std.sys.Clock } {
+priv fn s_refused(why: ChannelError) -> bool needs { Link, LinkScript, UaCrypto, std.sys.Clock } {
     let config = ChannelConfig { policy: .Basic256Sha256 }
     let refused = match (try Connection.open(T_URL, config)) {
-        .Err(e) => e == .Unsupported
+        .Err(e) => e == why
         .Ok(c) => { c.close(); false }
     }
     refused && LinkScript.sent().len() == 0
@@ -131,10 +128,10 @@ test "a secured connection is refused before anything is sent" {
     provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Link.Script(Script { steps: [] }) } {
         assert (try UaCrypto.check_policy(.Basic256Sha256)) is .Err(.Unsupported)
         assert (try UaCrypto.random(32)) is .Err(.Unsupported)
-        assert s_refused()
+        assert s_refused(.Unsupported)
     }
     provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto = BoastfulCrypto, Link.Script(Script { steps: [] }) } {
-        assert s_refused()
+        assert s_refused(.SecurityFailed)
     }
 }
 

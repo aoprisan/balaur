@@ -1,0 +1,173 @@
+/// The same server, with security.
+///
+/// DIR has `own.pem` and `own.key`, the client's certificate and key, and `pki`, its trust list.
+namespace interop_client
+
+/// In the server's configuration.
+priv const USER: str = "user"
+priv const PASSWORD: str = "password1"
+
+priv fn user(password: str) -> balaur.Identity {
+    .UserName { name: USER.clone(), password: balaur.Password.new(std.bytes.of_str(password)) }
+}
+
+priv fn load(dir: str) -> balaur_awslc.Identity needs { std.sys.Fs, balaur_awslc.Sys } fails { Broken } {
+    let certificate = std.sys.Fs.read("$dir/own.pem") catch { e => fail broken("own.pem", "$e") }
+    let text = std.sys.Fs.read("$dir/own.key") catch { e => fail broken("own.key", "$e") }
+    let key = balaur_awslc.PrivateKey.parse(text) catch { e => fail broken("own.key", "$e") }
+    balaur_awslc.Identity.new(certificate, key) catch { e => fail broken("own.pem", "$e") }
+}
+
+/// `args` as on the command line.
+priv fn run_secured(args: [str])
+    needs { balaur.Link, balaur_awslc.Sys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    let (url, part, extra, dir) = (args[0].clone(), args[1].clone(), args[2].clone(), args[3].clone())
+    if url == "openssl" {
+        if part == "make" { make_files(extra, dir)? } else { check_files(dir)? }
+        return
+    }
+    let id = load(dir)?
+    let uri = balaur_certs.application_uri(id.certificate()) catch { e => fail broken("own.pem", "$e") }
+    provide { balaur_awslc.AwsLc(id), balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}) } {
+        if part == "secure" { exercise_security(url, extra, dir, secured(.Basic256Sha256, .SignAndEncrypt, uri))? } else {
+            survive_restart(url, extra, Access { config: secured(.Basic256Sha256, .SignAndEncrypt, uri), who: user(PASSWORD) })?
+        }
+    }
+}
+
+priv fn secured(policy: balaur.SecurityPolicy, mode: balaur.SecurityMode, uri: str) -> balaur.SessionConfig {
+    // Short tokens, so that keys are changed all the time.
+    balaur.SessionConfig { channel: balaur.ChannelConfig { policy, mode, lifetime_ms: 2000 }, application_uri: uri.clone() }
+}
+
+priv fn failure(url: str, who: balaur.Identity, config: balaur.SessionConfig) -> Option<balaur.ClientError>
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock } {
+    match move (try balaur.Session.open(url, who, config)) {
+        .Ok(s) => { let _ = s.close(); .None }
+        .Err(e) => .Some(e)
+    }
+}
+
+priv fn outcome(e: Option<balaur.ClientError>) -> str {
+    match e {
+        .None => "accepted"
+        .Some(.Fault(h)) => "refused with ${h.service_result}"
+        .Some(other) => "$other"
+    }
+}
+
+priv fn exercise_security(url: str, level: str, dir: str, best: balaur.SessionConfig)
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    let refused = failure(url, user(PASSWORD), best)
+    if refused != .Some(.NotTrusted(.Untrusted)) { fail broken("unknown server", "$refused") }
+    let found = std.sys.Fs.list("$dir/pki/rejected") catch { e => fail broken("rejected", "$e") }
+    if found.len() != 1 { fail broken("rejected", "${found.len()} files") }
+    let file = found[0].name.clone()
+    let bytes = std.sys.Fs.read("$dir/pki/rejected/$file") catch { e => fail broken("rejected", "$e") }
+    std.sys.Fs.write("$dir/pki/trusted/$file", bytes) catch { e => fail broken("trusted", "$e") }
+    std.sys.Fs.remove("$dir/pki/rejected/$file") catch { e => fail broken("rejected", "$e") }
+    say("unknown server: ok, refused; trusted from now on")
+
+    for policy in [balaur.SecurityPolicy.Basic256Sha256, .Aes128Sha256RsaOaep, .Aes256Sha256RsaPss] {
+        for mode in [balaur.SecurityMode.Sign, .SignAndEncrypt] {
+            let config = secured(policy, mode, best.application_uri)
+            for who in [balaur.Identity.Anonymous, user(PASSWORD)] {
+                let s = match move (try balaur.Session.open(url, who, config)) {
+                    .Ok(s) => move s
+                    .Err(e) => {
+                        if e != .EndpointNotOffered { fail broken("$policy $mode", "$e") }
+                        say("$policy, $mode: the server doesn't offer it")
+                        break
+                    }
+                }
+                let result = try use_secured(mut s, level)
+                let closed = s.close()
+                result?
+                if closed is .Err(e) { fail broken("$policy $mode, close", "$e") }
+                if who is .UserName { .. } { say("$policy, $mode: ok, anonymous and with a password") }
+            }
+        }
+    }
+
+    match failure(url, user("wrong"), best) {
+        .Some(.Fault(h)) => say("wrong password: ok, ${h.service_result}")
+        e => fail broken("wrong password", "$e")
+    }
+    // Servers differ in what they make of these two.
+    let other = best.clone()
+    other.application_uri = "urn:somebody:else"
+    say("another application URI than in the certificate: ${outcome(failure(url, .Anonymous, other))}")
+    // The password, encrypted for a certificate that is trusted, on a channel without security.
+    say("a password without a secured channel: ${outcome(failure(url, user(PASSWORD), balaur.SessionConfig {}))}")
+
+    // The writer only looks at its connection once a second, too seldom for tokens of 2 s.
+    let calmer = best.clone()
+    calmer.channel.lifetime_ms = 10_000
+    let fate = exercise_subscriptions(url, level, Access { config: calmer, who: user(PASSWORD) })?
+    say("TransferSubscriptions: ${if fate == .Transferred { "accepted" } else { "not used, $fate" }}")
+}
+
+priv fn use_secured(mut s: balaur.Session, level: str)
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
+    let node = find(mut s, level)?
+    // More than one chunk both ways, and across a renewal of the keys.
+    let ask: Vec<balaur.ua.ReadValueId> = []
+    for _ in 0..2000 { ask.push(balaur.value_of(node)) }
+    for n in 1..4i32 {
+        put(mut s, node, n)?
+        let values = s.read(ask) catch { e => fail broken("read", "$e") }
+        if !values.all({ v => v.value == .Int32(n) }) { fail broken("read", "other values") }
+        s.poll(700) catch { e => fail broken("idling", "$e") }
+    }
+}
+
+// ---- against the openssl program
+
+priv const TEXT: str = "A balaur has many heads."
+
+priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Broken } {
+    std.sys.Fs.write(path, bytes) catch { e => fail broken(path, "$e") }
+}
+
+/// A key, a certificate, signatures and secrets for `openssl` to look at.
+priv fn make_files(bits: str, dir: str) needs { balaur_awslc.Sys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    let size = std.num.parse_u64(bits) ?? { fail broken("arguments", "BITS") }
+    let key = balaur_awslc.PrivateKey.generate(size.to_u32()) catch { e => fail broken("generate", "$e") }
+    save("$dir/own.key", std.bytes.of_str(key.to_pem()))?
+    let app = balaur_certs.Application {
+        name: "Balaur interop", organization: "Balaur", uri: "urn:localhost:balaur:interop", dns_names: ["localhost"],
+        addresses: [[127, 0, 0, 1]],
+    }
+    let id = balaur_awslc.Identity.self_signed(app, key, 365) catch { e => fail broken("certificate", "$e") }
+    let der = id.certificate()
+    save("$dir/own.der", der)?
+    save("$dir/own.pem", std.bytes.of_str(balaur_certs.to_pem("CERTIFICATE", der)))?
+    let text = std.bytes.of_str(TEXT)
+    save("$dir/text", text)?
+    provide { balaur_awslc.AwsLc(id) } {
+        for (name, policy) in [("sha1", balaur.SecurityPolicy.Basic256Sha256), ("sha256", .Aes256Sha256RsaPss)] {
+            let signature = balaur.UaCrypto.asymmetric_sign(policy, text) catch { e => fail broken("sign", "$e") }
+            save("$dir/$name.sig", signature)?
+            let cipher = balaur.UaCrypto.asymmetric_encrypt(policy, der, text) catch { e => fail broken("encrypt", "$e") }
+            save("$dir/$name.oaep", cipher)?
+        }
+    }
+    say("made a key of $bits bits, a certificate, signatures and secrets")
+}
+
+/// The other way round: `openssl` signed and encrypted for the same key.
+priv fn check_files(dir: str) needs { balaur_awslc.Sys, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    let id = load(dir)?
+    let der = id.certificate()
+    let text = std.bytes.of_str(TEXT)
+    provide { balaur_awslc.AwsLc(id) } {
+        for (name, policy) in [("sha1", balaur.SecurityPolicy.Basic256Sha256), ("sha256", .Aes256Sha256RsaPss)] {
+            let signature = std.sys.Fs.read("$dir/openssl-$name.sig") catch { e => fail broken("read", "$e") }
+            balaur.UaCrypto.asymmetric_verify(policy, der, text, signature) catch { e => fail broken("verify $name", "$e") }
+            let cipher = std.sys.Fs.read("$dir/openssl-$name.oaep") catch { e => fail broken("read", "$e") }
+            let plain = balaur.UaCrypto.asymmetric_decrypt(policy, cipher) catch { e => fail broken("decrypt $name", "$e") }
+            if plain != text { fail broken("decrypt $name", "another text") }
+        }
+    }
+    say("signatures and secrets by openssl: ok")
+}

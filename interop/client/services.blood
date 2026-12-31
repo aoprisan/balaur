@@ -20,7 +20,7 @@ priv fn objects() -> balaur.NodeId { balaur.NodeId.numeric(0, balaur.ids.OBJECTS
 priv fn broken(step: str, why: str) -> Broken { Broken { step: step.clone(), why: why.clone() } }
 
 /// All nodes below Objects, one level at a time, as text in the order they came.
-priv fn walk(mut s: balaur.Session, page: u32) -> Vec<str> needs { balaur.Link, std.sys.Clock } fails { Broken } {
+priv fn walk(mut s: balaur.Session, page: u32) -> Vec<str> needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
     let out: Vec<str> = []
     let seen: Map<balaur.NodeId, bool> = Map.new()
     let level = [objects()].to_vec()
@@ -43,9 +43,11 @@ priv fn walk(mut s: balaur.Session, page: u32) -> Vec<str> needs { balaur.Link, 
     out
 }
 
-priv fn browse(mut s: balaur.Session) needs { balaur.Link, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+priv fn browse(mut s: balaur.Session) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     let whole = walk(mut s, 0)?
     let paged = walk(mut s, 2)?
+    // Milo adds nodes in the first seconds after its start, so give it a second chance.
+    if whole != paged { whole = walk(mut s, 0)?; paged = walk(mut s, 2)? }
     if whole.len() < 20 { fail broken("browse", "only ${whole.len()} references") }
     if whole != paged { fail broken("browse", "${whole.len()} references, but ${paged.len()} two at a time") }
     // More than any server's continuation points, if one had been left behind each time.
@@ -61,7 +63,7 @@ priv fn browse(mut s: balaur.Session) needs { balaur.Link, std.sys.Clock, std.sy
 }
 
 /// The nodes at both paths below Objects.
-priv fn translate(mut s: balaur.Session, level: str) -> balaur.NodeId needs { balaur.Link, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+priv fn translate(mut s: balaur.Session, level: str) -> balaur.NodeId needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     let paths: Vec<balaur.ua.BrowsePath> = []
     for p in [STATE_PATH, level.clone(), "0:Nowhere"] { paths.push(balaur.path_from(objects(), names_in(p)?)) }
     let found = s.translate(paths) catch { e => fail broken("translate", "$e") }
@@ -74,7 +76,7 @@ priv fn translate(mut s: balaur.Session, level: str) -> balaur.NodeId needs { ba
     target[0].target_id.node.clone()
 }
 
-priv fn read_and_write(mut s: balaur.Session, level: balaur.NodeId) needs { balaur.Link, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+priv fn read_and_write(mut s: balaur.Session, level: balaur.NodeId) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     let now = balaur.value_of(balaur.NodeId.numeric(0, balaur.ids.SERVER_SERVER_STATUS_CURRENT_TIME))
     let missing = balaur.value_of(balaur.NodeId.numeric(0, 4_000_000_000))
     let name = balaur.ua.ReadValueId { node_id: objects(), attribute_id: balaur.ids.ATTRIBUTE_BROWSE_NAME }
@@ -109,14 +111,14 @@ priv fn read_and_write(mut s: balaur.Session, level: balaur.NodeId) needs { bala
     say("write: ok, 5 of 6; a read-only node is ${results[2]}, the wrong type is $wrong")
 }
 
-priv fn use_session(mut s: balaur.Session, level: str) needs { balaur.Link, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+priv fn use_session(mut s: balaur.Session, level: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     say("session: ok, timeout ${s.timeout_ms()} ms, ${s.limits()}")
     browse(mut s)?
     let node = translate(mut s, level)?
     read_and_write(mut s, node)?
 }
 
-priv fn exercise_session(url: str, level: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+priv fn exercise_session(url: str, level: str) needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     let config = balaur.SessionConfig { session_name: .Some("balaur interop") }
     let endpoints = balaur.get_endpoints(url, config) catch { e => fail broken("endpoints", "$e") }
     say("endpoints: ok, ${endpoints.len()}")

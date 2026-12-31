@@ -24,11 +24,11 @@ priv fn endpoints_in(body: Vec<u8>, step: str) -> Vec<balaur.ua.EndpointDescript
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("  $line\n") ?? () }
 
-priv fn wait(mut c: balaur.Connection, ticket: balaur.Ticket, step: str) -> Vec<u8> needs { balaur.Link, std.sys.Clock } fails { Broken } {
+priv fn wait(mut c: balaur.Connection, ticket: balaur.Ticket, step: str) -> Vec<u8> needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
     c.wait(ticket) catch { e => fail Broken { step: step.clone(), why: "$e" } }
 }
 
-priv fn exercise(mut c: balaur.Connection, url: str, seconds: u64) needs { balaur.Link, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+priv fn exercise(mut c: balaur.Connection, url: str, seconds: u64) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     // Two requests at once, waited for in reverse.
     let first = c.request(get_endpoints(url), 5000)
     let second = c.request(get_endpoints(url), 5000)
@@ -83,12 +83,12 @@ priv fn exercise_channel(url: str, seconds: u64) needs { balaur.Link, balaur.UaC
 }
 
 priv fn run(url: str, part: str, extra: str)
-    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
     match part {
         "channel" => exercise_channel(url, std.num.parse_u64(extra) ?? 5)?
         "session" => {
             exercise_session(url, extra)?
-            exercise_subscriptions(url, extra)?
+            let _ = exercise_subscriptions(url, extra)?
         }
         "restart" => survive_restart(url, extra)?
         _ => fail Broken { step: "arguments", why: "no part $part" }
@@ -96,14 +96,21 @@ priv fn run(url: str, part: str, extra: str)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Link.Tcp } {
+    provide { std.sys.Host, balaur.Link.Tcp, balaur_awslc.Sys } {
         let args = std.os.args()
-        if args.len() != 3 {
-            std.sys.Stdio.eprintln("usage: interop_client opc.tcp://host:port/path channel SECONDS | session PATH | restart PATH")
-            return 2
-        }
-        try { run(args[0], args[1], args[2])?; 0 } catch {
-            Broken { step, why } => { std.sys.Stdio.eprintln("  $step: FAILED: $why"); 1 }
-        }
+        try {
+            if args.len() == 3 {
+                // Unsecured, so without any cryptography or trust.
+                provide { balaur.UaCrypto.Unsupported, balaur.Trust.Nobody } { run(args[0], args[1], args[2])? }
+            } else if args.len() == 4 {
+                run_secured(args)?
+            } else {
+                std.sys.Stdio.eprintln("usage: interop_client URL channel SECONDS | session PATH | restart PATH")
+                std.sys.Stdio.eprintln("       interop_client URL secure PATH DIR | secure-restart PATH DIR")
+                std.sys.Stdio.eprintln("       interop_client openssl make|check BITS DIR")
+                return 2
+            }
+            0
+        } catch { Broken { step, why } => { std.sys.Stdio.eprintln("  $step: FAILED: $why"); 1 } }
     }
 }

@@ -146,7 +146,7 @@ priv struct Sequence {
     priv request_id: u32
 }
 
-/// An OPN chunk without its message header, for a policy that neither signs nor encrypts it.
+/// What an OPN chunk carries.
 priv struct OpenChunk {
     priv channel_id: u32
     priv policy_uri: Vec<u8>
@@ -154,6 +154,7 @@ priv struct OpenChunk {
     priv body: Vec<u8>
 }
 
+/// An OPN chunk that is neither signed nor encrypted.
 priv fn open_frame(channel_id: u32, policy_uri: str, s: Sequence, body: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     put_header(mut out, .Open, FINAL, HEADER_LEN + 4 + 4 + policy_uri.len() + 4 + 4 + 8 + body.len())
@@ -169,20 +170,36 @@ priv fn open_frame(channel_id: u32, policy_uri: str, s: Sequence, body: [u8]) ->
     out.into_vec()
 }
 
+/// Where the fields before the sequence header of an OPN chunk are.
+@derive(Copy)
+priv struct OpenHeader {
+    priv uri: (u64, u64)
+    priv certificate: (u64, u64)
+    priv thumbprint: (u64, u64)
+    priv end: u64
+}
+
 /// A field with an invalid length has to close the channel (6.7.2.3).
-priv fn read_open(rest: [u8]) -> OpenChunk fails { ChannelError } {
+priv fn read_open_header(rest: [u8]) -> OpenHeader fails { ChannelError } {
     if rest.len() < 4 { fail .SecurityFailed }
-    let (uri_from, uri_to) = field(rest, 4, MAX_POLICY_URI)?
+    let uri = field(rest, 4, MAX_POLICY_URI)?
     // The certificate can't be longer than the chunk, whose size is already limited.
-    let (_, certificate_to) = field(rest, uri_to, rest.len())?
-    let (thumbprint_from, at) = field(rest, certificate_to, 20)?
-    if at != thumbprint_from && at - thumbprint_from != 20 { fail .SecurityFailed }
-    if rest.len() - at < 8 { fail .SecurityFailed }
+    let certificate = field(rest, uri.1, rest.len())?
+    let thumbprint = field(rest, certificate.1, 20)?
+    let end = thumbprint.1
+    if end != thumbprint.0 && end - thumbprint.0 != 20 { fail .SecurityFailed }
+    OpenHeader { uri, certificate, thumbprint, end }
+}
+
+/// Reads a chunk that is neither signed nor encrypted.
+priv fn read_open(rest: [u8]) -> OpenChunk fails { ChannelError } {
+    let h = read_open_header(rest)?
+    if rest.len() - h.end < 8 { fail .SecurityFailed }
     OpenChunk {
         channel_id: u32_at(rest, 0),
-        policy_uri: rest[uri_from..uri_to].to_vec(),
-        sequence: Sequence { number: u32_at(rest, at), request_id: u32_at(rest, at + 4) },
-        body: rest[at + 8..rest.len()].to_vec(),
+        policy_uri: rest[h.uri.0..h.uri.1].to_vec(),
+        sequence: Sequence { number: u32_at(rest, h.end), request_id: u32_at(rest, h.end + 4) },
+        body: rest[h.end + 8..rest.len()].to_vec(),
     }
 }
 

@@ -1,0 +1,103 @@
+/// Cryptography for tests that protects nothing, but keeps the sizes and the rules of the real thing:
+/// what is signed or encrypted for one certificate doesn't work with another, and a changed bit shows.
+namespace balaur
+
+/// A "certificate" that says how long its key is, in bytes.
+priv fn toy_certificate(name: str, key_bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0x30, (name.len() + 2).to_u8(), (key_bytes >> 8).to_u8(), key_bytes.to_u8()]
+    out.append_copy(std.bytes.of_str(name))
+    out
+}
+
+priv fn toy_stretch(seed: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let a = std.crypto.sha256(seed)
+    while out.len() < n {
+        out.append_copy(a.to_vec())
+        a = std.crypto.sha256(a)
+    }
+    out.truncate(n)
+    out
+}
+
+priv fn toy_signature(p: SecurityPolicy, certificate: [u8], data: [u8]) -> Vec<u8> {
+    let seed = std.crypto.sha256(data).to_vec()
+    seed.append_copy(certificate.to_vec())
+    seed.append_copy(std.bytes.of_str(signature_uri(p)))
+    toy_stretch(seed, toy_key_bytes(certificate))
+}
+
+priv fn toy_key_bytes(certificate: [u8]) -> u64 { certificate[2].to_u64() << 8 | certificate[3].to_u64() }
+
+/// Each block is a tag, the length and the data in clear.
+priv fn toy_blocks(p: SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> {
+    let size = toy_key_bytes(certificate)
+    let room = size - oaep_overhead(p)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < plain.len() {
+        let n = std.num.min<u64>(room, plain.len() - at)
+        let block = toy_tag(p, certificate, plain[at..at + n])
+        block.push((n >> 8).to_u8())
+        block.push(n.to_u8())
+        block.append_copy(plain[at..at + n].to_vec())
+        while block.len() < size { block.push(0) }
+        out.append_move(move block)
+        at += n
+    }
+    out
+}
+
+priv fn toy_tag(p: SecurityPolicy, certificate: [u8], data: [u8]) -> Vec<u8> {
+    let seed = certificate.to_vec()
+    seed.append_copy(std.bytes.of_str(encryption_uri(p)))
+    seed.append_copy(data.to_vec())
+    std.crypto.sha256(seed)[0..16].to_vec()
+}
+
+priv fn toy_unblocks(p: SecurityPolicy, certificate: [u8], cipher: [u8]) -> Option<Vec<u8>> {
+    let size = toy_key_bytes(certificate)
+    if cipher.len() % size != 0 { return .None }
+    let out: Vec<u8> = []
+    for i in 0..cipher.len() / size {
+        let block = cipher[i * size..(i + 1) * size]
+        let n = block[16].to_u64() << 8 | block[17].to_u64()
+        if n > size - oaep_overhead(p) { return .None }
+        if block[0..16].to_vec() != toy_tag(p, certificate, block[18..18 + n]) { return .None }
+        if block[18 + n..size].to_vec() != Vec.filled(size - 18 - n, 0u8) { return .None }
+        out.append_copy(block[18..18 + n].to_vec())
+    }
+    .Some(out)
+}
+
+priv layer ToyCrypto(move own: Vec<u8>): UaCrypto {
+    fn check_policy(_policy: SecurityPolicy) fails { CryptoError } {}
+    fn random(n: u64) -> Vec<u8> fails { CryptoError } { toy_stretch(own, n) }
+    fn certificate() -> Vec<u8> fails { CryptoError } { own.clone() }
+    fn key_bytes(certificate: [u8]) -> u64 fails { CryptoError } { toy_key_bytes(certificate) }
+    fn asymmetric_sign(policy: SecurityPolicy, data: [u8]) -> Vec<u8> fails { CryptoError } { toy_signature(policy, own, data) }
+    fn asymmetric_verify(policy: SecurityPolicy, certificate: [u8], data: [u8], signature: [u8]) fails { CryptoError } {
+        if signature.to_vec() != toy_signature(policy, certificate, data) { fail .Failed }
+    }
+    fn asymmetric_encrypt(policy: SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+        toy_blocks(policy, certificate, plain)
+    }
+    fn asymmetric_decrypt(policy: SecurityPolicy, cipher: [u8]) -> Vec<u8> fails { CryptoError } {
+        toy_unblocks(policy, own, cipher) ?? { fail .Failed }
+    }
+    fn symmetric_encrypt(policy: SecurityPolicy, key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+        if key.len() != encryption_key_len(policy) || iv.len() != 16 || plain.len() % 16 != 0 { fail .Failed }
+        let out: Vec<u8> = []
+        for i in 0..plain.len() { out.push(plain[i] ^ key[i % 16] ^ (if i < 16 { iv[i] } else { out[i - 16] })) }
+        out
+    }
+    fn symmetric_decrypt(policy: SecurityPolicy, key: [u8], iv: [u8], cipher: [u8]) -> Vec<u8> fails { CryptoError } {
+        if key.len() != encryption_key_len(policy) || iv.len() != 16 || cipher.len() % 16 != 0 { fail .Failed }
+        let out: Vec<u8> = []
+        for i in 0..cipher.len() { out.push(cipher[i] ^ key[i % 16] ^ (if i < 16 { iv[i] } else { cipher[i - 16] })) }
+        out
+    }
+}
+
+priv fn toy_client() -> Vec<u8> { toy_certificate("client", 256) }
+priv fn toy_server() -> Vec<u8> { toy_certificate("server", 256) }

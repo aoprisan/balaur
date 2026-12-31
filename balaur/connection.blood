@@ -64,7 +64,7 @@ pub fn Connection.open(url: str, config: ChannelConfig) -> Connection needs { Li
 
 /// Sends an encoded message and doesn't wait. Any number of requests can be open, up to
 /// `max_in_flight`; `wait` and `take` give their results in any order.
-pub fn Connection.request(mut c: Connection, move body: Vec<u8>, timeout_ms: u32) -> Ticket needs { Link, std.sys.Clock } {
+pub fn Connection.request(mut c: Connection, move body: Vec<u8>, timeout_ms: u32) -> Ticket needs { Link, UaCrypto, std.sys.Clock } {
     c.last_tag += 1
     let tag = c.last_tag
     feed(mut c, .Request { tag, body, timeout_ns: timeout_ms.to_u64() * 1_000_000 })
@@ -73,7 +73,7 @@ pub fn Connection.request(mut c: Connection, move body: Vec<u8>, timeout_ms: u32
 }
 
 /// Waits for one response. Others that arrive meanwhile are kept.
-pub fn Connection.wait(mut c: Connection, ticket: Ticket) -> Vec<u8> needs { Link, std.sys.Clock } fails { ChannelError } {
+pub fn Connection.wait(mut c: Connection, ticket: Ticket) -> Vec<u8> needs { Link, UaCrypto, std.sys.Clock } fails { ChannelError } {
     while true {
         if c.take(ticket) is .Some(result) { return result? }
         if c.why_closed is .Some(why) { fail why.clone() }
@@ -106,7 +106,7 @@ pub fn Connection.take_late(mut c: Connection) -> Option<(Ticket, Vec<u8>)> {
 }
 
 /// Keeps the channel alive for `ms`, or until something arrives that `take` or `take_late` gives.
-pub fn Connection.poll(mut c: Connection, ms: u32) needs { Link, std.sys.Clock } fails { ChannelError } {
+pub fn Connection.poll(mut c: Connection, ms: u32) needs { Link, UaCrypto, std.sys.Clock } fails { ChannelError } {
     let until = after_ms(std.sys.Clock.now(), ms)
     while true {
         if c.why_closed is .Some(why) { fail why.clone() }
@@ -120,7 +120,7 @@ pub fn Connection.poll(mut c: Connection, ms: u32) needs { Link, std.sys.Clock }
 pub fn Connection.renewals(c: Connection) -> u64 { c.renewals }
 
 /// Closes the channel and the stream. Requests that are still open get no answer.
-pub fn Connection.close(move c: Connection) needs { Link, std.sys.Clock } {
+pub fn Connection.close(move c: Connection) needs { Link, UaCrypto, std.sys.Clock } {
     feed(mut c, .Close)
     let until = std.u64.saturating_add(std.sys.Clock.now(), CLOSE_NS)
     while c.sent_to < c.outbox.len() && std.sys.Clock.now() < until {
@@ -139,7 +139,7 @@ pub fn Connection.close(move c: Connection) needs { Link, std.sys.Clock } {
 }
 
 /// Waits until bytes move, the channel needs the time, or `until`; then handles what happened.
-priv fn turn(mut c: Connection, until: u64) needs { Link, std.sys.Clock } {
+priv fn turn(mut c: Connection, until: u64) needs { Link, UaCrypto, std.sys.Clock } {
     let deadline = std.num.min<u64>(until, c.channel.next_deadline() ?? until)
     c.inbox.clear()
     let result = try Link.turn(c.wire, c.outbox[c.sent_to..c.outbox.len()], mut c.inbox, READ_SIZE, deadline)
@@ -158,7 +158,7 @@ priv fn turn(mut c: Connection, until: u64) needs { Link, std.sys.Clock } {
     }
 }
 
-priv fn feed(mut c: Connection, move event: Event) needs { std.sys.Clock } {
+priv fn feed(mut c: Connection, move event: Event) needs { UaCrypto, std.sys.Clock } {
     let now = Now { ns: std.sys.Clock.now(), wall: DateTime.from_timestamp(std.sys.Clock.wall()) }
     for action in c.channel.step(now, move event) {
         match action.clone() {

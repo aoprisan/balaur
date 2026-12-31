@@ -105,9 +105,12 @@ priv struct LifeSut {
     /// Ids of requests without an answer.
     priv ids: Vec<u32>
     priv opening_id: u32
+    priv policy: SecurityPolicy
 }
 
-priv fn m_config() -> ChannelConfig { ChannelConfig { lifetime_ms: 1000, open_timeout_ms: 250 } }
+priv fn m_config(policy: SecurityPolicy) -> ChannelConfig {
+    ChannelConfig { lifetime_ms: 1000, open_timeout_ms: 250, policy, server_certificate: toy_server() }
+}
 
 priv fn m_answer(mut sut: LifeSut, token: u32) {
     sut.b.token = token
@@ -118,8 +121,7 @@ priv fn m_answer(mut sut: LifeSut, token: u32) {
 
 impl verify.Sut<Life, LifeAct> for LifeSut {
     fn reset(mut sut: Self) {
-        sut.b.c = Channel.new(T_URL, m_config()) ?? { return }
-        sut.b.ns = 0
+        sut.b = t_idle(m_config(sut.policy)) ?? { return }
         sut.tokens = T_TOKEN
         sut.ids = []
         sut.opening_id = 0
@@ -178,15 +180,17 @@ impl verify.Sut<Life, LifeAct> for LifeSut {
     }
 }
 
-priv fn m_sut() -> LifeSut fails { ChannelError } {
-    LifeSut { b: t_idle(m_config())?, tokens: T_TOKEN, ids: [], opening_id: 0 }
+priv fn m_sut(policy: SecurityPolicy = .None) -> LifeSut fails { ChannelError } {
+    LifeSut { b: t_idle(m_config(policy))?, tokens: T_TOKEN, ids: [], opening_id: 0, policy }
 }
 
 test "verify: the channel does what the model of its life says" {
     let sp = verify.spec<LifeModel, Life, LifeAct>(LifeModel { variant: .Right })
     let space = sp.explore(.{ name: "channel_life", deadlock: false })
-    let sut = m_sut()?
-    sp.conform(space, mut sut, .{ name: "channel_life" })
+    for policy in [SecurityPolicy.None, .Basic256Sha256] {
+        let sut = m_sut(policy)?
+        sp.conform(space, mut sut, .{ name: "channel_life" })
+    }
 }
 
 test "verify: the comparison notices a channel that differs" {

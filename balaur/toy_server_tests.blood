@@ -48,6 +48,31 @@ priv struct ToyConfig {
     /// The first Republish requests that get no answer.
     priv mute_republish: u64 = 0
     priv token_ms: u32 = 3_600_000
+    /// A second endpoint, besides the one without security.
+    priv secured: Option<(SecurityPolicy, SecurityMode)> = .None
+    priv certificate: Vec<u8> = toy_server()
+    priv secured_logins: Vec<balaur.ua.UserTokenPolicy> = [balaur.ua.UserTokenPolicy { policy_id: .Some("anon") }]
+    priv lie: ToyLie = .Nothing
+}
+
+/// What a dishonest server, or somebody in between, does.
+@derive(Copy, Eq, Show)
+priv enum ToyLie {
+    Nothing
+    /// The first answer about endpoints, which nobody signs, says less than the one of CreateSession.
+    HidesLogin
+    HidesEndpoint
+    ChangesLevel
+    /// In CreateSession.
+    BadSignature
+    NoSignature
+    OtherCertificate
+    /// No certificate in the CreateSession response, only in the endpoints.
+    NoCertificate
+    ShortNonce
+    LongNonce
+    /// In ActivateSession.
+    NoNextNonce
 }
 
 @derive(Copy)
@@ -80,6 +105,64 @@ priv struct Toy {
     priv sessions: Vec<NodeId>
     priv last_session: u32
     priv feed: ToyFeed
+    /// The client's certificate, if the channel is secured.
+    priv client: Vec<u8>
+    priv keys: Vec<TokenKeys>
+    /// Counts nonces. The last one is made from it.
+    priv nonces: u32
+    /// The last one that the session got.
+    priv session_nonce: Vec<u8>
+}
+
+/// The security of the connection in use, `.None` if it has none.
+priv fn toy_security(t: Toy) -> Option<(SecurityPolicy, SecurityMode)> {
+    if t.client.len() == 0 { .None } else { t.config.secured }
+}
+
+priv fn toy_nonce(t: Toy) -> Vec<u8> { toy_stretch([0x6e, t.nonces.to_u8()], NONCE_LEN) }
+
+priv fn toy_peers(t: Toy) -> Peers {
+    Peers {
+        own: t.config.certificate.clone(), own_bytes: toy_key_bytes(t.config.certificate),
+        other: t.client.clone(), other_bytes: toy_key_bytes(t.client),
+    }
+}
+
+/// Reads an OPN message. The policy in it decides whether the connection is secured.
+priv fn toy_read_open(mut t: Toy, f: Frame) -> Option<OpenChunk> {
+    let h = read_open_header(f.rest) ?? { return .None }
+    if f.rest[h.uri.0..h.uri.1] == std.bytes.of_str(SecurityPolicy.None.uri()) { return .Some(read_open(f.rest) ?? { return .None }) }
+    let (policy, _) = t.config.secured ?? { return .None }
+    t.client = f.rest[h.certificate.0..h.certificate.1].to_vec()
+    let peers = toy_peers(t)
+    provide { ToyCrypto(t.config.certificate.clone()) } { .Some(open_open(policy, peers, f.rest) ?? { return .None }) }
+}
+
+priv fn toy_seal_open(t: Toy, s: Sequence, body: [u8]) -> Vec<u8> {
+    let (policy, _) = toy_security(t) ?? { return open_frame(T_CHANNEL, SecurityPolicy.None.uri(), s, body) }
+    let peers = toy_peers(t)
+    provide { ToyCrypto(t.config.certificate.clone()) } { seal_open(policy, peers, T_CHANNEL, s, body) ?? [] }
+}
+
+priv fn toy_read_chunk(t: Toy, f: Frame) -> Option<(Sequence, Vec<u8>)> {
+    let head = read_symmetric(f.rest) ?? { return .None }
+    let (policy, mode) = toy_security(t) ?? { return .Some((head.sequence, f.rest[16..f.rest.len()].to_vec())) }
+    let i = t.keys.find_index({ k => k.token == head.token_id }) ?? { return .None }
+    provide { ToyCrypto(t.config.certificate.clone()) } {
+        .Some(open_symmetric(policy, mode, t.keys[i].receive, f) ?? { return .None })
+    }
+}
+
+priv fn toy_seal_chunk(t: Toy, flag: u8, h: SymmetricHeader, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let (policy, mode) = toy_security(t) ?? {
+        put_symmetric(mut out, .Message, flag, h, body)
+        return out.into_vec()
+    }
+    let i = t.keys.find_index({ k => k.token == h.token_id }) ?? { return [] }
+    provide { ToyCrypto(t.config.certificate.clone()) } {
+        seal_symmetric(policy, mode, t.keys[i].send, .Message, flag, h, body) ?? []
+    }
 }
 
 priv shareable service ToyLog {
@@ -143,6 +226,7 @@ priv fn new_toy(config: ToyConfig) -> std.sync.Shared<std.sync.Mutex<Toy>> {
     std.sync.Shared.new_mutex(Toy {
         config: config.clone(), reader: FrameReader { held: [] }, partial: [], number: 50, due: [], out: [], requests: [], open: [],
         last_point: 0, peak: 0, gone: false, connection: 0, refuse: 0, token: T_TOKEN, sessions: [], last_session: 0, feed: ToyFeed {},
+        client: [], keys: [], nonces: 0, session_nonce: [],
     })
 }
 
@@ -156,6 +240,8 @@ priv fn toy_connect(mut t: Toy, now: u64) -> u64 {
     t.out = []
     t.gone = false
     t.token = T_TOKEN
+    t.client = []
+    t.keys = []
     t.connection += 1
     t.connection
 }
@@ -185,10 +271,9 @@ priv fn toy_frames(mut t: Toy, id: u32, answer: [u8]) {
     while true {
         let end = std.num.min<u64>(answer.len(), at + 8000)
         let flag = if end == answer.len() { FINAL } else { INTERMEDIATE }
-        let out = std.bytes.Bytes.new()
         let sequence = Sequence { number: toy_number(mut t), request_id: id }
-        put_symmetric(mut out, .Message, flag, SymmetricHeader { channel_id: T_CHANNEL, token_id: t.token - 1, sequence }, answer[at..end])
-        t.out.append_move(out.into_vec())
+        let head = SymmetricHeader { channel_id: T_CHANNEL, token_id: t.token - 1, sequence }
+        t.out.append_move(toy_seal_chunk(t, flag, head, answer[at..end]))
         at = end
         if flag == FINAL { return }
     }
@@ -204,20 +289,34 @@ priv fn toy_take(mut t: Toy, now: u64, bytes: [u8]) {
         match f.kind {
             .Hello => t.out.append_move(t_ack())
             .Open => {
-                let id = (read_open(f.rest) ?? { return }).sequence.request_id
+                let opened = toy_read_open(mut t, f) ?? { return }
+                let id = opened.sequence.request_id
                 let token = t.token
                 t.token += 1
+                let nonce: Option<Vec<u8>> = .None
+                if toy_security(t) is .Some((policy, _)) {
+                    let q = t_decoded<balaur.ua.OpenSecureChannelRequest>(opened.body) ?? { return }
+                    let theirs = q.client_nonce ?? []
+                    t.nonces += 1
+                    let own = toy_nonce(t)
+                    t.keys.push(TokenKeys {
+                        token, send: derive_keys(policy, theirs, own), receive: derive_keys(policy, own, theirs),
+                    })
+                    nonce = .Some(own)
+                }
                 let body = encode_message(balaur.ua.OpenSecureChannelResponse {
                     security_token: balaur.ua.ChannelSecurityToken {
                         channel_id: T_CHANNEL, token_id: token, revised_lifetime: t.config.token_ms,
                     },
+                    server_nonce: nonce,
                 }, Limits {}) ?? []
                 let sequence = Sequence { number: toy_number(mut t), request_id: id }
-                t.out.append_move(open_frame(T_CHANNEL, SecurityPolicy.None.uri(), sequence, body))
+                t.out.append_move(toy_seal_open(t, sequence, body))
             }
             .Message => {
-                let id = (read_symmetric(f.rest) ?? { return }).sequence.request_id
-                t.partial.append_copy(f.rest[16..f.rest.len()].to_vec())
+                let (sequence, part) = toy_read_chunk(t, f) ?? { return }
+                let id = sequence.request_id
+                t.partial.append_copy(part)
                 if f.flag == FINAL {
                     let body = t.partial.clone()
                     t.partial = []
@@ -282,10 +381,22 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
     let header = if m is .Some(.BadHeader(code)) { t_result(code) } else { balaur.ua.ResponseHeader {} }
     let refused = t_fault(balaur.status.BAD_TOO_MANY_OPERATIONS.code)
     if t_decoded<balaur.ua.GetEndpointsRequest>(body) is .Some(_) {
-        return t_encoded(balaur.ua.GetEndpointsResponse { response_header: header, endpoints: .Some([toy_endpoint(t)]) })
+        return t_encoded(balaur.ua.GetEndpointsResponse { response_header: header, endpoints: .Some(toy_endpoints(t, true)) })
     }
     if toy_subscription_answer(mut t, now, body, header.clone(), m) is .Some(answer) { return answer }
-    if t_decoded<balaur.ua.CreateSessionRequest>(body) is .Some(_) {
+    if t_decoded<balaur.ua.CreateSessionRequest>(body) is .Some(q) {
+        t.nonces += 1
+        t.session_nonce = toy_nonce(t)
+        let nonce = t.session_nonce.clone()
+        if t.config.lie == .ShortNonce { nonce.truncate(31) }
+        if t.config.lie == .LongNonce { nonce = Vec.filled(129, 1) }
+        let signature = balaur.ua.SignatureData {}
+        if toy_security(t) is .Some((policy, _)) {
+            let proof = proof_data(q.client_certificate ?? [], q.client_nonce ?? [])
+            signature.signature = .Some(toy_signature(policy, t.config.certificate, proof))
+            if t.config.lie == .BadSignature { signature.signature = .Some(toy_signature(policy, t.config.certificate, [])) }
+            if t.config.lie == .NoSignature { signature = balaur.ua.SignatureData {} }
+        }
         let token = NodeId.numeric(0, TOY_TOKEN + t.last_session)
         t.last_session += 1
         t.sessions.push(token.clone())
@@ -294,17 +405,33 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
             session_id: NodeId.numeric(1, 77),
             authentication_token: token,
             revised_session_timeout: t.config.session_timeout,
-            server_endpoints: .Some([toy_endpoint(t)]),
+            server_endpoints: .Some(toy_endpoints(t, false)),
+            server_nonce: .Some(nonce),
+            server_certificate: match t.config.lie {
+                .OtherCertificate => .Some(toy_certificate("other", 256))
+                .NoCertificate => .None
+                _ => .Some(t.config.certificate.clone())
+            },
+            server_signature: signature,
             max_request_message_size: t.config.max_request,
         })
     }
     if t_decoded<balaur.ua.ActivateSessionRequest>(body) is .Some(q) {
         let token = q.request_header.authentication_token
         if !toy_logged_in(t, token) { return t_fault(balaur.status.BAD_SESSION_ID_INVALID.code) }
+        if toy_security(t) is .Some((policy, _)) {
+            let expected = toy_signature(policy, t.client, proof_data(t.config.certificate, t.session_nonce))
+            if q.client_signature.signature != .Some(expected) {
+                return t_fault(balaur.status.BAD_APPLICATION_SIGNATURE_INVALID.code)
+            }
+        }
         let kept: Vec<ToyAsk> = []
         for a in t.feed.asks { if a.connection == t.connection { kept.push(a.clone()) } }
         t.feed.asks = kept
-        return t_encoded(balaur.ua.ActivateSessionResponse { response_header: header })
+        t.nonces += 1
+        t.session_nonce = toy_nonce(t)
+        let next: Option<Vec<u8>> = if t.config.lie == .NoNextNonce { .None } else { .Some(t.session_nonce.clone()) }
+        return t_encoded(balaur.ua.ActivateSessionResponse { response_header: header, server_nonce: next })
     }
     if t_decoded<balaur.ua.CloseSessionRequest>(body) is .Some(_) {
         t.open = []
@@ -370,11 +497,34 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
 priv fn toy_endpoint(t: Toy) -> balaur.ua.EndpointDescription {
     balaur.ua.EndpointDescription {
         endpoint_url: .Some(T_URL.clone()),
+        server_certificate: if t.config.lie == .NoCertificate { .Some(t.config.certificate.clone()) } else { .None },
         security_mode: .None,
         security_policy_uri: .Some(SecurityPolicy.None.uri()),
         user_identity_tokens: .Some(t.config.logins.clone()),
         transport_profile_uri: .Some(TCP_BINARY.clone()),
     }
+}
+
+/// `first` for GetEndpoints, which anybody can change on the way.
+priv fn toy_endpoints(t: Toy, first: bool) -> Vec<balaur.ua.EndpointDescription> {
+    let out = [toy_endpoint(t)].to_vec()
+    let (policy, mode) = t.config.secured ?? { return out }
+    let lie: ToyLie = if first { t.config.lie } else { .Nothing }
+    let e = balaur.ua.EndpointDescription {
+        server: balaur.ua.ApplicationDescription { application_uri: .Some("urn:toy") },
+        server_certificate: .Some(t.config.certificate.clone()),
+        security_mode: mode_on_wire(policy, mode),
+        security_policy_uri: .Some(policy.uri()),
+        security_level: if lie == .ChangesLevel { 1 } else { 9 },
+        user_identity_tokens: .Some(if lie == .HidesLogin { [] } else { t.config.secured_logins.clone() }),
+        transport_profile_uri: .Some(TCP_BINARY.clone()),
+    }
+    out.push(e.clone())
+    if lie != .HidesEndpoint {
+        e.security_policy_uri = .Some("urn:a-better-one")
+        out.push(e)
+    }
+    out
 }
 
 priv fn t_num(n: NodeId) -> u64 { if n.id is .Numeric(i) { i.to_u64() } else { 0 } }

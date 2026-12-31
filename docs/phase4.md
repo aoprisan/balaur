@@ -81,7 +81,7 @@ while true {
 
 - **Transfer was never accepted by a real server.** Part 4, 5.14.7 lets a server move the subscription of
   an anonymous user only if the channel is signed, which needs phase 5. With all three the
-  subscription was created anew. Successful transfers are tested with the simulated server only.
+  subscription was created anew. (Phase 5: Milo accepts it on a secured channel.) Successful transfers are tested with the simulated server only.
 - Lost and late messages, and gaps that can't be closed, are simulated as well.
 
 ## Left out

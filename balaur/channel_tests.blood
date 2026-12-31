@@ -15,12 +15,19 @@ priv struct Bench {
     /// Request id of the last frame that the client sent.
     priv last_id: u32
     priv token: u32
+    /// The client's certificate.
+    priv client: Vec<u8>
+    priv nonce: Vec<u8> = []
+    /// The server's side of the keys.
+    priv keys: Vec<TokenKeys> = []
+    /// The last request that the server could read.
+    priv heard: Vec<u8> = []
 }
 
 priv fn t_config() -> ChannelConfig { ChannelConfig { lifetime_ms: 1000, open_timeout_ms: 100 } }
 
 priv fn t_step(mut b: Bench, move e: Event) -> Vec<Action> {
-    let out = b.c.step(Now { ns: b.ns }, move e)
+    let out = provide { ToyCrypto(b.client.clone()) } { b.c.step(Now { ns: b.ns }, move e) }
     for a in out {
         if a is .Transmit(bytes) { note_ids(mut b, bytes) }
     }
@@ -30,8 +37,43 @@ priv fn t_step(mut b: Bench, move e: Event) -> Vec<Action> {
 /// Remembers the request id of the last OPN or MSG frame in `bytes`.
 priv fn note_ids(mut b: Bench, bytes: Vec<u8>) {
     for f in frames_of(bytes) {
-        if f.kind == .Open { b.last_id = (read_open(f.rest) ?? { continue }).sequence.request_id }
-        if f.kind == .Message { b.last_id = (read_symmetric(f.rest) ?? { continue }).sequence.request_id }
+        if f.kind == .Open {
+            let chunk = t_read_open(b, f) ?? { continue }
+            b.last_id = chunk.sequence.request_id
+            let q: balaur.ua.OpenSecureChannelRequest = decode_message(chunk.body, Limits {}) ?? { continue }
+            b.nonce = q.client_nonce ?? []
+        }
+        if f.kind == .Message {
+            let (sequence, body) = t_read_chunk(b, f) ?? { continue }
+            b.last_id = sequence.request_id
+            b.heard = body.clone()
+        }
+    }
+}
+
+priv fn t_peers(b: Bench) -> Peers {
+    let c = b.c.config
+    Peers {
+        own: c.server_certificate.clone(), own_bytes: toy_key_bytes(c.server_certificate),
+        other: b.client.clone(), other_bytes: toy_key_bytes(b.client),
+    }
+}
+
+/// An OPN message as the server reads it.
+priv fn t_read_open(b: Bench, f: Frame) -> Option<OpenChunk> {
+    let c = b.c.config
+    if c.policy == .None { return .Some(read_open(f.rest) ?? { return .None }) }
+    provide { ToyCrypto(c.server_certificate.clone()) } { .Some(open_open(c.policy, t_peers(b), f.rest) ?? { return .None }) }
+}
+
+/// A chunk of a request as the server reads it.
+priv fn t_read_chunk(b: Bench, f: Frame) -> Option<(Sequence, Vec<u8>)> {
+    let c = b.c.config
+    let head = read_symmetric(f.rest) ?? { return .None }
+    if c.policy == .None { return .Some((head.sequence, f.rest[16..f.rest.len()].to_vec())) }
+    let i = b.keys.find_index({ k => k.token == head.token_id }) ?? { return .None }
+    provide { ToyCrypto(c.server_certificate.clone()) } {
+        .Some(open_symmetric(c.policy, c.mode, b.keys[i].receive, f) ?? { return .None })
     }
 }
 
@@ -79,26 +121,52 @@ priv fn t_number(mut b: Bench) -> u32 {
 
 /// The answer to an OPN request.
 priv fn t_open(mut b: Bench, id: u32, token: u32, lifetime_ms: u32) -> Vec<u8> {
+    let c = b.c.config.clone()
+    let nonce = toy_stretch([token.to_u8()], NONCE_LEN)
+    if c.policy != .None {
+        b.keys.push(TokenKeys {
+            token, send: derive_keys(c.policy, b.nonce, nonce), receive: derive_keys(c.policy, nonce, b.nonce),
+        })
+    }
     let body = encode_message(balaur.ua.OpenSecureChannelResponse {
         security_token: balaur.ua.ChannelSecurityToken { channel_id: T_CHANNEL, token_id: token, revised_lifetime: lifetime_ms },
+        server_nonce: if c.policy == .None { .None } else { .Some(nonce) },
     }, Limits {}) ?? []
-    open_frame(T_CHANNEL, SecurityPolicy.None.uri(), Sequence { number: t_number(mut b), request_id: id }, body)
+    t_open_with(mut b, id, body)
+}
+
+priv fn t_open_with(mut b: Bench, id: u32, body: [u8]) -> Vec<u8> {
+    let c = b.c.config.clone()
+    let sequence = Sequence { number: t_number(mut b), request_id: id }
+    if c.policy == .None { return open_frame(T_CHANNEL, SecurityPolicy.None.uri(), sequence, body) }
+    provide { ToyCrypto(c.server_certificate.clone()) } { seal_open(c.policy, t_peers(b), T_CHANNEL, sequence, body) ?? [] }
 }
 
 priv fn t_chunk(mut b: Bench, flag: u8, id: u32, body: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
+    let c = b.c.config.clone()
     let sequence = Sequence { number: t_number(mut b), request_id: id }
-    put_symmetric(mut out, .Message, flag, SymmetricHeader { channel_id: T_CHANNEL, token_id: b.token, sequence }, body)
+    let head = SymmetricHeader { channel_id: T_CHANNEL, token_id: b.token, sequence }
+    if c.policy != .None {
+        // A token that the server never gave makes a chunk without security.
+        if b.keys.find_index({ k => k.token == b.token }) is .Some(i) {
+            return provide { ToyCrypto(c.server_certificate.clone()) } {
+                seal_symmetric(c.policy, c.mode, b.keys[i].send, .Message, flag, head, body) ?? []
+            }
+        }
+    }
+    put_symmetric(mut out, .Message, flag, head, body)
     out.into_vec()
 }
 
-priv fn t_idle(config: ChannelConfig) -> Bench fails { ChannelError } {
-    Bench { c: Channel.new(T_URL, config)?, ns: 0, number: 50, last_id: 0, token: T_TOKEN }
+priv fn t_idle(config: ChannelConfig, client: Vec<u8> = toy_client()) -> Bench fails { ChannelError } {
+    let c = provide { ToyCrypto(client.clone()) } { Channel.new(T_URL, config)? }
+    Bench { c, ns: 0, number: 50, last_id: 0, token: T_TOKEN, client: client.clone() }
 }
 
 /// A channel that is open, with a token of 1000 ms.
-priv fn t_ready(config: ChannelConfig, ack: Vec<u8>) -> Bench fails { ChannelError } {
-    let b = t_idle(config)?
+priv fn t_ready(config: ChannelConfig, ack: Vec<u8>, client: Vec<u8> = toy_client()) -> Bench fails { ChannelError } {
+    let b = t_idle(config, client)?
     t_step(mut b, .Connected)
     t_step(mut b, .Received(ack.clone()))
     let answer = t_open(mut b, b.last_id, T_TOKEN, 1000)
@@ -148,21 +216,25 @@ test "a channel opens" {
     assert b.c.phase() == .Open
 }
 
+priv fn t_new(url: str, config: ChannelConfig) -> Channel fails { ChannelError } {
+    provide { UaCrypto.Unsupported } { Channel.new(url, config)? }
+}
+
 test "configurations out of range are refused" {
-    assert (try Channel.new("", ChannelConfig {})) is .Err(.BadUrl)
+    assert (try t_new("", ChannelConfig {})) is .Err(.BadUrl)
     for config in [
         ChannelConfig { receive_buffer: 8191 }, ChannelConfig { send_buffer: 8191 },
         ChannelConfig { receive_buffer: 16_777_217 }, ChannelConfig { max_chunks: 0 },
         ChannelConfig { lifetime_ms: 0 }, ChannelConfig { open_timeout_ms: 0 }, ChannelConfig { max_in_flight: 0 },
         ChannelConfig { limits: Limits { max_message: 0 } }, ChannelConfig { limits: Limits { max_message: 0x1_0000_0000 } },
     ] {
-        assert (try Channel.new(T_URL, config)) is .Err(.BadConfig)
+        assert (try t_new(T_URL, config)) is .Err(.BadConfig)
     }
 }
 
-test "every secured policy is refused, not opened without security" {
+test "without cryptography, every secured policy is refused, not opened without security" {
     for policy in [SecurityPolicy.Basic256Sha256, SecurityPolicy.Aes128Sha256RsaOaep, SecurityPolicy.Aes256Sha256RsaPss] {
-        assert (try Channel.new(T_URL, ChannelConfig { policy })) is .Err(.Unsupported)
+        assert (try t_new(T_URL, ChannelConfig { policy })) is .Err(.Unsupported)
     }
 }
 

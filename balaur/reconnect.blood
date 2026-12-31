@@ -50,7 +50,7 @@ priv const MAX_CATCH_UP: u64 = 1000
 ///
 /// If it fails, it can be called again. The subscriptions are remembered, and the report covers both calls.
 pub fn Session.reconnect(mut s: Session, identity: Identity, backoff: Backoff = Backoff {}) -> Reconnected
-    needs { Link, UaCrypto, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    needs { Link, UaCrypto, Trust, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let tries: u32 = 0
     while true {
         tries = std.u32.saturating_add(tries, 1)
@@ -81,7 +81,9 @@ priv fn delay_ms(b: Backoff, attempt: u32) -> u64 needs { std.sys.Random } {
 priv fn is_final(e: ClientError) -> bool {
     match e {
         .Channel(.BadConfig) | .Channel(.BadUrl) | .Channel(.Unsupported) => true
-        .LoginNotOffered | .PasswordNotEncrypted | .PasswordEncryptionUnsupported => true
+        .LoginNotOffered | .PasswordNotEncrypted | .PasswordEncryptionUnsupported | .PasswordTooLong => true
+        // Trying again wouldn't make it safer.
+        .NotTrusted(_) | .NotTheServer | .EndpointsChanged => true
         .Fault(h) => {
             let code = h.service_result.base()
             code == balaur.status.BAD_IDENTITY_TOKEN_INVALID || code == balaur.status.BAD_IDENTITY_TOKEN_REJECTED
@@ -92,10 +94,15 @@ priv fn is_final(e: ClientError) -> bool {
 }
 
 priv fn attempt(mut s: Session, identity: Identity, mut out: Reconnected)
-    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, Trust, std.sys.Clock } fails { ClientError } {
     // What arrived before the connection broke counts. Any error in it doesn't matter any more.
     while (try take_answers(mut s)) is .Err(_) {}
     let url = s.url.clone()
+    // The server may have a new certificate, so ask again and check it again (Part 4, 6.7).
+    let config = s.config.clone()
+    let discovered = discover(url, mut config)?
+    s.config = config
+    s.discovered = discovered
     let fresh = Connection.open(url, s.config.channel) catch { e => fail .Channel(e) }
     let old = std.mem.replace(mut s.connection, move fresh)
     old.close()
@@ -131,7 +138,7 @@ priv fn attempt(mut s: Session, identity: Identity, mut out: Reconnected)
 }
 
 /// Moves the subscriptions of an old session to this one, as far as the server lets it.
-priv fn transfer(mut s: Session) needs { Link, std.sys.Clock } fails { ClientError } {
+priv fn transfer(mut s: Session) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let keys: Vec<Subscription> = []
     let ids: Vec<u32> = []
     for x in s.feed.all { if !x.attached { keys.push(x.key); ids.push(x.terms.id) } }
@@ -165,7 +172,7 @@ priv fn transfer(mut s: Session) needs { Link, std.sys.Clock } fails { ClientErr
 
 /// Fetches what a subscription sent meanwhile, or creates it anew.
 priv fn restore(mut s: Session, key: Subscription, mut out: Reconnected)
-    needs { Link, std.sys.Clock } fails { ClientError } {
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let i = s.feed.all.find_index({ x => x.key == key }) ?? { return }
     let there = s.feed.all[i].attached && catch_up(mut s, key)?
     // A message that was fetched may have been the last one.
@@ -201,7 +208,7 @@ priv fn restore(mut s: Session, key: Subscription, mut out: Reconnected)
 }
 
 /// Creates the items that a new subscription doesn't have yet.
-priv fn restore_items(mut s: Session, key: Subscription, mut out: Reconnected) needs { Link, std.sys.Clock } fails { ClientError } {
+priv fn restore_items(mut s: Session, key: Subscription, mut out: Reconnected) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let i = s.feed.all.find_index({ x => x.key == key }) ?? { return }
     let items: Vec<MonitorItem> = []
     let handles: Vec<u32> = []
@@ -238,7 +245,7 @@ priv fn restore_items(mut s: Session, key: Subscription, mut out: Reconnected) n
 }
 
 /// Asks for messages until the server has no more. False if it doesn't know the subscription.
-priv fn catch_up(mut s: Session, key: Subscription) -> bool needs { Link, std.sys.Clock } fails { ClientError } {
+priv fn catch_up(mut s: Session, key: Subscription) -> bool needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     for _ in 0..MAX_CATCH_UP {
         let i = s.feed.all.find_index({ x => x.key == key }) ?? { return true }
         let number = s.feed.all[i].queue.expected

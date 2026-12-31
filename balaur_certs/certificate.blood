@@ -1,0 +1,299 @@
+/// Reads X.509 certificates with RSA keys (RFC 5280; OPC UA Part 6, 6.2).
+///
+/// `tls.Cert.parse` is made for web servers and refuses certificates that OPC UA allows, so this has its
+/// own reader, over the strict DER cursor of `tls`. It answers what a certificate says. Whether that's
+/// good enough is decided in `check.blood`.
+///
+/// Built on Blood's `tls` package, which nobody has audited yet.
+namespace balaur_certs
+
+/// The certificate can't be read, or has something that would be wrong to ignore.
+@derive(Copy, Eq, Show)
+pub struct Malformed {}
+
+/// Longest certificate, and longest chain with all its certificates, in bytes.
+pub const MAX_CERTIFICATE: u64 = 16_384
+priv const MAX_CHAIN_BYTES: u64 = 65_536
+/// The most names in one certificate.
+priv const MAX_NAMES: u64 = 100
+
+/// Bits of keyUsage, the first one lowest (RFC 5280, 4.2.1.3).
+priv const DIGITAL_SIGNATURE: u16 = 1
+priv const KEY_ENCIPHERMENT: u16 = 4
+priv const DATA_ENCIPHERMENT: u16 = 8
+priv const KEY_CERT_SIGN: u16 = 32
+
+priv const OID_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+/// Followed by 11 for SHA-256, 12 for SHA-384 and 13 for SHA-512.
+priv const OID_PKCS1: [u8; 8] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01]
+/// Followed by the number of the extension.
+priv const OID_EXTENSION: [u8; 2] = [0x55, 0x1d]
+/// Followed by 1 for servers and 2 for clients.
+priv const OID_PURPOSE: [u8; 7] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03]
+priv const OID_ANY_PURPOSE: [u8; 4] = [0x55, 0x1d, 0x25, 0x00]
+
+priv const EXT_KEY_USAGE: u8 = 15
+priv const EXT_NAMES: u8 = 17
+priv const EXT_CONSTRAINTS: u8 = 19
+priv const EXT_NAME_CONSTRAINTS: u8 = 30
+priv const EXT_PURPOSES: u8 = 37
+
+@derive(Copy, Eq, Show)
+priv enum Signed { Sha256, Sha384, Sha512, Otherwise }
+
+/// What a certificate says about itself.
+@derive(Eq)
+pub struct Certificate {
+    pub der: Vec<u8>
+    /// The part that the signature covers.
+    priv signed: Vec<u8>
+    priv algorithm: Signed
+    priv signature: Vec<u8>
+    /// Encoded names, which are only ever compared.
+    priv issuer: Vec<u8>
+    priv subject: Vec<u8>
+    /// In seconds since 1970, both ends included.
+    pub not_before: i64
+    pub not_after: i64
+    /// The RSA key, big-endian and without leading zeros.
+    pub modulus: Vec<u8>
+    pub exponent: Vec<u8>
+    pub uris: Vec<str>
+    pub dns_names: Vec<str>
+    /// 4 or 16 bytes each.
+    pub addresses: Vec<Vec<u8>>
+    /// `.None` if the certificate doesn't restrict the key.
+    priv usage: Option<u16>
+    /// For servers and for clients. `.None` without a restriction.
+    priv purposes: Option<(bool, bool)>
+    priv is_ca: bool
+    priv path_len: Option<u64>
+    priv constrains_names: bool
+    priv unknown_critical: bool
+}
+
+pub fn Certificate.parse(der: [u8]) -> Certificate fails { Malformed } {
+    if der.len() > MAX_CERTIFICATE { fail Malformed {} }
+    parse(der) catch { _ => fail Malformed {} }
+}
+
+/// The certificates one after another, the application's own first (Part 6, 6.2.6).
+pub fn parse_chain(ders: [u8]) -> Vec<Certificate> fails { Malformed } {
+    if ders.len() == 0 || ders.len() > MAX_CHAIN_BYTES { fail Malformed {} }
+    let out: Vec<Certificate> = []
+    let r = tls.DerReader.new(ders)
+    while !r.done() {
+        if out.len() == MAX_DEPTH { fail Malformed {} }
+        let item = r.next(ders) catch { _ => fail Malformed {} }
+        out.push(Certificate.parse(at(ders, item.whole))?)
+    }
+    out
+}
+
+/// The application URI in a certificate, which the client has to announce as its own.
+pub fn application_uri(der: [u8]) -> str fails { Malformed } {
+    let c = Certificate.parse(der)?
+    if c.uris.len() != 1 { fail Malformed {} }
+    c.uris[0].clone()
+}
+
+/// The RSA key as PKCS#1 RSAPublicKey.
+pub fn Certificate.public_key(c: Certificate) -> Vec<u8> {
+    let parts = der_unsigned(c.modulus)
+    parts.append_move(der_unsigned(c.exponent))
+    der_value(SEQUENCE, parts)
+}
+
+/// SHA-1 of the certificate, as OPC UA names certificates. Not a security measure.
+pub fn Certificate.thumbprint(c: Certificate) -> str { std.enc.hex_str(std.crypto.sha1(c.der)) }
+
+priv fn at(src: [u8], s: std.bytes.Span) -> Vec<u8> { src[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()].to_vec() }
+
+priv const BOOLEAN: u8 = 0x01
+priv const INTEGER: u8 = 0x02
+priv const BIT_STRING: u8 = 0x03
+priv const OCTET_STRING: u8 = 0x04
+priv const NULL: u8 = 0x05
+priv const OID: u8 = 0x06
+priv const SEQUENCE: u8 = 0x30
+
+/// Any refusal is a `BadDer`, whose position nobody needs.
+priv fn parse(der: [u8]) -> Certificate fails { tls.BadDer } {
+    let top = tls.DerReader.new(der)
+    let whole = top.expect(der, SEQUENCE)?
+    top.finish()?
+    let r = top.enter(whole)?
+    let tbs = r.expect(der, SEQUENCE)?
+    let outer = r.expect(der, SEQUENCE)?
+    let signature_item = r.expect(der, BIT_STRING)?
+    let signature = tls.der_bits(der, signature_item)?
+    r.finish()?
+    let bad = tls.BadDer { at: 0 }
+    if signature.unused != 0 { fail bad }
+
+    let t = r.enter(tbs)?
+    // Version 3, the only one with extensions.
+    let version = t.expect(der, tls.der_context(0, true))?
+    let v = t.enter(version)?
+    let number = v.expect(der, INTEGER)?
+    if tls.der_u64(der, number)? != 2 { fail bad }
+    v.finish()?
+    let serial = t.expect(der, INTEGER)?
+    tls.der_int(der, serial)?
+    let inner = t.expect(der, SEQUENCE)?
+    // The signature covers one of them and is checked with the other (RFC 5280, 4.1.1.2).
+    if at(der, inner.whole) != at(der, outer.whole) { fail bad }
+    let issuer = t.expect(der, SEQUENCE)?
+    let validity = t.expect(der, SEQUENCE)?
+    let subject = t.expect(der, SEQUENCE)?
+    let key = t.expect(der, SEQUENCE)?
+
+    let w = t.enter(validity)?
+    let from = w.next(der)?
+    let to = w.next(der)?
+    w.finish()?
+    let (modulus, exponent) = parse_key(der, t, key)?
+
+    let c = Certificate {
+        der: der.to_vec(), signed: at(der, tbs.whole), algorithm: algorithm_of(der, t, inner)?,
+        signature: at(der, signature.bytes), issuer: at(der, issuer.whole), subject: at(der, subject.whole),
+        not_before: tls.der_time(der, from)?, not_after: tls.der_time(der, to)?, modulus, exponent,
+        uris: [], dns_names: [], addresses: [], usage: .None, purposes: .None, is_ca: false, path_len: .None,
+        constrains_names: false, unknown_critical: false,
+    }
+    // issuerUniqueID and subjectUniqueID are obsolete and mean nothing.
+    for n in [1u8, 2] {
+        if t.peek(der) == .Some(tls.der_context(n, false)) { t.next(der)? }
+    }
+    if !t.done() {
+        let wrapped = t.expect(der, tls.der_context(3, true))?
+        t.finish()?
+        let e = t.enter(wrapped)?
+        let list = e.expect(der, SEQUENCE)?
+        e.finish()?
+        parse_extensions(der, e.enter(list)?, mut c)?
+    }
+    c
+}
+
+priv fn algorithm_of(der: [u8], r: tls.DerReader, item: tls.DerItem) -> Signed fails { tls.BadDer } {
+    let a = r.enter(item)?
+    let name = a.expect(der, OID)?
+    let oid = at(der, tls.der_oid(der, name)?)
+    if oid.len() != 9 || oid[0..8].to_vec() != OID_PKCS1.to_vec() { return .Otherwise }
+    match oid[8] { 11 => .Sha256, 12 => .Sha384, 13 => .Sha512, _ => .Otherwise }
+}
+
+priv fn parse_key(der: [u8], r: tls.DerReader, item: tls.DerItem) -> (Vec<u8>, Vec<u8>) fails { tls.BadDer } {
+    let bad = tls.BadDer { at: item.whole.off.to_u64() }
+    let k = r.enter(item)?
+    let algorithm = k.expect(der, SEQUENCE)?
+    let bits_item = k.expect(der, BIT_STRING)?
+    k.finish()?
+    let a = k.enter(algorithm)?
+    let name = a.expect(der, OID)?
+    if at(der, tls.der_oid(der, name)?) != OID_RSA.to_vec() { fail bad }
+    let bits = tls.der_bits(der, bits_item)?
+    if bits.unused != 0 { fail bad }
+    let b = k.over(bits.bytes)?
+    let pair = b.expect(der, SEQUENCE)?
+    b.finish()?
+    let p = b.enter(pair)?
+    let n = p.expect(der, INTEGER)?
+    let e = p.expect(der, INTEGER)?
+    p.finish()?
+    (at(der, tls.der_uint(der, n)?), at(der, tls.der_uint(der, e)?))
+}
+
+priv fn parse_extensions(der: [u8], move list: tls.DerReader, mut c: Certificate) fails { tls.BadDer } {
+    let seen: Vec<Vec<u8>> = []
+    while !list.done() {
+        let item = list.expect(der, SEQUENCE)?
+        let bad = tls.BadDer { at: item.whole.off.to_u64() }
+        let x = list.enter(item)?
+        let name = x.expect(der, OID)?
+        let oid = at(der, tls.der_oid(der, name)?)
+        if seen.contains(oid) || seen.len() == MAX_NAMES { fail bad }
+        seen.push(oid.clone())
+        let critical = false
+        if x.peek(der) == .Some(BOOLEAN) {
+            let flag = x.next(der)?
+            critical = tls.der_bool(der, flag)?
+        }
+        let value = x.expect(der, OCTET_STRING)?
+        x.finish()?
+        let kind: u8 = if oid.len() == 3 && oid[0..2].to_vec() == OID_EXTENSION.to_vec() { oid[2] } else { 0 }
+        let v = x.over(value.body)?
+        match kind {
+            EXT_KEY_USAGE => {
+                let bits_item = v.expect(der, BIT_STRING)?
+                let bits = at(der, tls.der_bits(der, bits_item)?.bytes)
+                let usage: u16 = 0
+                for i in 0..std.num.min<u64>(bits.len() * 8, 16) {
+                    if bits[i / 8] >> (7 - i % 8).to_u8() & 1 == 1 { usage |= 1u16 << i.to_u16() }
+                }
+                c.usage = .Some(usage)
+                v.finish()?
+            }
+            EXT_NAMES => parse_names(der, v, mut c)?
+            EXT_CONSTRAINTS => {
+                let body = v.expect(der, SEQUENCE)?
+                v.finish()?
+                let b = v.enter(body)?
+                if b.peek(der) == .Some(BOOLEAN) {
+                    let ca = b.next(der)?
+                    c.is_ca = tls.der_bool(der, ca)?
+                }
+                if b.peek(der) == .Some(INTEGER) {
+                    let length = b.next(der)?
+                    c.path_len = .Some(tls.der_u64(der, length)?)
+                }
+                b.finish()?
+            }
+            EXT_PURPOSES => {
+                let body = v.expect(der, SEQUENCE)?
+                v.finish()?
+                let b = v.enter(body)?
+                let purposes = (false, false)
+                while !b.done() {
+                    let purpose = b.expect(der, OID)?
+                    let id = at(der, tls.der_oid(der, purpose)?)
+                    let any = id == OID_ANY_PURPOSE.to_vec()
+                    let one = id.len() == 8 && id[0..7].to_vec() == OID_PURPOSE.to_vec()
+                    if any || one && id[7] == 1 { purposes.0 = true }
+                    if any || one && id[7] == 2 { purposes.1 = true }
+                }
+                c.purposes = .Some(purposes)
+            }
+            EXT_NAME_CONSTRAINTS => c.constrains_names = true
+            _ => if critical { c.unknown_critical = true }
+        }
+    }
+}
+
+priv fn parse_names(der: [u8], move v: tls.DerReader, mut c: Certificate) fails { tls.BadDer } {
+    let body = v.expect(der, SEQUENCE)?
+    v.finish()?
+    let b = v.enter(body)?
+    let count: u64 = 0
+    while !b.done() {
+        let name = b.next(der)?
+        let bad = tls.BadDer { at: name.whole.off.to_u64() }
+        count += 1
+        if count > MAX_NAMES { fail bad }
+        let bytes = at(der, name.body)
+        match name.tag {
+            0x82 | 0x86 => {
+                // IA5String. A NUL could make a name look like another one.
+                if bytes.any({ x => x < 0x20 || x > 0x7e }) { fail bad }
+                let text = std.text.from_utf8(bytes) catch { _ => fail bad }
+                if name.tag == 0x82 { c.dns_names.push(text) } else { c.uris.push(text) }
+            }
+            0x87 => {
+                if bytes.len() != 4 && bytes.len() != 16 { fail bad }
+                c.addresses.push(bytes)
+            }
+            _ => ()
+        }
+    }
+}

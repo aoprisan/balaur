@@ -42,7 +42,7 @@ priv fn show(notice: balaur.Notice, names: Map<u32, str>) needs { std.sys.Stdio 
 }
 
 priv fn follow(mut s: balaur.Session, seconds: u64, texts: [str])
-    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Stopped } {
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Stopped } {
     let paths: Vec<balaur.ua.BrowsePath> = []
     for t in texts { paths.push(path(t)?) }
     let items: Vec<balaur.MonitorItem> = []
@@ -75,7 +75,7 @@ priv fn follow(mut s: balaur.Session, seconds: u64, texts: [str])
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Link.Tcp } {
+    provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, balaur.Link.Tcp } {
         let args = std.os.args()
         let seconds: u64 = if args.len() > 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
         if seconds == 0 || seconds > 1_000_000 {

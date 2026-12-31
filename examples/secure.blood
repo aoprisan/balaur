@@ -1,0 +1,75 @@
+/// Opens an encrypted session and reads the server's clock:
+///
+///     blood run examples.secure.main -- opc.tcp://localhost:4840 FOLDER [USER]
+///
+/// FOLDER gets this client's key and certificate, `own.key` and `own.pem`, and the trust list `pki`.
+/// The first run fails, because nobody has said yet that the server can be trusted: look at its
+/// certificate in `pki/rejected`, and move it to `pki/trusted`. Most servers have such a list too.
+/// The password for USER comes from the environment variable OPCUA_PASSWORD.
+namespace examples.secure
+
+/// A message ready to print.
+priv struct Stopped { priv why: str }
+
+/// Loads the client's key and certificate, or makes them.
+priv fn identity(dir: str) -> balaur_awslc.Identity needs { balaur_awslc.Sys, std.sys.Clock, std.sys.Fs } fails { Stopped } {
+    let have = std.sys.Fs.exists("$dir/own.key") catch { e => fail Stopped { why: "$dir/own.key: ${e.kind.message()}" } }
+    if have {
+        let text = std.sys.Fs.read("$dir/own.key") catch { e => fail Stopped { why: "$dir/own.key: ${e.kind.message()}" } }
+        let certificate = std.sys.Fs.read("$dir/own.pem") catch { e => fail Stopped { why: "$dir/own.pem: ${e.kind.message()}" } }
+        let key = balaur_awslc.PrivateKey.parse(text) catch { _ => fail Stopped { why: "$dir/own.key isn't an RSA key" } }
+        return balaur_awslc.Identity.new(certificate, key) catch { e => fail Stopped { why: "$dir/own.pem: $e" } }
+    }
+    let key = balaur_awslc.PrivateKey.generate(3072) catch { _ => fail Stopped { why: "can't make a key" } }
+    let text = key.to_pem()
+    // The URI should be unique to the installation; a real program puts the host's name in it.
+    let app = balaur_certs.Application { name: "balaur example", organization: "Example", uri: "urn:balaur:example" }
+    let own = balaur_awslc.Identity.self_signed(app, key, 365) catch { e => fail Stopped { why: "can't make a certificate: $e" } }
+    let pem = balaur_certs.to_pem("CERTIFICATE", own.certificate())
+    // `Fs.write` makes files that only their owner can read.
+    for (name, content) in [("own.pem", pem), ("own.key", text)] {
+        std.sys.Fs.write("$dir/$name", std.bytes.of_str(content)) catch { e => fail Stopped { why: "$dir/$name: ${e.kind.message()}" } }
+    }
+    own
+}
+
+priv fn read_clock(url: str, who: balaur.Identity, uri: str) -> balaur.DataValue
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock } fails { balaur.ClientError } {
+    let config = balaur.SessionConfig {
+        channel: balaur.ChannelConfig { policy: .Basic256Sha256, mode: .SignAndEncrypt }, application_uri: uri.clone(),
+    }
+    let s = balaur.Session.open(url, who, config)?
+    let result = try s.read_value(balaur.NodeId.numeric(0, balaur.ids.SERVER_SERVER_STATUS_CURRENT_TIME))
+    let _ = s.close()
+    result?
+}
+
+priv fn run(url: str, dir: str, who: balaur.Identity)
+    needs { balaur.Link, balaur_awslc.Sys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+    let made = try std.sys.Fs.create_dir_mode("$dir/pki", 0o700)
+    if made is .Err(e) && e.kind != .Exists { fail Stopped { why: "$dir/pki: ${e.kind.message()}" } }
+    let own = identity(dir)?
+    let uri = balaur_certs.application_uri(own.certificate()) catch { _ => fail Stopped { why: "$dir/own.pem has no application URI" } }
+    provide { balaur_awslc.AwsLc(own), balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}) } {
+        let clock = read_clock(url, who, uri) catch {
+            balaur.ClientError.NotTrusted(e) => fail Stopped { why: "the server isn't trusted ($e). See $dir/pki/rejected" }
+            e => fail Stopped { why: examples.text.printable("$e", 500) }
+        }
+        std.sys.Stdio.write_out("the server's clock: ${examples.text.printable(examples.text.text_of(clock.value), 80)}\n") ?? ()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, balaur.Link.Tcp, balaur_awslc.Sys } {
+        let args = std.os.args()
+        if args.len() < 2 || args.len() > 3 {
+            std.sys.Stdio.eprintln("usage: secure opc.tcp://host:port/path FOLDER [USER]")
+            return 2
+        }
+        let who = if args.len() == 2 { balaur.Identity.Anonymous } else {
+            let password = std.bytes.of_str(std.sys.Env.var("OPCUA_PASSWORD") ?? "")
+            balaur.Identity.UserName { name: args[2].clone(), password: balaur.Password.new(password) }
+        }
+        try { run(args[0], args[1], who)?; 0 } catch { Stopped { why } => { std.sys.Stdio.eprintln(why); 1 } }
+    }
+}

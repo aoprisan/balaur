@@ -1,0 +1,214 @@
+namespace balaur_certs
+
+priv fn c_der(hex: str) -> Vec<u8> { std.enc.hex_decode_vec(hex) ?? [] }
+priv fn c_cert(hex: str) -> Certificate fails { Malformed } { Certificate.parse(c_der(hex))? }
+
+/// A question about the sample server in the middle of 2030.
+priv fn c_ask(chain: Vec<u8>) -> balaur.CertificateQuestion {
+    let now = balaur.DateTime.from_timestamp(std.time.Timestamp { ns: 1_900_000_000_000_000_000 })
+    balaur.CertificateQuestion {
+        certificate: chain.clone(), policy: .Basic256Sha256, application_uri: .Some("urn:sample:server"), host: "server.example", now,
+    }
+}
+
+priv fn c_check(sent: [str], trusted: [str], issuers: [str], strict: Strictness = Strictness {}) -> Option<balaur.TrustError> {
+    let chain: Vec<u8> = []
+    for s in sent { chain.append_move(c_der(s)) }
+    let good: Vec<Certificate> = []
+    for t in trusted { good.push(c_cert(t) ?? { continue }) }
+    let helpers: Vec<Certificate> = []
+    for i in issuers { helpers.push(c_cert(i) ?? { continue }) }
+    match (try check(c_ask(chain), good, helpers, strict)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "a certificate's contents are read" {
+    let c = c_cert(C_SELF)?
+    assert c.uris == ["urn:sample:server"] && c.dns_names == ["server.example"] && c.addresses == [[192, 0, 2, 7]]
+    assert c.modulus.len() == 256 && c.exponent == [1, 0, 1] && c.algorithm == .Sha256 && !c.is_ca
+    assert c.not_before == 1_577_836_800 && c.usage == .Some(15) && c.purposes == .Some((true, true))
+    assert c.public_key() == c_der(C_SELF_KEY)
+    assert application_uri(c_der(C_SELF))? == "urn:sample:server"
+    for bad in [C_NO_URI, C_TWO_URIS] { assert (try application_uri(c_der(bad))) is .Err(_) }
+    let middle = c_cert(C_ROOT_SHORT)?
+    assert middle.is_ca && middle.path_len == .Some(0)
+}
+
+test "unknown certificates are refused" {
+    assert c_check([C_SELF], [], []) == .Some(.Untrusted)
+    assert c_check([C_SELF], [C_PLAIN, C_ROOT], [C_SELF]) == .Some(.Untrusted)
+    assert c_check([C_SELF], [C_SELF], []) is .None
+    // Trusted, but another certificate with the same name and key isn't.
+    assert c_check([C_FORGED], [C_SELF], []) == .Some(.BadSignature)
+}
+
+test "each rule about the certificate is kept" {
+    for (cert, expected) in [
+        (C_SELF_3072, Option<balaur.TrustError>.None), (C_SELF_4096, .None), (C_PLAIN, .None), (C_SELF_AS_CA, .None),
+        (C_ANY_PURPOSE, .None), (C_UNKNOWN_EXTRA, .None),
+        (C_SELF_1024, .Some(.PolicyViolated)), (C_SHA1, .Some(.PolicyViolated)), (C_FORGED, .Some(.BadSignature)),
+        (C_EXPIRED, .Some(.Expired)), (C_FUTURE, .Some(.Expired)),
+        (C_NO_URI, .Some(.WrongApplicationUri)), (C_TWO_URIS, .Some(.WrongApplicationUri)),
+        (C_ONLY_SIGNS, .Some(.WrongUsage)), (C_NEVER_SIGNS, .Some(.WrongUsage)), (C_CLIENT_ONLY, .Some(.WrongUsage)),
+        (C_UNKNOWN_CRITICAL, .Some(.Malformed)),
+    ] {
+        assert c_check([cert.clone()], [cert.clone()], []) == expected
+    }
+}
+
+test "host and application URI have to match" {
+    let own = [c_cert(C_SELF)?]
+    for (host, good) in [("server.example", true), ("SERVER.example", true), ("192.0.2.7", true),
+        ("192.0.2.8", false), ("other.example", false), ("example", false), ("192.0.2.7.", false), ("0xc0000207", false), ("", false)] {
+        let q = c_ask(c_der(C_SELF))
+        q.host = host.clone()
+        assert (try check(q, own, [])) == (if good { .Ok(()) } else { .Err(.WrongHost) })
+        assert (try check(q, own, [], Strictness { host: false })) == .Ok(())
+    }
+    for uri in [Option<str>.None, .Some(""), .Some("urn:sample:SERVER"), .Some("urn:sample:server ")] {
+        let q = c_ask(c_der(C_SELF))
+        q.application_uri = uri.clone()
+        assert (try check(q, own, [], Strictness { host: false, revocation: false })) == .Err(.WrongApplicationUri)
+    }
+}
+
+test "chains are followed up to the root" {
+    let loose = Strictness { revocation: false }
+    // Trust can be anywhere in the chain.
+    for trusted in [[C_ROOT], [C_MIDDLE], [C_LEAF]] {
+        assert c_check([C_LEAF], trusted, [C_MIDDLE, C_ROOT], loose) is .None
+        assert c_check([C_LEAF, C_MIDDLE, C_ROOT], trusted, [], loose) is .None
+        // Nobody can say whether it was revoked.
+        assert c_check([C_LEAF], trusted, [C_MIDDLE, C_ROOT]) == .Some(.RevocationUnknown)
+    }
+    assert c_check([C_LEAF, C_MIDDLE, C_ROOT], [], [C_MIDDLE, C_ROOT], loose) == .Some(.Untrusted)
+    assert c_check([C_LEAF], [C_LEAF], [], loose) == .Some(.ChainIncomplete)
+    assert c_check([C_LEAF, C_MIDDLE], [C_LEAF], [], loose) == .Some(.ChainIncomplete)
+    // Another root with the same name helps nobody.
+    assert c_check([C_LEAF, C_MIDDLE, C_OTHER_ROOT], [C_OTHER_ROOT], [], loose) == .Some(.BadSignature)
+    assert c_check([C_LEAF, C_MIDDLE, C_ROOT], [C_OTHER_ROOT], [], loose) == .Some(.Untrusted)
+    assert c_check([C_LEAF, C_MIDDLE_EXPIRED], [C_ROOT], [], loose) == .Some(.Expired)
+    assert c_check([C_LEAF_EXPIRED, C_MIDDLE], [C_ROOT], [], loose) == .Some(.Expired)
+    assert c_check([C_LEAF, C_MIDDLE_NO_CA], [C_ROOT], [], loose) == .Some(.WrongUsage)
+    assert c_check([C_LEAF, C_MIDDLE], [C_ROOT_SHORT], [], loose) == .Some(.WrongUsage)
+    // Restrictions that this reader doesn't understand are not ignored.
+    assert c_check([C_LEAF, C_MIDDLE_LIMITED], [C_ROOT], [], loose) == .Some(.Malformed)
+    // An application's certificate can't issue others.
+    assert c_check([C_SELF, C_ROOT], [C_ROOT], [], loose) == .Some(.Untrusted)
+}
+
+test "damaged certificates are refused and nothing traps" {
+    let good = c_der(C_SELF)
+    let own = [c_cert(C_SELF)?]
+    for i in 0..good.len() {
+        for bit in [0u8, 3, 7] {
+            let bad = good.clone()
+            bad[i] ^= 1u8 << bit
+            assert (try check(c_ask(bad), own, [])) is .Err(_)
+        }
+        assert (try Certificate.parse(good[0..i])) is .Err(_)
+    }
+    let more = good.clone()
+    more.push(0)
+    assert (try Certificate.parse(more)) is .Err(_)
+    assert (try parse_chain([])) is .Err(_)
+    let many: Vec<u8> = []
+    for _ in 0..MAX_DEPTH + 1 { many.append_copy(good) }
+    assert (try parse_chain(many)) is .Err(_)
+    assert (try Certificate.parse(Vec.filled(MAX_CERTIFICATE + 1, 0x30u8))) is .Err(_)
+}
+
+test "random bytes never trap" {
+    let good = c_der(C_LEAF)
+    verify.property(seed: 7, trials: 3000) { mut t =>
+        let bad = good.clone()
+        for _ in 0..t.uint_span(1, 6) {
+            let i = t.uint_span(0, bad.len() - 1)
+            bad[i] = t.draw<u8>()
+        }
+        bad.truncate(t.uint_span(0, bad.len()))
+        let _ = try Certificate.parse(bad)
+        let _ = pkcs8_content(bad)
+        let _ = try from_pem("CERTIFICATE", bad)
+        true
+    }
+}
+
+test "the folder remembers whom it refused, until somebody moves the file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.join("pki")?
+        std.sys.Fs.create_dir(dir)?
+        let q = c_ask(c_der(C_SELF))
+        let file = "${c_cert(C_SELF)?.thumbprint()}.der"
+        provide { Folder(dir.clone(), Strictness {}) } {
+            for _ in 0..2 { assert (try balaur.Trust.check(q)) == .Err(.Untrusted) }
+            assert std.sys.Fs.list("$dir/rejected")?.len() == 1 && std.sys.Fs.list("$dir/trusted")?.len() == 0
+            assert std.sys.Fs.read("$dir/rejected/$file")? == c_der(C_SELF)
+
+            std.sys.Fs.write("$dir/trusted/$file", c_der(C_SELF))?
+            assert (try balaur.Trust.check(q)) == .Ok(())
+            // As PEM, next to something else.
+            std.sys.Fs.remove("$dir/trusted/$file")?
+            std.sys.Fs.write("$dir/trusted/readme.txt", std.bytes.of_str("hello"))?
+            assert (try balaur.Trust.check(q)) == .Err(.Untrusted)
+            std.sys.Fs.write("$dir/trusted/server.pem", std.bytes.of_str(to_pem("CERTIFICATE", c_der(C_SELF))))?
+            assert (try balaur.Trust.check(q)) == .Ok(())
+
+            // From a chain, only the server's own certificate is kept.
+            let chain = c_der(C_LEAF)
+            chain.append_move(c_der(C_MIDDLE))
+            assert (try balaur.Trust.check(c_ask(chain))) == .Err(.ChainIncomplete)
+            assert std.sys.Fs.read("$dir/rejected/${c_cert(C_LEAF)?.thumbprint()}.der")? == c_der(C_LEAF)
+            assert (try balaur.Trust.check(c_ask([1, 2, 3]))) == .Err(.Malformed)
+            assert std.sys.Fs.list("$dir/rejected")?.len() == 2
+
+            // Nobody can fill the disk.
+            for i in 0..MAX_REJECTED { std.sys.Fs.write("$dir/rejected/$i", [])? }
+            assert (try balaur.Trust.check(c_ask(c_der(C_PLAIN)))) == .Err(.Untrusted)
+            assert std.sys.Fs.list("$dir/rejected")?.len() == MAX_REJECTED + 2
+        }
+        provide { Folder("$dir/missing", Strictness {}) } { assert (try balaur.Trust.check(q)) == .Err(.Unavailable) }
+    }
+}
+
+test "PEM goes both ways" {
+    let der = c_der(C_SELF)
+    let pem = to_pem("CERTIFICATE", der)
+    assert pem.starts_with("-----BEGIN CERTIFICATE-----\nMII")
+    assert from_pem("CERTIFICATE", std.bytes.of_str("some text\n${pem}more"))? == der
+    let windows = pem.replace("\n", "\r\n")
+    assert from_pem("CERTIFICATE", std.bytes.of_str(windows))? == der
+    for bad in ["", "-----BEGIN CERTIFICATE-----\nMII", "-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----"] {
+        assert (try from_pem("CERTIFICATE", std.bytes.of_str(bad))) is .Err(_)
+    }
+    assert (try from_pem("PRIVATE KEY", std.bytes.of_str(pem))) is .Err(_)
+}
+
+test "keys are packed and unpacked" {
+    assert pkcs8_content(c_der(C_PRIVATE_PKCS8)) == .Some(c_der(C_PRIVATE_PKCS1))
+    assert pkcs8_content(c_der(C_PRIVATE_PKCS1)) is .None && pkcs8_content([]) is .None
+    let c = c_cert(C_SELF)?
+    assert rsa_public_der(c.modulus, c.exponent) == c_der(C_SELF_KEY)
+}
+
+test "a certificate can't be written with nonsense in it" {
+    provide { balaur.UaCrypto.Unsupported } {
+        let good = Application { name: "n", organization: "o", uri: "urn:a:b" }
+        let key = c_der(C_SELF_KEY)
+        let serial: [u8; 16] = [9; 16]
+        assert (try self_signed(good, key, serial, 0, 100)) == .Err(.Crypto(.Unsupported))
+        assert (try self_signed(good, key, serial, 100, 100)) == .Err(.Bad { field: "to" })
+        assert (try self_signed(good, [], serial, 0, 100)) == .Err(.Bad { field: "public_key" })
+        for (app, field) in [
+            (Application { name: "", organization: "o", uri: "urn:a:b" }, "name"),
+            (Application { name: "n", organization: std.enc.hex_str(Vec.filled(33, 0u8)), uri: "urn:a:b" }, "organization"),
+            (Application { name: "n", organization: "o", uri: "no-scheme" }, "uri"),
+            (Application { name: "n", organization: "o", uri: "urn:é" }, "uri"),
+            (Application { name: "n", organization: "o", uri: "urn:a:b", dns_names: ["a b"] }, "dns_names"),
+            (Application { name: "n", organization: "o", uri: "urn:a:b", addresses: [[1, 2, 3]] }, "addresses"),
+        ] {
+            assert (try self_signed(app, key, serial, 0, 100)) == .Err(.Bad { field: field.clone() })
+        }
+    }
+}
