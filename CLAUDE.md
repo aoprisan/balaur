@@ -64,6 +64,7 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - In `balaur_experimental_crypto` nothing may branch on a secret or use one as an index. Blood's overflow check on
   `+`, `-` and `*` is a branch too. Run `just check-timing` after a change, and compare with AWS-LC in `interop/client`.
 - Unknown certificates are rejected by default.
+- A package's `caps` have to list everything it `needs`, and dependents pass that on. The workspace doesn't notice when one is missing; `just outside` does.
 - Closures that capture can't be stored: notifications are pull-based, not callbacks.
 
 ## Out of scope
@@ -73,4 +74,4 @@ JSON/XML encoding, ECC policies, Basic128Rsa15, Basic256. Leave room, but don't 
 
 ## Commands
 
-`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just crypto-vectors`, `just check-bindings`, `just check-timing`, `just interop`; `just all` is the finish gate.
+`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just crypto-vectors`, `just check-bindings`, `just check-timing`, `just interop`, `just outside`; `just all` is the finish gate.

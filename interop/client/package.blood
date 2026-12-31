@@ -1,6 +1,6 @@
 Package {
     name: "interop_client"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     // No symbols of its own, but without this only `main` itself could provide `balaur_awslc.AwsLc`.
     ffi: Ffi { symbols: [] }

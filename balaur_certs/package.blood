@@ -1,7 +1,7 @@
 /// Certificates of OPC UA applications. No FFI. `tls` asks for `.Fs`, and so does `Trust.Folder`.
 Package {
     name: "balaur_certs"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Env]
     deps: [

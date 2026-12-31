@@ -38,3 +38,15 @@ jobs:
       - run: just check-timing
       - if: failure()
         run: tail -n 40 out/timing/*.log
+
+  outside:
+    name: just outside
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: sudo apt-get update -q && sudo apt-get install -qy just
+      - run: just outside

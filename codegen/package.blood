@@ -1,6 +1,6 @@
 Package {
     name: "codegen"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Env, .Fs, .Stdio]
     entry: "codegen.main"
     deps: [Dep { name: "xml", source: .Blood }, Dep { name: "csv", source: .Blood }]
