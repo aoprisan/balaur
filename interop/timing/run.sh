@@ -15,7 +15,7 @@ for p in balaur balaur_certs balaur_experimental_crypto; do
 done
 own=$work/src/balaur_experimental_crypto
 cp interop/timing/main.blood interop/timing/shim.c "$own/"
-sed -i -e 's/caps: \[\.Fs\]$/caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]\n    entry: "balaur_experimental_crypto.main"\n    ffi: Ffi { symbols: ["balaur_ct_*"], linux: Link { c_sources: ["shim.c"] } }/' "$own/package.blood"
+sed -i -e 's/^    caps: .*/    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]\n    entry: "balaur_experimental_crypto.main"\n    ffi: Ffi { symbols: ["balaur_ct_*"], linux: Link { c_sources: ["shim.c"] } }/' "$own/package.blood"
 sed -e 's/members: .*/members: ["balaur", "balaur_certs", "balaur_experimental_crypto"]/' workspace.blood > "$work/src/workspace.blood"
 cd "$work/src"
 blood pkg lock > /dev/null
