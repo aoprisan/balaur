@@ -116,7 +116,7 @@ to this tag. Compare field order with Part 6 for each structure we generate.
 
 ## Open points
 
-- **The specification couldn't be read.** `reference.opcfoundation.org` is blocked by this
-  environment's network policy. Phase 0 didn't need it; phase 1 does, for the byte-exact vectors.
+- **The specification** at `reference.opcfoundation.org` was blocked during phase 0 and is reachable
+  now (Part 6, 5.2.2 opens). Nothing above was checked against it; phase 1 starts there.
 - For phase 2, `asyncua` 3.0.1 can be downloaded from PyPI here. Wireshark isn't installed.
   open62541 and Eclipse Milo weren't tried.
