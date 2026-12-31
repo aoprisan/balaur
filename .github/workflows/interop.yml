@@ -30,6 +30,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/blood
       - run: sudo apt-get update -q && sudo apt-get install -qy libssl-dev
+      # Milo is reached by this machine's name, and turns away fast reconnects that don't come from loopback.
+      - run: sudo sed -i "1i 127.0.0.1 $(hostname)" /etc/hosts && getent ahostsv4 "$(hostname)"
       - run: interop/run.sh
         env:
           BALAUR_CRYPTO: ${{ matrix.crypto }}

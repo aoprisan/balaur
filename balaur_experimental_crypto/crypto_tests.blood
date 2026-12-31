@@ -226,34 +226,64 @@ priv fn v_closed(actions: Vec<balaur.Action>) -> Option<balaur.ChannelError> {
     if actions.len() > 0 && actions[actions.len() - 1] is .Closed(e) { .Some(e.clone()) } else { .None }
 }
 
-test "secured messages are read and written as asyncua does it" {
+/// The client of message `n`. One test for each policy, because this takes long unoptimized.
+priv fn t_identity(n: u64) -> Identity fails { BadKey, BadIdentity } {
+    Identity.new(t_hex(W_MESSAGES[n].2), PrivateKey.parse(t_hex(W_MESSAGES[n].3))?)?
+}
+
+priv fn t_message(n: u64, wanted: balaur.SecurityPolicy) needs { balaur.UaCrypto } fails { balaur.ChannelError } {
+    let (policy, mode, _, _, theirs, opened, ask, answer) = W_MESSAGES[n]
+    assert policy == wanted
     let now = balaur.Now { ns: 1 }
     let ack = t_hex("41434b461c0000000000000000000100000001000000000000000000")
-    for (policy, mode, ours, key, theirs, opened, ask, answer) in W_MESSAGES {
-        provide { std.sys.Random.Live } {
-            let id = Identity.new(t_hex(ours), PrivateKey.parse(t_hex(key))?)?
-            provide { SameNonce(id) } {
-                let config = balaur.ChannelConfig { policy, mode, server_certificate: t_hex(theirs) }
-                let c = balaur.Channel.new("opc.tcp://h", config)?
-                c.step(now, .Connected)
-                c.step(now, .Received(ack.clone()))
-                assert c.step(now, .Received(t_hex(opened))) == [.Opened]
-                let body = std.bytes.of_str("answer to a request that is longer than one block")
-                let sent = c.step(now, .Request { tag: 1, body: body[0..23].to_vec(), timeout_ns: 1_000_000 })
-                // The keys come from the nonces, so this one has to be the same to the last byte.
-                assert sent == [.Transmit(t_hex(ask))]
-                assert c.step(now, .Received(t_hex(answer))) == [.Response { tag: 1, body: body.clone() }]
+    let config = balaur.ChannelConfig { policy, mode, server_certificate: t_hex(theirs) }
+    let c = balaur.Channel.new("opc.tcp://h", config)?
+    c.step(now, .Connected)
+    c.step(now, .Received(ack.clone()))
+    assert c.step(now, .Received(t_hex(opened))) == [.Opened]
+    let body = std.bytes.of_str("answer to a request that is longer than one block")
+    let sent = c.step(now, .Request { tag: 1, body: body[0..23].to_vec(), timeout_ns: 1_000_000 })
+    // The keys come from the nonces, so this one has to be the same to the last byte.
+    assert sent == [.Transmit(t_hex(ask))]
+    assert c.step(now, .Received(t_hex(answer))) == [.Response { tag: 1, body: body.clone() }]
 
-                // A changed bit in the OPN, wherever it is.
-                for i in [40u64, 100, 600, t_hex(opened).len() - 1] {
-                    let c = balaur.Channel.new("opc.tcp://h", config)?
-                    c.step(now, .Connected)
-                    c.step(now, .Received(ack.clone()))
-                    let bad = t_hex(opened)
-                    bad[i] ^= 1
-                    assert v_closed(c.step(now, .Received(bad))) == .Some(.SecurityFailed)
-                }
-            }
+    // A changed bit in the OPN, wherever it is.
+    for i in [40u64, 100, 600, t_hex(opened).len() - 1] {
+        let c = balaur.Channel.new("opc.tcp://h", config)?
+        c.step(now, .Connected)
+        c.step(now, .Received(ack.clone()))
+        let bad = t_hex(opened)
+        bad[i] ^= 1
+        assert v_closed(c.step(now, .Received(bad))) == .Some(.SecurityFailed)
+    }
+}
+
+test "messages are read and written as asyncua does it, Basic256Sha256" {
+    assert W_MESSAGES.len() == 6
+    provide { std.sys.Random.Live } {
+        for n in [0u64, 3] {
+            let id = t_identity(n)?
+            provide { SameNonce(id) } { t_message(n, .Basic256Sha256)? }
+        }
+    }
+}
+
+test "messages are read and written as asyncua does it, Aes128Sha256RsaOaep" {
+    assert W_MESSAGES.len() == 6
+    provide { std.sys.Random.Live } {
+        for n in [1u64, 4] {
+            let id = t_identity(n)?
+            provide { SameNonce(id) } { t_message(n, .Aes128Sha256RsaOaep)? }
+        }
+    }
+}
+
+test "messages are read and written as asyncua does it, Aes256Sha256RsaPss" {
+    assert W_MESSAGES.len() == 6
+    provide { std.sys.Random.Live } {
+        for n in [2u64, 5] {
+            let id = t_identity(n)?
+            provide { SameNonce(id) } { t_message(n, .Aes256Sha256RsaPss)? }
         }
     }
 }
