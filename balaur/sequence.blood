@@ -1,0 +1,120 @@
+/// Puts the notification messages of one subscription in order (Part 4, 5.14.1.1). Pure: it only
+/// says which message to ask for again.
+///
+/// Every number that the server has used ends up in `out` once: as a message, or as lost.
+namespace balaur
+
+/// How many sequence numbers there are: 1 to UInt32.Max, since 0 is never used.
+priv const NUMBERS: u64 = 0xffff_ffff
+/// Most messages to ask for again. A server that skips more has hardly kept them all.
+priv const MAX_REPAIR: u64 = 100
+priv const MAX_REPEATED: u64 = 1000
+
+@derive(Eq, Show)
+priv enum Passed {
+    /// `late` if later ones have already gone out.
+    Message { message: balaur.ua.NotificationMessage, late: bool }
+    Lost { first: u32, count: u32 }
+}
+
+priv struct Sequencer {
+    /// The next number to give out.
+    priv expected: u32 = 1
+    /// The server has used all numbers before this one.
+    priv sent: u32 = 1
+    /// Messages after a gap.
+    priv held: Vec<balaur.ua.NotificationMessage> = []
+    /// Numbers that came by Republish. The first copy may still be on its way.
+    priv repeated: Vec<u32> = []
+    priv out: Vec<Passed> = []
+}
+
+priv fn after(n: u32) -> u32 { if n == std.u32.MAX { 1 } else { n + 1 } }
+
+/// Steps from `a` forward to `b`.
+priv fn steps(a: u32, b: u32) -> u64 {
+    if b >= a { (b - a).to_u64() } else { NUMBERS - (a - b).to_u64() }
+}
+
+/// True if `b` comes before `a`, going the shorter way round.
+priv fn is_before(b: u32, a: u32) -> bool { steps(a, b) > NUMBERS / 2 }
+
+/// Takes a message that has notifications.
+priv fn arrive(mut q: Sequencer, move message: balaur.ua.NotificationMessage) {
+    let n = message.sequence_number
+    if n == 0 || is_before(n, q.expected) {
+        if q.repeated.find_index({ r => r == n }) is .Some(i) {
+            q.repeated.remove(i) ?? { return }
+            return
+        }
+        // It was given up, or the server doesn't count properly. Either way it's data.
+        q.out.push(.Message { message, late: true })
+        return
+    }
+    if n != q.expected {
+        if !q.held.any({ h => h.sequence_number == n }) { q.held.push(message) }
+        note_sent(mut q, after(n))
+        return
+    }
+    pass(mut q, message)
+    drain(mut q)
+}
+
+/// Takes the number of a keep-alive, which is the next one that the server will use.
+priv fn note_sent(mut q: Sequencer, next: u32) {
+    if next == 0 || is_before(next, q.expected) { return }
+    if steps(q.expected, next) > steps(q.expected, q.sent) { q.sent = next }
+    let missing = steps(q.expected, q.sent)
+    if missing > MAX_REPAIR + q.held.len() {
+        let target = q.expected
+        // Forward to the last MAX_REPAIR numbers.
+        let far = target.to_u64() - 1 + missing - MAX_REPAIR
+        skip_to(mut q, (far % NUMBERS).to_u32() + 1)
+    }
+}
+
+/// The number to ask for with Republish, if there is a gap.
+priv fn missing(q: Sequencer) -> Option<u32> { if q.expected == q.sent { .None } else { .Some(q.expected) } }
+
+/// Takes the answer to Republish for the number `q.expected`.
+priv fn repeat(mut q: Sequencer, move message: balaur.ua.NotificationMessage) {
+    if q.repeated.len() == MAX_REPEATED { q.repeated.drop_front(1) }
+    q.repeated.push(q.expected)
+    pass(mut q, message)
+    drain(mut q)
+}
+
+/// Counts the numbers before `target` as lost, except for messages that are here.
+priv fn skip_to(mut q: Sequencer, target: u32) {
+    while q.expected != target && !is_before(target, q.expected) {
+        let gap = steps(q.expected, target)
+        for h in q.held { gap = std.num.min<u64>(gap, steps(q.expected, h.sequence_number)) }
+        lose(mut q, gap)
+        drain(mut q)
+    }
+}
+
+priv fn lose(mut q: Sequencer, count: u64) {
+    let first = q.expected
+    let n = count.to_u32()
+    q.expected = ((first.to_u64() - 1 + count) % NUMBERS).to_u32() + 1
+    if is_before(q.sent, q.expected) { q.sent = q.expected }
+    if q.out.len() > 0 && q.out[q.out.len() - 1] is .Lost { first: f, count: c } && steps(f, first) == c.to_u64() {
+        q.out[q.out.len() - 1] = .Lost { first: f, count: std.u32.saturating_add(c, n) }
+        return
+    }
+    q.out.push(.Lost { first, count: n })
+}
+
+/// Gives out the message with the number `q.expected`.
+priv fn pass(mut q: Sequencer, move message: balaur.ua.NotificationMessage) {
+    q.out.push(.Message { message, late: false })
+    q.expected = after(q.expected)
+    if is_before(q.sent, q.expected) { q.sent = q.expected }
+}
+
+priv fn drain(mut q: Sequencer) {
+    while q.held.find_index({ h => h.sequence_number == q.expected }) is .Some(i) {
+        pass(mut q, q.held.remove(i) ?? { return })
+    }
+}

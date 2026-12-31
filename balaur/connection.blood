@@ -91,6 +91,13 @@ pub fn Connection.take(mut c: Connection, ticket: Ticket) -> Option<Result<Vec<u
     .Some(result)
 }
 
+/// The result that came first among those of `tickets`.
+priv fn take_first(mut c: Connection, tickets: [Ticket]) -> Option<(Ticket, Result<Vec<u8>, ChannelError>)> {
+    let i = c.done.find_index({ d => tickets.any({ t => t.tag == d.tag }) }) ?? { return .None }
+    let Completion { tag, result } = c.done.remove(i) ?? { return .None }
+    .Some((Ticket { tag }, result))
+}
+
 /// A response that came after its request had timed out, oldest first. It can hold data that the
 /// server won't send again.
 pub fn Connection.take_late(mut c: Connection) -> Option<(Ticket, Vec<u8>)> {
@@ -120,7 +127,10 @@ pub fn Connection.close(move c: Connection) needs { Link, std.sys.Clock } {
         // Reading as well could block a server that is itself closing, so only send.
         let done = try Link.turn(c.wire, c.outbox[c.sent_to..c.outbox.len()], mut c.inbox, 0, until)
         match done {
-            .Ok(t) => c.sent_to += t.sent
+            .Ok(t) => {
+                c.sent_to += t.sent
+                if t.ended && t.sent == 0 { break }
+            }
             .Err(_) => break
         }
     }

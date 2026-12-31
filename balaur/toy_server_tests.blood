@@ -34,6 +34,20 @@ priv struct ToyConfig {
     priv logins: Vec<balaur.ua.UserTokenPolicy> = [balaur.ua.UserTokenPolicy { policy_id: .Some("anon") }]
     priv session_timeout: f64 = 60_000.0
     priv max_request: u32 = 0
+    /// How often the watched values change; 0 for never.
+    priv change_ms: u64 = 0
+    /// Most messages kept for Republish; 0 for a server without that.
+    priv keep: u64 = 100
+    /// For the first, second... response with notifications. Later ones are sent.
+    priv fates: Vec<ToyFate> = []
+    priv publish_max: u64 = 100
+    priv subscriptions: u64 = 100
+    priv transfer: bool = true
+    /// The publishing interval that it claims to use.
+    priv revised: Option<f64> = .None
+    /// The first Republish requests that get no answer.
+    priv mute_republish: u64 = 0
+    priv token_ms: u32 = 3_600_000
 }
 
 @derive(Copy)
@@ -55,13 +69,24 @@ priv struct Toy {
     priv last_point: u32
     /// The most points that were open at once.
     priv peak: u64
+    /// The connection is broken.
     priv gone: bool
+    /// Counts connections. Only the newest one works.
+    priv connection: u64
+    priv refuse: u64
+    /// Token of the channel.
+    priv token: u32
+    /// Tokens of the sessions, and how many there have been.
+    priv sessions: Vec<NodeId>
+    priv last_session: u32
+    priv feed: ToyFeed
 }
 
 priv shareable service ToyLog {
     fn requests() -> Vec<Vec<u8>>
     fn open_points() -> u64
     fn peak_points() -> u64
+    fn act(op: ToyOp) -> u64
 }
 
 priv const TOY_TOKEN: u32 = 4242
@@ -73,10 +98,22 @@ priv layer ToyLink(move config: ToyConfig): Link, ToyLog needs { std.sys.Clock, 
     fn open_points() -> u64 { state.with_mutex { mut t => t.open.len() } }
     fn peak_points() -> u64 { state.with_mutex { mut t => t.peak } }
 
-    fn connect(_host: str, _port: u16, _deadline_ns: u64) -> Wire { .Handle(1) }
-
-    fn turn(_wire: Wire, out: [u8], mut into: std.bytes.Bytes, max: u64, deadline_ns: u64) -> Turn fails { LinkError } {
+    fn act(op: ToyOp) -> u64 {
         let now = std.sys.Clock.now()
+        state.with_mutex { mut t => toy_act(mut t, now, op) }
+    }
+
+    fn connect(_host: str, _port: u16, _deadline_ns: u64) -> Wire fails { LinkError } {
+        let now = std.sys.Clock.now()
+        let made = state.with_mutex { mut t => toy_connect(mut t, now) }
+        if made == 0 { fail .Ended }
+        .Handle(made)
+    }
+
+    fn turn(wire: Wire, out: [u8], mut into: std.bytes.Bytes, max: u64, deadline_ns: u64) -> Turn fails { LinkError } {
+        let now = std.sys.Clock.now()
+        let mine: u64 = match wire { .Handle(n) => n, .Socket(_) => 0 }
+        if state.with_mutex({ mut t => t.connection != mine }) { return Turn { sent: 0, received: 0, ended: true } }
         if out.len() > 0 {
             state.with_mutex { mut t => toy_take(mut t, now, out) }
             return Turn { sent: out.len(), received: 0, ended: false }
@@ -105,13 +142,29 @@ priv layer ToyLink(move config: ToyConfig): Link, ToyLog needs { std.sys.Clock, 
 priv fn new_toy(config: ToyConfig) -> std.sync.Shared<std.sync.Mutex<Toy>> {
     std.sync.Shared.new_mutex(Toy {
         config: config.clone(), reader: FrameReader { held: [] }, partial: [], number: 50, due: [], out: [], requests: [], open: [],
-        last_point: 0, peak: 0, gone: false,
+        last_point: 0, peak: 0, gone: false, connection: 0, refuse: 0, token: T_TOKEN, sessions: [], last_session: 0, feed: ToyFeed {},
     })
+}
+
+/// The number of the new connection, or 0 if it's refused.
+priv fn toy_connect(mut t: Toy, now: u64) -> u64 {
+    toy_advance(mut t, now)
+    if t.refuse > 0 { t.refuse -= 1; return 0 }
+    t.reader = FrameReader { held: [] }
+    t.partial = []
+    t.due = []
+    t.out = []
+    t.gone = false
+    t.token = T_TOKEN
+    t.connection += 1
+    t.connection
 }
 
 /// Gives what is due, and when the next bytes will be.
 priv fn toy_give(mut t: Toy, now: u64, max: u64, mut got: Vec<u8>) -> u64 {
-    let next = std.u64.MAX
+    toy_advance(mut t, now)
+    let next = toy_next(t)
+    if t.gone { return next }
     let waiting: Vec<(u64, u32, Vec<u8>)> = []
     for (due, id, answer) in t.due.clone() {
         if due <= now { toy_frames(mut t, id, answer) } else {
@@ -134,7 +187,7 @@ priv fn toy_frames(mut t: Toy, id: u32, answer: [u8]) {
         let flag = if end == answer.len() { FINAL } else { INTERMEDIATE }
         let out = std.bytes.Bytes.new()
         let sequence = Sequence { number: toy_number(mut t), request_id: id }
-        put_symmetric(mut out, .Message, flag, SymmetricHeader { channel_id: T_CHANNEL, token_id: T_TOKEN, sequence }, answer[at..end])
+        put_symmetric(mut out, .Message, flag, SymmetricHeader { channel_id: T_CHANNEL, token_id: t.token - 1, sequence }, answer[at..end])
         t.out.append_move(out.into_vec())
         at = end
         if flag == FINAL { return }
@@ -142,6 +195,8 @@ priv fn toy_frames(mut t: Toy, id: u32, answer: [u8]) {
 }
 
 priv fn toy_take(mut t: Toy, now: u64, bytes: [u8]) {
+    toy_advance(mut t, now)
+    if t.gone { return }
     feed_frames(mut t.reader, bytes.to_vec())
     while true {
         let found = next_frame(mut t.reader, MAX_BUFFER) ?? { return }
@@ -150,9 +205,11 @@ priv fn toy_take(mut t: Toy, now: u64, bytes: [u8]) {
             .Hello => t.out.append_move(t_ack())
             .Open => {
                 let id = (read_open(f.rest) ?? { return }).sequence.request_id
+                let token = t.token
+                t.token += 1
                 let body = encode_message(balaur.ua.OpenSecureChannelResponse {
                     security_token: balaur.ua.ChannelSecurityToken {
-                        channel_id: T_CHANNEL, token_id: T_TOKEN, revised_lifetime: 3_600_000,
+                        channel_id: T_CHANNEL, token_id: token, revised_lifetime: t.config.token_ms,
                     },
                 }, Limits {}) ?? []
                 let sequence = Sequence { number: toy_number(mut t), request_id: id }
@@ -188,10 +245,17 @@ priv fn toy_request(mut t: Toy, now: u64, id: u32, body: Vec<u8>) {
         .Some(.Late(ms)) => due = now + ms * T_MS
         _ => ()
     }
+    if !(mischief is .Some(.Fault(_))) && !(mischief is .Some(.WrongType)) {
+        if t_decoded<balaur.ua.PublishRequest>(body) is .Some(q) { toy_publish(mut t, now, id, q); return }
+    }
+    if t.feed.republished < t.config.mute_republish && t_decoded<balaur.ua.RepublishRequest>(body) is .Some(_) {
+        t.feed.republished += 1
+        return
+    }
     let answer = match mischief {
         .Some(.Fault(code)) => t_fault(code)
         .Some(.WrongType) => t_encoded(balaur.ua.CloseSecureChannelRequest {})
-        _ => toy_answer(mut t, body, mischief)
+        _ => toy_answer(mut t, now, body, mischief)
     }
     t.due.push((due, id, answer))
 }
@@ -214,23 +278,32 @@ priv fn too_many(limit: u32, n: u64) -> bool { limit != 0 && n > limit.to_u64() 
 /// Takes the last one away for `OneShort`.
 priv fn shorten<T>(mut xs: Vec<T>, m: Option<Mischief>) { if m == .Some(.OneShort) { let _ = try xs.pop() } }
 
-priv fn toy_answer(mut t: Toy, body: [u8], m: Option<Mischief>) -> Vec<u8> {
+priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec<u8> {
     let header = if m is .Some(.BadHeader(code)) { t_result(code) } else { balaur.ua.ResponseHeader {} }
     let refused = t_fault(balaur.status.BAD_TOO_MANY_OPERATIONS.code)
     if t_decoded<balaur.ua.GetEndpointsRequest>(body) is .Some(_) {
         return t_encoded(balaur.ua.GetEndpointsResponse { response_header: header, endpoints: .Some([toy_endpoint(t)]) })
     }
+    if toy_subscription_answer(mut t, now, body, header.clone(), m) is .Some(answer) { return answer }
     if t_decoded<balaur.ua.CreateSessionRequest>(body) is .Some(_) {
+        let token = NodeId.numeric(0, TOY_TOKEN + t.last_session)
+        t.last_session += 1
+        t.sessions.push(token.clone())
         return t_encoded(balaur.ua.CreateSessionResponse {
             response_header: header,
             session_id: NodeId.numeric(1, 77),
-            authentication_token: NodeId.numeric(0, TOY_TOKEN),
+            authentication_token: token,
             revised_session_timeout: t.config.session_timeout,
             server_endpoints: .Some([toy_endpoint(t)]),
             max_request_message_size: t.config.max_request,
         })
     }
-    if t_decoded<balaur.ua.ActivateSessionRequest>(body) is .Some(_) {
+    if t_decoded<balaur.ua.ActivateSessionRequest>(body) is .Some(q) {
+        let token = q.request_header.authentication_token
+        if !toy_logged_in(t, token) { return t_fault(balaur.status.BAD_SESSION_ID_INVALID.code) }
+        let kept: Vec<ToyAsk> = []
+        for a in t.feed.asks { if a.connection == t.connection { kept.push(a.clone()) } }
+        t.feed.asks = kept
         return t_encoded(balaur.ua.ActivateSessionResponse { response_header: header })
     }
     if t_decoded<balaur.ua.CloseSessionRequest>(body) is .Some(_) {
@@ -315,7 +388,7 @@ priv fn toy_read(t: Toy, node: NodeId) -> DataValue {
     if node.namespace_index == 9 { return DataValue { status: balaur.status.BAD_NODE_ID_UNKNOWN } }
     let l = t.config.limits
     let limit: Option<u32> = if node.namespace_index != 0 { .None } else {
-        match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), _ => .None }
+        match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), 11714 => .Some(l.monitored_items), _ => .None }
     }
     if limit is .Some(n) {
         // An optional node that isn't there.

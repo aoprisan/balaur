@@ -1,0 +1,258 @@
+/// Getting over a lost connection (Part 4, 6.7): a new channel, then the old session if the server
+/// still has it, then the old subscriptions if it still has those.
+namespace balaur
+
+/// How long to wait between attempts. The time doubles from `first_ms` up to `max_ms`, and half of it is
+/// random, so that many clients don't come back at once.
+@derive(Copy, Eq, Show)
+pub struct Backoff {
+    pub first_ms: u32 = 500
+    pub max_ms: u32 = 30_000
+    /// Most attempts; 0 for no end.
+    pub attempts: u32 = 10
+}
+
+/// What became of a subscription.
+@derive(Copy, Eq, Show)
+pub enum Fate {
+    /// It was still there, in the same session. Messages that the server still had are in the notices.
+    Kept
+    /// The server moved it to the new session, with its messages.
+    Transferred
+    /// It was gone. There is a new one with the same settings and items, and a `Notice.Recreated`:
+    /// changes in between are missing.
+    Recreated
+    /// It was gone, and the server refused a new one. There is a `Notice.Ended`.
+    Refused { status: StatusCode }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SubscriptionFate { pub subscription: Subscription, pub fate: Fate }
+
+/// An item that the server didn't take when the subscription was created anew. It's no longer watched.
+@derive(Copy, Eq, Show)
+pub struct DroppedItem { pub subscription: Subscription, pub handle: u32, pub status: StatusCode }
+
+@derive(Eq, Show)
+pub struct Reconnected {
+    /// True if the server still had the session.
+    pub same_session: bool = true
+    pub attempts: u32 = 0
+    pub subscriptions: Vec<SubscriptionFate> = []
+    pub dropped: Vec<DroppedItem> = []
+}
+
+/// Most messages to fetch for one subscription before listening again.
+priv const MAX_CATCH_UP: u64 = 1000
+
+/// Connects again after an error, with several attempts, and says what could be saved. `identity` has to
+/// be the one that the session was opened with; the library doesn't keep passwords.
+///
+/// If it fails, it can be called again. The subscriptions are remembered, and the report covers both calls.
+pub fn Session.reconnect(mut s: Session, identity: Identity, backoff: Backoff = Backoff {}) -> Reconnected
+    needs { Link, UaCrypto, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tries: u32 = 0
+    while true {
+        tries = std.u32.saturating_add(tries, 1)
+        let out = std.mem.replace(mut s.feed.report, Reconnected {})
+        out.attempts = std.u32.saturating_add(out.attempts, 1)
+        match (try attempt(mut s, identity, mut out)) {
+            .Ok(_) => return out
+            .Err(e) => {
+                s.feed.report = out
+                if is_final(e) || tries == backoff.attempts { fail e.clone() }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(delay_ms(backoff, tries).to_i64()))
+    }
+    fail .Channel(.Closed)
+}
+
+/// Between half of the full time and all of it.
+priv fn delay_ms(b: Backoff, attempt: u32) -> u64 needs { std.sys.Random } {
+    let doubled = b.first_ms.to_u64() << std.num.min<u64>(attempt.to_u64() - 1, 31)
+    let full = std.num.min<u64>(doubled, b.max_ms.to_u64())
+    let half = full / 2
+    let bound = std.rand.Bound.check(full - half + 1) ?? { return full }
+    half + (std.rand.below(bound) ?? half)
+}
+
+/// True for errors that waiting doesn't cure.
+priv fn is_final(e: ClientError) -> bool {
+    match e {
+        .Channel(.BadConfig) | .Channel(.BadUrl) | .Channel(.Unsupported) => true
+        .LoginNotOffered | .PasswordNotEncrypted | .PasswordEncryptionUnsupported => true
+        .Fault(h) => {
+            let code = h.service_result.base()
+            code == balaur.status.BAD_IDENTITY_TOKEN_INVALID || code == balaur.status.BAD_IDENTITY_TOKEN_REJECTED
+                || code == balaur.status.BAD_USER_ACCESS_DENIED
+        }
+        _ => false
+    }
+}
+
+priv fn attempt(mut s: Session, identity: Identity, mut out: Reconnected)
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    // What arrived before the connection broke counts. Any error in it doesn't matter any more.
+    while (try take_answers(mut s)) is .Err(_) {}
+    let url = s.url.clone()
+    let fresh = Connection.open(url, s.config.channel) catch { e => fail .Channel(e) }
+    let old = std.mem.replace(mut s.connection, move fresh)
+    old.close()
+    // Nothing that was asked on the old channel will be answered.
+    for a in s.feed.asked.clone() { confirm(mut s.feed, a.acks.clone()) }
+    s.feed.asked = []
+    s.loose = []
+    s.feed.most = 0xffff_ffff
+    s.feed.pause_until = 0
+    s.feed.problem = .None
+
+    match (try activate(mut s, identity)) {
+        .Ok(_) => ()
+        .Err(.Fault(_)) => {
+            establish(mut s, identity)?
+            out.same_session = false
+            for i in 0..s.feed.all.len() { s.feed.all[i].attached = false }
+        }
+        .Err(e) => fail e.clone()
+    }
+    transfer(mut s)?
+    let keys: Vec<Subscription> = []
+    for x in s.feed.all { keys.push(x.key) }
+    for key in keys { restore(mut s, key, mut out)? }
+
+    let now = std.sys.Clock.now()
+    for i in 0..s.feed.all.len() {
+        out.subscriptions.push(SubscriptionFate { subscription: s.feed.all[i].key, fate: s.feed.all[i].fate })
+        s.feed.all[i].fate = .Kept
+        s.feed.all[i].heard = now
+    }
+    s.feed.left_at = now
+}
+
+/// Moves the subscriptions of an old session to this one, as far as the server lets it.
+priv fn transfer(mut s: Session) needs { Link, std.sys.Clock } fails { ClientError } {
+    let keys: Vec<Subscription> = []
+    let ids: Vec<u32> = []
+    for x in s.feed.all { if !x.attached { keys.push(x.key); ids.push(x.terms.id) } }
+    if keys.len() == 0 { return }
+    // Changes only: what was lost before shows as a gap.
+    let request = balaur.ua.TransferSubscriptionsRequest { subscription_ids: .Some(ids), send_initial_values: false }
+    let answer: Result<balaur.ua.TransferSubscriptionsResponse, ClientError> = try exchange(mut s, request)
+    let results: Vec<balaur.ua.TransferResult> = match move answer {
+        .Ok(a) => a.results ?? []
+        // Not every server has this service.
+        .Err(.Fault(h)) => if ends_session(h.service_result) { fail .Fault(h) } else { return }
+        .Err(e) => fail e
+    }
+    if results.len() != keys.len() { fail .BadResponse }
+    for n in 0..keys.len() {
+        if results[n].status_code.is_bad() { continue }
+        let i = s.feed.all.find_index({ x => x.key == keys[n] }) ?? { continue }
+        s.feed.all[i].attached = true
+        s.feed.all[i].fate = .Transferred
+        let id = s.feed.all[i].terms.id
+        for number in results[n].available_sequence_numbers ?? [] {
+            // Those are here already. The others have to come yet.
+            if number != 0 && is_before(number, s.feed.all[i].queue.expected) {
+                confirm(mut s.feed, [balaur.ua.SubscriptionAcknowledgement { subscription_id: id, sequence_number: number }])
+            } else if number != 0 {
+                note_sent(mut s.feed.all[i].queue, after(number))
+            }
+        }
+    }
+}
+
+/// Fetches what a subscription sent meanwhile, or creates it anew.
+priv fn restore(mut s: Session, key: Subscription, mut out: Reconnected)
+    needs { Link, std.sys.Clock } fails { ClientError } {
+    let i = s.feed.all.find_index({ x => x.key == key }) ?? { return }
+    let there = s.feed.all[i].attached && catch_up(mut s, key)?
+    // A message that was fetched may have been the last one.
+    let i = s.feed.all.find_index({ x => x.key == key }) ?? { return }
+    if !there {
+        flush_rest(mut s.feed, i)
+        s.feed.all[i].attached = false
+        let settings = s.feed.all[i].settings
+        let made: Result<SubscriptionTerms, ClientError> = try create_remote(mut s, settings)
+        let i = s.feed.all.find_index({ x => x.key == key }) ?? { return }
+        match move made {
+            .Ok(terms) => {
+                let old = s.feed.all[i].terms.id
+                drop_acks(mut s.feed, old)
+                s.feed.all[i].terms = terms
+                s.feed.all[i].queue = Sequencer {}
+                s.feed.all[i].attached = true
+                s.feed.all[i].fate = .Recreated
+                for n in 0..s.feed.all[i].items.len() { s.feed.all[i].items[n].id = .None }
+                s.feed.out.push(.Recreated { subscription: key })
+            }
+            .Err(.Fault(h)) => {
+                if ends_session(h.service_result) { fail .Fault(h) }
+                s.feed.out.push(.Ended { subscription: key, status: h.service_result })
+                out.subscriptions.push(SubscriptionFate { subscription: key, fate: .Refused { status: h.service_result } })
+                forget(mut s.feed, key)
+                return
+            }
+            .Err(e) => fail e
+        }
+    }
+    restore_items(mut s, key, mut out)?
+}
+
+/// Creates the items that a new subscription doesn't have yet.
+priv fn restore_items(mut s: Session, key: Subscription, mut out: Reconnected) needs { Link, std.sys.Clock } fails { ClientError } {
+    let i = s.feed.all.find_index({ x => x.key == key }) ?? { return }
+    let items: Vec<MonitorItem> = []
+    let handles: Vec<u32> = []
+    let kept: Vec<ItemState> = []
+    for x in s.feed.all[i].items.clone() {
+        if x.id is .Some(_) { kept.push(x.clone()) } else {
+            items.push(x.item.clone())
+            handles.push(x.handle)
+        }
+    }
+    if items.len() == 0 { return }
+    s.feed.all[i].items = kept
+    let done: Vec<Monitored> = []
+    let error: Option<ClientError> = .None
+    match move (try monitor_as(mut s, key, items, handles)) {
+        .Ok(all) => done = all
+        .Err(e) => {
+            done = e.done.clone()
+            error = .Some(e.error.clone())
+        }
+    }
+    for d in done {
+        if d.status.is_bad() { out.dropped.push(DroppedItem { subscription: key, handle: d.handle, status: d.status }) }
+    }
+    if error is .Some(e) {
+        // The rest is for the next attempt.
+        if s.feed.all.find_index({ x => x.key == key }) is .Some(i) {
+            for n in done.len()..items.len() {
+                s.feed.all[i].items.push(ItemState { handle: handles[n], id: .None, item: items[n].clone() })
+            }
+        }
+        fail e.clone()
+    }
+}
+
+/// Asks for messages until the server has no more. False if it doesn't know the subscription.
+priv fn catch_up(mut s: Session, key: Subscription) -> bool needs { Link, std.sys.Clock } fails { ClientError } {
+    for _ in 0..MAX_CATCH_UP {
+        let i = s.feed.all.find_index({ x => x.key == key }) ?? { return true }
+        let number = s.feed.all[i].queue.expected
+        let got = republish(mut s, i)?
+        let i = s.feed.all.find_index({ x => x.key == key }) ?? { return true }
+        match move got {
+            .Message(m) => repeat(mut s.feed.all[i].queue, m)
+            .NoSubscription(_) => return false
+            .NotAvailable => {
+                if missing(s.feed.all[i].queue) is .None { return true }
+                skip_to(mut s.feed.all[i].queue, after(number))
+            }
+        }
+        flush(mut s.feed, i)
+    }
+    true
+}

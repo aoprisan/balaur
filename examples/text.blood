@@ -1,0 +1,41 @@
+/// Showing what a server sends.
+namespace examples.text
+
+/// Text from the server could hold sequences that control the terminal, or that turn it around.
+pub fn printable(text: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == max { out.push("..."); break }
+        let hidden = c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if hidden { out.push("?") } else { out.push_char(c) }
+        n += 1
+    }
+    out
+}
+
+/// Common values the way people write them, and the rest as Blood shows them.
+pub fn text_of(v: balaur.Variant) -> str {
+    match v {
+        .Empty => "(no value)"
+        .Boolean(x) => "$x"
+        .SByte(x) => "$x"
+        .Byte(x) => "$x"
+        .Int16(x) => "$x"
+        .UInt16(x) => "$x"
+        .Int32(x) => "$x"
+        .UInt32(x) => "$x"
+        .Int64(x) => "$x"
+        .UInt64(x) => "$x"
+        .Float(x) => "$x"
+        .Double(x) => "$x"
+        .Text(x) => if x is .Some(t) { t.clone() } else { "(null)" }
+        .LocalizedText(x) => if x.text is .Some(t) { t.clone() } else { "(null)" }
+        .DateTime(x) => if x.to_timestamp() is .Some(t) { std.time.format_rfc3339(t) } else { "$x" }
+        .NodeId(x) => "$x"
+        .StatusCode(x) => "$x"
+        .ExtensionObject(x) => "$x"
+        .Array(a) => "(array of ${a.values.len()})"
+        _ => "$v"
+    }
+}

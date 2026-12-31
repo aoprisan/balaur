@@ -1,0 +1,410 @@
+/// The subscriptions of the server in `toy_server_tests.blood`, after the state table in Part 4,
+/// 5.14.1.2. Every watched node counts up by one each `change_ms`, all together, so a test can see from
+/// the values alone whether one is missing.
+namespace balaur
+
+/// What happens to a response that carries notifications.
+@derive(Copy, Eq, Show)
+priv enum ToyFate { Send, Drop, Late(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum ToyOp {
+    /// Breaks the connection. The server doesn't notice, and goes on answering into the void.
+    Cut
+    /// Breaks it, and forgets sessions and subscriptions.
+    Restart
+    /// Ends the session, but keeps the subscriptions.
+    DropSession
+    /// Refuses this many connections.
+    Refuse(u64)
+    /// How many subscriptions there are.
+    Subscriptions
+    Items
+    /// Messages kept for Republish.
+    Stored
+    /// Publish requests waiting, and the most there have been.
+    Queued
+    MostQueued
+    Connections
+    /// The counter of all nodes.
+    Counter
+    /// Sends a StatusChangeNotification, and ends the subscriptions if it's bad.
+    Status(u32)
+    /// Deletes the subscriptions without a word.
+    Forget
+    /// Subscriptions stop doing anything.
+    Freeze
+}
+
+@derive(Eq, Show)
+priv struct ToyItem {
+    priv id: u32
+    priv handle: u32
+    priv node: NodeId
+    priv size: u64
+    priv oldest: bool
+    priv queue: Vec<DataValue>
+}
+
+priv struct ToySub {
+    priv id: u32
+    priv token: NodeId
+    priv interval: u64
+    priv next_at: u64
+    priv keep_alive: u32
+    priv lifetime: u32
+    priv max: u64
+    priv publishing: bool
+    priv number: u32 = 1
+    /// Intervals without a message, and without a request.
+    priv quiet: u32 = 0
+    priv starved: u32 = 0
+    priv greeted: bool = false
+    priv late: bool = false
+    priv items: Vec<ToyItem> = []
+    priv stored: Vec<balaur.ua.NotificationMessage> = []
+    /// Set if the next message is a status change.
+    priv status: Option<u32> = .None
+}
+
+priv struct ToyAsk { priv id: u32, priv connection: u64, priv token: NodeId, priv results: Vec<StatusCode> }
+
+priv struct ToyFeed {
+    priv subs: Vec<ToySub> = []
+    priv asks: Vec<ToyAsk> = []
+    priv most: u64 = 0
+    priv last_id: u32 = 0
+    priv counter: u32 = 0
+    priv change_at: u64 = 0
+    /// Counts responses with notifications.
+    priv sent: u64 = 0
+    priv republished: u64 = 0
+    priv frozen: bool = false
+}
+
+priv fn toy_act(mut t: Toy, now: u64, op: ToyOp) -> u64 {
+    toy_advance(mut t, now)
+    match op {
+        .Cut => { t.gone = true; 0 }
+        .Restart => {
+            t.gone = true
+            t.sessions = []
+            t.feed.subs = []
+            t.feed.asks = []
+            // Like a server that starts counting at 1 again.
+            t.feed.last_id = 0
+            0
+        }
+        .DropSession => { t.sessions = []; 0 }
+        .Refuse(n) => { t.refuse = n; 0 }
+        .Subscriptions => t.feed.subs.len()
+        .Items => { let n: u64 = 0; for x in t.feed.subs { n += x.items.len() }; n }
+        .Stored => { let n: u64 = 0; for x in t.feed.subs { n += x.stored.len() }; n }
+        .Queued => t.feed.asks.len()
+        .MostQueued => t.feed.most
+        .Connections => t.connection
+        .Counter => t.feed.counter.to_u64()
+        .Status(code) => { for i in 0..t.feed.subs.len() { t.feed.subs[i].status = .Some(code) }; 0 }
+        .Forget => { t.feed.subs = []; 0 }
+        .Freeze => { t.feed.frozen = true; 0 }
+    }
+}
+
+/// When something happens next without a request.
+priv fn toy_next(t: Toy) -> u64 {
+    if t.feed.subs.len() == 0 || t.feed.frozen { return std.u64.MAX }
+    let next = if t.config.change_ms == 0 { std.u64.MAX } else { t.feed.change_at }
+    for x in t.feed.subs { next = std.num.min<u64>(next, x.next_at) }
+    next
+}
+
+priv fn toy_advance(mut t: Toy, now: u64) {
+    while true {
+        let at = toy_next(t)
+        if at > now { return }
+        if t.config.change_ms != 0 && t.feed.change_at == at {
+            t.feed.change_at = at + t.config.change_ms * T_MS
+            t.feed.counter += 1
+            for i in 0..t.feed.subs.len() {
+                for k in 0..t.feed.subs[i].items.len() { toy_sample(mut t.feed.subs[i].items[k], t.feed.counter) }
+            }
+            continue
+        }
+        let i = t.feed.subs.find_index({ x => x.next_at == at }) ?? { return }
+        toy_timer(mut t, i, at)
+    }
+}
+
+priv fn toy_sample(mut i: ToyItem, counter: u32) {
+    let value = DataValue { value: .UInt32(counter) }
+    if i.queue.len() == i.size {
+        if i.oldest { i.queue.drop_front(1) } else { i.queue.truncate(i.size - 1) }
+        if i.size > 1 {
+            if i.oldest { i.queue[0].status = StatusCode { code: 0x480 } } else { value.status = StatusCode { code: 0x480 } }
+        }
+    }
+    i.queue.push(value)
+}
+
+priv fn toy_ready(x: ToySub) -> bool { x.status is .Some(_) || (x.publishing && x.items.any({ i => i.queue.len() > 0 })) }
+
+priv fn toy_timer(mut t: Toy, i: u64, at: u64) {
+    t.feed.subs[i].next_at = at + t.feed.subs[i].interval
+    let token = t.feed.subs[i].token.clone()
+    let asked = t.feed.asks.any({ a => a.token == token })
+    if asked { t.feed.subs[i].starved = 0 } else {
+        t.feed.subs[i].starved += 1
+        if t.feed.subs[i].starved >= t.feed.subs[i].lifetime { let _ = try t.feed.subs.remove(i); return }
+    }
+    if !toy_ready(t.feed.subs[i]) && t.feed.subs[i].greeted {
+        t.feed.subs[i].quiet += 1
+        if t.feed.subs[i].quiet < t.feed.subs[i].keep_alive { return }
+    }
+    if asked { toy_send(mut t, i, at) } else { t.feed.subs[i].late = true }
+}
+
+/// Answers Publish requests for the subscription at `i`, which has something to say.
+priv fn toy_send(mut t: Toy, i: u64, at: u64) {
+    t.feed.subs[i].late = false
+    t.feed.subs[i].greeted = true
+    t.feed.subs[i].quiet = 0
+    while true {
+        let token = t.feed.subs[i].token.clone()
+        let k = t.feed.asks.find_index({ a => a.token == token }) ?? { t.feed.subs[i].late = true; return }
+        let ask = t.feed.asks.remove(k) ?? { return }
+        let data: Vec<ExtensionObject> = []
+        let status = t.feed.subs[i].status
+        if status is .Some(code) {
+            data.push(ExtensionObject.from(balaur.ua.StatusChangeNotification { status: StatusCode { code } }, Limits {}) ?? ExtensionObject {})
+            t.feed.subs[i].status = .None
+        } else if toy_ready(t.feed.subs[i]) {
+            data.push(ExtensionObject.from(balaur.ua.DataChangeNotification { monitored_items: .Some(toy_collect(mut t.feed.subs[i])) }, Limits {}) ?? ExtensionObject {})
+        }
+        let more = toy_ready(t.feed.subs[i])
+        let message = balaur.ua.NotificationMessage {
+            sequence_number: t.feed.subs[i].number, publish_time: DateTime.from_ticks(at.to_i64()), notification_data: .Some(data.clone()),
+        }
+        let fate = ToyFate.Send
+        if data.len() > 0 {
+            t.feed.subs[i].number = after(t.feed.subs[i].number)
+            if t.config.keep > 0 {
+                if t.feed.subs[i].stored.len() == t.config.keep { t.feed.subs[i].stored.drop_front(1) }
+                t.feed.subs[i].stored.push(message.clone())
+            }
+            if t.feed.sent < t.config.fates.len() { fate = t.config.fates[t.feed.sent] }
+            t.feed.sent += 1
+        }
+        let available: Vec<u32> = []
+        for m in t.feed.subs[i].stored { available.push(m.sequence_number) }
+        let answer = t_encoded(balaur.ua.PublishResponse {
+            subscription_id: t.feed.subs[i].id, available_sequence_numbers: .Some(available), more_notifications: more,
+            notification_message: message, results: .Some(ask.results.clone()),
+        })
+        if ask.connection == t.connection && !t.gone {
+            match fate {
+                .Send => t.due.push((at, ask.id, answer))
+                .Late(ms) => t.due.push((at + ms * T_MS, ask.id, answer))
+                .Drop => ()
+            }
+        }
+        if status is .Some(code) && (StatusCode { code }).is_bad() { let _ = try t.feed.subs.remove(i); return }
+        if !more { return }
+    }
+}
+
+priv fn toy_collect(mut x: ToySub) -> Vec<balaur.ua.MonitoredItemNotification> {
+    let out: Vec<balaur.ua.MonitoredItemNotification> = []
+    for k in 0..x.items.len() {
+        while x.items[k].queue.len() > 0 && (x.max == 0 || out.len() < x.max) {
+            let value = x.items[k].queue.remove(0) ?? { break }
+            out.push(balaur.ua.MonitoredItemNotification { client_handle: x.items[k].handle, value })
+        }
+    }
+    out
+}
+
+priv fn toy_publish(mut t: Toy, now: u64, id: u32, q: balaur.ua.PublishRequest) {
+    let token = q.request_header.authentication_token.clone()
+    if !toy_logged_in(t, token) { t.due.push((now, id, t_fault(balaur.status.BAD_SESSION_ID_INVALID.code))); return }
+    let results: Vec<StatusCode> = []
+    for a in q.subscription_acknowledgements ?? [] {
+        let i = t.feed.subs.find_index({ x => x.id == a.subscription_id && x.token == token }) ?? {
+            results.push(balaur.status.BAD_SUBSCRIPTION_ID_INVALID)
+            continue
+        }
+        let k = t.feed.subs[i].stored.find_index({ m => m.sequence_number == a.sequence_number }) ?? {
+            results.push(balaur.status.BAD_SEQUENCE_NUMBER_UNKNOWN)
+            continue
+        }
+        let _ = try t.feed.subs[i].stored.remove(k)
+        results.push(StatusCode {})
+    }
+    if !t.feed.subs.any({ x => x.token == token }) {
+        t.due.push((now, id, t_fault(balaur.status.BAD_NO_SUBSCRIPTION.code)))
+        return
+    }
+    if t.feed.asks.len() == t.config.publish_max {
+        // The oldest goes.
+        let old = t.feed.asks.remove(0) ?? { return }
+        if old.connection == t.connection { t.due.push((now, old.id, t_fault(balaur.status.BAD_TOO_MANY_PUBLISH_REQUESTS.code))) }
+    }
+    t.feed.asks.push(ToyAsk { id, connection: t.connection, token: token.clone(), results })
+    t.feed.most = std.num.max<u64>(t.feed.most, t.feed.asks.len())
+    if t.feed.frozen { return }
+    if t.feed.subs.find_index({ x => x.late && x.token == token }) is .Some(i) { toy_send(mut t, i, now) }
+}
+
+priv fn toy_logged_in(t: Toy, token: NodeId) -> bool { t.sessions.any({ x => x == token }) }
+
+/// The subscription `id` if it belongs to the session of `header`, else the fault.
+priv fn toy_own(t: Toy, header: balaur.ua.RequestHeader, id: u32) -> Result<u64, Vec<u8>> {
+    let token = header.authentication_token
+    if !toy_logged_in(t, token) { return .Err(t_fault(balaur.status.BAD_SESSION_ID_INVALID.code)) }
+    if t.feed.subs.find_index({ x => x.id == id && x.token == token }) is .Some(i) { return .Ok(i) }
+    .Err(t_fault(balaur.status.BAD_SUBSCRIPTION_ID_INVALID.code))
+}
+
+/// Answers the subscription services, except for Publish.
+priv fn toy_subscription_answer(mut t: Toy, now: u64, body: [u8], move header: balaur.ua.ResponseHeader, m: Option<Mischief>) -> Option<Vec<u8>> {
+    let refused = t_fault(balaur.status.BAD_TOO_MANY_OPERATIONS.code)
+    if t_decoded<balaur.ua.CreateSubscriptionRequest>(body) is .Some(q) {
+        if !toy_logged_in(t, q.request_header.authentication_token) { return .Some(t_fault(balaur.status.BAD_SESSION_ID_INVALID.code)) }
+        if t.feed.subs.len() == t.config.subscriptions { return .Some(t_fault(balaur.status.BAD_TOO_MANY_SUBSCRIPTIONS.code)) }
+        if t.feed.subs.len() == 0 { t.feed.change_at = now + t.config.change_ms * T_MS }
+        t.feed.last_id += 1
+        let ms = if q.requested_publishing_interval < 50.0 { 50.0 } else { q.requested_publishing_interval }
+        let keep_alive = std.num.max<u32>(q.requested_max_keep_alive_count, 1)
+        let lifetime = std.num.max<u32>(q.requested_lifetime_count, 3 * keep_alive)
+        let interval = ms.to_u64() * T_MS
+        t.feed.subs.push(ToySub {
+            id: t.feed.last_id, token: q.request_header.authentication_token.clone(), interval, next_at: now + interval, keep_alive, lifetime,
+            max: q.max_notifications_per_publish.to_u64(), publishing: q.publishing_enabled,
+        })
+        return .Some(t_encoded(balaur.ua.CreateSubscriptionResponse {
+            response_header: header, subscription_id: t.feed.last_id, revised_publishing_interval: t.config.revised ?? ms,
+            revised_lifetime_count: lifetime, revised_max_keep_alive_count: keep_alive,
+        }))
+    }
+    if t_decoded<balaur.ua.ModifySubscriptionRequest>(body) is .Some(q) {
+        let i = match move toy_own(t, q.request_header, q.subscription_id) { .Ok(i) => i, .Err(e) => return .Some(e) }
+        t.feed.subs[i].interval = q.requested_publishing_interval.to_u64() * T_MS
+        t.feed.subs[i].next_at = now + t.feed.subs[i].interval
+        t.feed.subs[i].keep_alive = q.requested_max_keep_alive_count
+        t.feed.subs[i].lifetime = q.requested_lifetime_count
+        t.feed.subs[i].max = q.max_notifications_per_publish.to_u64()
+        return .Some(t_encoded(balaur.ua.ModifySubscriptionResponse {
+            response_header: header, revised_publishing_interval: q.requested_publishing_interval,
+            revised_lifetime_count: q.requested_lifetime_count, revised_max_keep_alive_count: q.requested_max_keep_alive_count,
+        }))
+    }
+    if t_decoded<balaur.ua.SetPublishingModeRequest>(body) is .Some(q) {
+        let results: Vec<StatusCode> = []
+        for id in q.subscription_ids ?? [] {
+            match toy_own(t, q.request_header, id) {
+                .Ok(i) => { t.feed.subs[i].publishing = q.publishing_enabled; results.push(StatusCode {}) }
+                .Err(_) => results.push(balaur.status.BAD_SUBSCRIPTION_ID_INVALID)
+            }
+        }
+        shorten(mut results, m)
+        return .Some(t_encoded(balaur.ua.SetPublishingModeResponse { response_header: header, results: .Some(results) }))
+    }
+    if t_decoded<balaur.ua.DeleteSubscriptionsRequest>(body) is .Some(q) {
+        let results: Vec<StatusCode> = []
+        for id in q.subscription_ids ?? [] {
+            match toy_own(t, q.request_header, id) {
+                .Ok(i) => { let _ = try t.feed.subs.remove(i); results.push(StatusCode {}) }
+                .Err(_) => results.push(balaur.status.BAD_SUBSCRIPTION_ID_INVALID)
+            }
+        }
+        if t.feed.subs.len() == 0 {
+            for a in t.feed.asks {
+                if a.connection == t.connection { t.due.push((now, a.id, t_fault(balaur.status.BAD_NO_SUBSCRIPTION.code))) }
+            }
+            t.feed.asks = []
+        }
+        shorten(mut results, m)
+        return .Some(t_encoded(balaur.ua.DeleteSubscriptionsResponse { response_header: header, results: .Some(results) }))
+    }
+    if t_decoded<balaur.ua.TransferSubscriptionsRequest>(body) is .Some(q) {
+        if !t.config.transfer { return .Some(t_fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code)) }
+        let results: Vec<balaur.ua.TransferResult> = []
+        for id in q.subscription_ids ?? [] {
+            let i = t.feed.subs.find_index({ x => x.id == id }) ?? {
+                results.push(balaur.ua.TransferResult { status_code: balaur.status.BAD_SUBSCRIPTION_ID_INVALID })
+                continue
+            }
+            t.feed.subs[i].token = q.request_header.authentication_token.clone()
+            t.feed.subs[i].starved = 0
+            let available: Vec<u32> = []
+            for x in t.feed.subs[i].stored { available.push(x.sequence_number) }
+            results.push(balaur.ua.TransferResult { available_sequence_numbers: .Some(available) })
+        }
+        shorten(mut results, m)
+        return .Some(t_encoded(balaur.ua.TransferSubscriptionsResponse { response_header: header, results: .Some(results) }))
+    }
+    if t_decoded<balaur.ua.RepublishRequest>(body) is .Some(q) {
+        let i = match move toy_own(t, q.request_header, q.subscription_id) { .Ok(i) => i, .Err(e) => return .Some(e) }
+        t.feed.subs[i].starved = 0
+        t.feed.republished += 1
+        let k = t.feed.subs[i].stored.find_index({ x => x.sequence_number == q.retransmit_sequence_number }) ?? {
+            return .Some(t_fault(balaur.status.BAD_MESSAGE_NOT_AVAILABLE.code))
+        }
+        return .Some(t_encoded(balaur.ua.RepublishResponse { response_header: header, notification_message: t.feed.subs[i].stored[k].clone() }))
+    }
+    if t_decoded<balaur.ua.CreateMonitoredItemsRequest>(body) is .Some(q) {
+        let i = match move toy_own(t, q.request_header, q.subscription_id) { .Ok(i) => i, .Err(e) => return .Some(e) }
+        let items = q.items_to_create ?? []
+        if too_many(t.config.limits.monitored_items, items.len()) { return .Some(refused) }
+        let results: Vec<balaur.ua.MonitoredItemCreateResult> = []
+        for x in items {
+            if x.item_to_monitor.node_id.namespace_index == 9 {
+                results.push(balaur.ua.MonitoredItemCreateResult { status_code: balaur.status.BAD_NODE_ID_UNKNOWN })
+                continue
+            }
+            t.feed.last_id += 1
+            let p = x.requested_parameters
+            let size = std.num.max<u32>(p.queue_size, 1)
+            t.feed.subs[i].items.push(ToyItem {
+                id: t.feed.last_id, handle: p.client_handle, node: x.item_to_monitor.node_id.clone(), size: size.to_u64(), oldest: p.discard_oldest,
+                queue: [DataValue { value: .UInt32(t.feed.counter) }],
+            })
+            results.push(balaur.ua.MonitoredItemCreateResult {
+                monitored_item_id: t.feed.last_id, revised_sampling_interval: 100.0, revised_queue_size: size,
+            })
+        }
+        shorten(mut results, m)
+        return .Some(t_encoded(balaur.ua.CreateMonitoredItemsResponse { response_header: header, results: .Some(results) }))
+    }
+    if t_decoded<balaur.ua.ModifyMonitoredItemsRequest>(body) is .Some(q) {
+        let i = match move toy_own(t, q.request_header, q.subscription_id) { .Ok(i) => i, .Err(e) => return .Some(e) }
+        let items = q.items_to_modify ?? []
+        if too_many(t.config.limits.monitored_items, items.len()) { return .Some(refused) }
+        let results: Vec<balaur.ua.MonitoredItemModifyResult> = []
+        for x in items {
+            let k = t.feed.subs[i].items.find_index({ y => y.id == x.monitored_item_id }) ?? {
+                results.push(balaur.ua.MonitoredItemModifyResult { status_code: balaur.status.BAD_MONITORED_ITEM_ID_INVALID })
+                continue
+            }
+            let size = std.num.max<u32>(x.requested_parameters.queue_size, 1)
+            t.feed.subs[i].items[k].size = size.to_u64()
+            t.feed.subs[i].items[k].oldest = x.requested_parameters.discard_oldest
+            results.push(balaur.ua.MonitoredItemModifyResult { revised_sampling_interval: 100.0, revised_queue_size: size })
+        }
+        shorten(mut results, m)
+        return .Some(t_encoded(balaur.ua.ModifyMonitoredItemsResponse { response_header: header, results: .Some(results) }))
+    }
+    if t_decoded<balaur.ua.DeleteMonitoredItemsRequest>(body) is .Some(q) {
+        let i = match move toy_own(t, q.request_header, q.subscription_id) { .Ok(i) => i, .Err(e) => return .Some(e) }
+        let ids = q.monitored_item_ids ?? []
+        if too_many(t.config.limits.monitored_items, ids.len()) { return .Some(refused) }
+        let results: Vec<StatusCode> = []
+        for id in ids {
+            let k = t.feed.subs[i].items.find_index({ y => y.id == id }) ?? { results.push(balaur.status.BAD_MONITORED_ITEM_ID_INVALID); continue }
+            let _ = try t.feed.subs[i].items.remove(k)
+            results.push(StatusCode {})
+        }
+        shorten(mut results, m)
+        return .Some(t_encoded(balaur.ua.DeleteMonitoredItemsResponse { response_header: header, results: .Some(results) }))
+    }
+    .None
+}

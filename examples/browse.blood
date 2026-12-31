@@ -16,19 +16,6 @@ priv struct Entry {
     priv value: Option<balaur.DataValue>
 }
 
-/// Text from the server could hold sequences that control the terminal, or that turn it around.
-priv fn printable(text: str, max: u64) -> str {
-    let out = ""
-    let n: u64 = 0
-    for c in text.chars() {
-        if n == max { out.push("..."); break }
-        let hidden = c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
-        if hidden { out.push("?") } else { out.push_char(c) }
-        n += 1
-    }
-    out
-}
-
 /// The nodes below Objects, down to `depth` levels. Each level takes as few requests as possible.
 priv fn collect(mut s: balaur.Session, depth: u64) -> Vec<Entry>
     needs { balaur.Link, std.sys.Clock } fails { balaur.ClientError } {
@@ -74,38 +61,12 @@ priv fn read_values(mut s: balaur.Session, mut all: Vec<Entry>)
     for k in 0..variables.len() { all[variables[k]].value = .Some(values[k].clone()) }
 }
 
-/// Common values the way people write them, and the rest as Blood shows them.
-priv fn text_of(v: balaur.Variant) -> str {
-    match v {
-        .Empty => "(no value)"
-        .Boolean(x) => "$x"
-        .SByte(x) => "$x"
-        .Byte(x) => "$x"
-        .Int16(x) => "$x"
-        .UInt16(x) => "$x"
-        .Int32(x) => "$x"
-        .UInt32(x) => "$x"
-        .Int64(x) => "$x"
-        .UInt64(x) => "$x"
-        .Float(x) => "$x"
-        .Double(x) => "$x"
-        .Text(x) => if x is .Some(t) { t.clone() } else { "(null)" }
-        .LocalizedText(x) => if x.text is .Some(t) { t.clone() } else { "(null)" }
-        .DateTime(x) => if x.to_timestamp() is .Some(t) { std.time.format_rfc3339(t) } else { "$x" }
-        .NodeId(x) => "$x"
-        .StatusCode(x) => "$x"
-        .ExtensionObject(x) => "$x"
-        .Array(a) => "(array of ${a.values.len()})"
-        _ => "$v"
-    }
-}
-
 priv fn print(all: [Entry], i: u64, depth: u64, mut out: str) {
     let e = all[i]
     for _ in 0..depth { out.push("  ") }
-    out.push("${printable(e.name, MAX_VALUE)}  [${printable("${e.node}", MAX_VALUE)}]")
+    out.push("${examples.text.printable(e.name, MAX_VALUE)}  [${examples.text.printable("${e.node}", MAX_VALUE)}]")
     if e.value is .Some(v) {
-        if !v.status.is_bad() { out.push(" = ${printable(text_of(v.value), MAX_VALUE)}") }
+        if !v.status.is_bad() { out.push(" = ${examples.text.printable(examples.text.text_of(v.value), MAX_VALUE)}") }
         if !v.status.is_good() { out.push("  (${v.status})") }
     }
     out.push("\n")
@@ -140,7 +101,7 @@ pub fn main() -> u8 {
             0
         } catch {
             std.sys.IoError { .. } => 1
-            e => { std.sys.Stdio.eprintln("${args[0]}: ${printable("$e", 500)}"); 1 }
+            e => { std.sys.Stdio.eprintln("${args[0]}: ${examples.text.printable("$e", 500)}"); 1 }
         }
     }
 }

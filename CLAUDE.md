@@ -3,7 +3,7 @@
 OPC UA client library in Blood (blood-lang.org). `solomonar` is a separate SOAP library; don't mix
 them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
-override the original brief: `docs/phase0.md` to `docs/phase3.md`.
+override the original brief: `docs/phase0.md` to `docs/phase4.md`.
 
 ## Ground rules
 
@@ -39,7 +39,9 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
   `Link`. A change to the channel's life also has to go into `channel_model_tests.blood`.
 
 - `Session` owns a `Connection`. Services use `exchange`, which adds the request header and turns
-  faults into errors. Test them against `ToyLink` in `toy_server_tests.blood`.
+  faults into errors. Test them against `ToyLink` in `toy_server_tests.blood` and `toy_subscriptions_tests.blood`.
+- `Feed` in `subscription.blood` holds a session's subscriptions, and `Sequencer` (pure) the order of their
+  messages. Every sequence number leaves it as a message or as lost.
 
 ## Rules that are easy to break
 
@@ -52,7 +54,7 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
   functions, such as `advance(mut d, n)`.
 - Enforce depth, length, chunk-count and message-size limits while decoding, not afterwards.
 - A service fault and a per-item bad StatusCode are different things in the API.
-- Never send a password unencrypted. Never lose subscription data silently.
+- Never send a password unencrypted. Never lose subscription data silently: each way to lose it has a notice (`docs/phase4.md`).
 - Security failures on receive all give the same error and close the channel; verify the signature
   before looking at the padding.
 - Unknown certificates are rejected by default.

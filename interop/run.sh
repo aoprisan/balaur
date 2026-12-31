@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the reference servers into out/interop (once), starts them on this machine, and runs
-# interop/client against each. Usage: interop/run.sh [asyncua] [open62541] [milo]
+# interop/client against each, also while the server restarts. Usage: interop/run.sh [asyncua] [open62541] [milo]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -14,7 +14,6 @@ servers=("$@")
 
 pids=()
 stop() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
-trap stop EXIT
 
 build_asyncua() {
     [ -x "$work/venv/bin/python" ] || python3 -m venv "$work/venv"
@@ -40,10 +39,24 @@ build_milo() {
     mv "$work/milo-lib.new" "$work/milo-lib"
 }
 
+command_of() { # name; sets url, port, seconds, level and command
+    # `level` is the path from Objects to an Int32 variable that can be written.
+    # Milo gives tokens at least 60 s, so its first renewal comes after 45 s.
+    case $1 in
+        asyncua) url=opc.tcp://127.0.0.1:48401/asyncua port=48401 seconds=5 level=1:Numbers/1:Level
+            command=("$work/venv/bin/python" interop/servers/asyncua_server.py 48401) ;;
+        open62541) url=opc.tcp://localhost:48402 port=48402 seconds=5 level=1:Numbers/1:Level
+            command=("$work/open62541_server" 48402) ;;
+        milo) url=opc.tcp://localhost:12686/milo port=12686 seconds=48 level=2:HelloWorld/2:ScalarTypes/2:Int32
+            mkdir -p "$work/milo-tmp"
+            command=(java -Djava.io.tmpdir="$work/milo-tmp" -cp "$work/milo-lib/*" org.eclipse.milo.examples.server.ExampleServer) ;;
+    esac
+}
+
 start() { # name port command...
     local name=$1 port=$2
     shift 2
-    "$@" > "$work/$name.log" 2>&1 &
+    "$@" >> "$work/$name.log" 2>&1 &
     pids+=($!)
     for _ in $(seq 100); do
         (exec 3<> "/dev/tcp/127.0.0.1/$port") 2>/dev/null && return
@@ -62,21 +75,35 @@ for i in "${!builds[@]}"; do
     wait "${builds[$i]}" || { echo "building ${servers[$i]} failed, see $work/${servers[$i]}-build.log" >&2; exit 1; }
 done
 
+# Everything for one server, in a subshell of its own. The last client watches the server restart.
+exercise() { # name
+    pids=()
+    trap stop EXIT
+    local url port seconds level command
+    command_of "$1"
+    : > "$work/$1.log"
+    start "$1" "$port" "${command[@]}"
+    timeout 100 "$work/client" "$url" channel "$seconds" > "$work/$1-channel.txt" 2>&1 &
+    local channel=$! result=0
+    timeout 100 "$work/client" "$url" session "$level" > "$work/$1-session.txt" 2>&1 || result=1
+    wait "$channel" || result=1
+    cat "$work/$1-channel.txt" "$work/$1-session.txt"
+    timeout 60 "$work/client" "$url" restart "$level" > "$work/$1-restart.txt" 2>&1 &
+    local client=$!
+    for _ in $(seq 100); do grep -q waiting "$work/$1-restart.txt" && break; sleep 0.1; done
+    kill -9 "${pids[0]}"
+    wait "${pids[0]}" 2>/dev/null || true
+    pids=()
+    sleep 1
+    start "$1" "$port" "${command[@]}"
+    wait "$client" || result=1
+    cat "$work/$1-restart.txt"
+    return $result
+}
+
 runs=()
 for s in "${servers[@]}"; do
-    # `level` is the path from Objects to an Int32 variable that can be written.
-    # Milo gives tokens at least 60 s, so its first renewal comes after 45 s.
-    case $s in
-        asyncua) url=opc.tcp://127.0.0.1:48401/asyncua seconds=5 level=1:Numbers/1:Level
-            start "$s" 48401 "$work/venv/bin/python" interop/servers/asyncua_server.py 48401 ;;
-        open62541) url=opc.tcp://localhost:48402 seconds=5 level=1:Numbers/1:Level
-            start "$s" 48402 "$work/open62541_server" 48402 ;;
-        milo) url=opc.tcp://localhost:12686/milo seconds=48 level=2:HelloWorld/2:ScalarTypes/2:Int32
-            mkdir -p "$work/milo-tmp"
-            start "$s" 12686 java -Djava.io.tmpdir="$work/milo-tmp" -cp "$work/milo-lib/*" \
-                org.eclipse.milo.examples.server.ExampleServer ;;
-    esac
-    timeout 100 "$work/client" "$url" "$seconds" "$level" > "$work/$s.txt" 2>&1 &
+    (exercise "$s") > "$work/$s.txt" 2>&1 &
     runs+=($!)
 done
 

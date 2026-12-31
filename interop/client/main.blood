@@ -68,7 +68,8 @@ priv fn exercise(mut c: balaur.Connection, url: str, seconds: u64) needs { balau
     say("renewal: ok, $renewals in $seconds s with $used requests between them")
 }
 
-priv fn run(url: str, seconds: u64, level: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+/// Everything below sessions. It writes nothing, so it can run next to the rest.
+priv fn exercise_channel(url: str, seconds: u64) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     let config = balaur.ChannelConfig { receive_buffer: 8192, send_buffer: 8192, lifetime_ms: 2000 }
     let c = balaur.Connection.open(url, config) catch { e => fail Broken { step: "open", why: "$e" } }
     say("open: ok")
@@ -79,18 +80,29 @@ priv fn run(url: str, seconds: u64, level: str) needs { balaur.Link, balaur.UaCr
     let c = balaur.Connection.open(url, config) catch { e => fail Broken { step: "open again", why: "$e" } }
     c.close()
     say("close and open again: ok")
-    exercise_session(url, level)?
+}
+
+priv fn run(url: str, part: str, extra: str)
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    match part {
+        "channel" => exercise_channel(url, std.num.parse_u64(extra) ?? 5)?
+        "session" => {
+            exercise_session(url, extra)?
+            exercise_subscriptions(url, extra)?
+        }
+        "restart" => survive_restart(url, extra)?
+        _ => fail Broken { step: "arguments", why: "no part $part" }
+    }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Link.Tcp } {
         let args = std.os.args()
         if args.len() != 3 {
-            std.sys.Stdio.eprintln("usage: interop_client opc.tcp://host:port/path SECONDS INDEX:NAME/INDEX:NAME")
+            std.sys.Stdio.eprintln("usage: interop_client opc.tcp://host:port/path channel SECONDS | session PATH | restart PATH")
             return 2
         }
-        let seconds = std.num.parse_u64(args[1]) ?? 5
-        try { run(args[0], seconds, args[2])?; 0 } catch {
+        try { run(args[0], args[1], args[2])?; 0 } catch {
             Broken { step, why } => { std.sys.Stdio.eprintln("  $step: FAILED: $why"); 1 }
         }
     }

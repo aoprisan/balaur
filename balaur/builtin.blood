@@ -129,6 +129,10 @@ pub fn StatusCode.is_good(s: StatusCode) -> bool { s.severity() == .Good }
 pub fn StatusCode.is_uncertain(s: StatusCode) -> bool { s.severity() == .Uncertain }
 pub fn StatusCode.is_bad(s: StatusCode) -> bool { s.severity() == .Bad }
 
+/// True if the server dropped values of this monitored item because its queue was full (Part 4,
+/// Table 177). Servers don't say so for a queue of one.
+pub fn StatusCode.has_overflow(s: StatusCode) -> bool { (s.code >> 10) & 3 == 1 && s.code & 0x80 != 0 }
+
 /// The code without its flag bits, which is what the named constants hold.
 pub fn StatusCode.base(s: StatusCode) -> StatusCode { StatusCode { code: s.code & 0xffff_0000 } }
 

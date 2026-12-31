@@ -146,7 +146,7 @@ test "a server without limits, or one that takes a single node, still works" {
     // One refuses the read of the limits altogether, the other takes one item at a time.
     for (config, expected, requests) in [
         (ToyConfig { mischief: .Some((2, .Fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code))) }, OperationLimits {}, OPENING),
-        (ToyConfig { limits: OperationLimits { read: 1, browse: 9 } }, OperationLimits { read: 1, browse: 9 }, OPENING + 5),
+        (ToyConfig { limits: OperationLimits { read: 1, browse: 9 } }, OperationLimits { read: 1, browse: 9 }, OPENING + 6),
     ] {
         provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, ToyLink(config.clone()) } {
             let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
@@ -158,16 +158,16 @@ test "a server without limits, or one that takes a single node, still works" {
 }
 
 test "reads are split, stay in order, and one bad node doesn't spoil the rest" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, ToyLink(ToyConfig { limits: OperationLimits { read: 5 } }) } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, ToyLink(ToyConfig { limits: OperationLimits { read: 6 } }) } {
         let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
-        let items = n_values([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        let items = n_values([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
         items[6] = value_of(NodeId.numeric(9, 6))
         let result = try s.read(items, .{ timestamps: .Both, max_age_ms: 250 })
         let nothing = try s.read([])
         let _ = s.close()
         let values = result?
-        assert values.len() == 11 && nothing == .Ok([])
-        for i in 0..11 {
+        assert values.len() == 13 && nothing == .Ok([])
+        for i in 0..13 {
             if i == 6 { assert values[i].status == balaur.status.BAD_NODE_ID_UNKNOWN && values[i].value == .Empty; continue }
             assert values[i].status.is_good() && values[i].value == .UInt32(i.to_u32())
             assert values[i].source_timestamp.ticks() == 1 && values[i].server_timestamp.ticks() == 2

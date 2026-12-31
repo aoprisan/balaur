@@ -53,13 +53,17 @@ Findings: `docs/phase3.md`.
 
 ## Phase 4: subscriptions
 
-- [ ] Create, modify and delete subscriptions and monitored items; SetPublishingMode
-- [ ] Several outstanding Publish requests, acknowledgements, keep-alives
-- [ ] Sequence gaps and Republish; queue overflow and unrecoverable gaps reported to the caller
-- [ ] Reconnect: reactivate, then transfer or recreate; backoff with jitter; report which happened
-- [ ] Pull-based notification stream
-- [ ] Hard cases in virtual time: lost responses, late publishes, server restart, renewal mid-publish
-- [ ] Interop with two servers
+- [x] Create, modify and delete subscriptions and monitored items; SetPublishingMode
+- [x] Several outstanding Publish requests, acknowledgements, keep-alives
+- [x] Sequence gaps and Republish; queue overflow and unrecoverable gaps reported to the caller
+- [x] Reconnect: reactivate, then transfer or recreate; backoff with jitter; report which happened
+- [x] Pull-based notification stream
+- [x] Hard cases in virtual time: lost responses, late publishes, server restart, renewal mid-publish
+- [x] Interop with two servers
+- [x] Example: `subscribe`
+
+Findings: `docs/phase4.md`. A transfer accepted by a real server needs signing, so it's still to be shown in
+phase 5.
 
 ## Phase 5: security (`balaur_awslc`)
 
@@ -73,7 +77,7 @@ Findings: `docs/phase3.md`.
 - [ ] Trust list, rejected folder, validity, key size, application URI; endpoint downgrade check
 - [ ] Own certificate: documented `openssl` commands, then pure Blood
 - [ ] NIST and Wycheproof vectors, plus checks both ways against OpenSSL
-- [ ] Interop with two servers
+- [ ] Interop with two servers, including an accepted TransferSubscriptions
 
 ## Phase 6 (optional, ask first): pure-Blood crypto
 

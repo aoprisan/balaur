@@ -1,6 +1,6 @@
 Package {
     name: "examples"
     version: "0.1.0"
-    caps: [.Clock, .Env, .Net, .Stdio]
+    caps: [.Clock, .Env, .Net, .Random, .Stdio]
     deps: [Dep { name: "balaur", source: .Workspace }]
 }

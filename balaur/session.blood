@@ -1,8 +1,10 @@
 /// A session with a server (Part 4, 5.7) over a connection of its own. Browsing is in
-/// `browse.blood`, reading and writing in `attributes.blood`.
+/// `browse.blood`, reading and writing in `attributes.blood`, subscriptions in `subscription.blood`,
+/// and getting over a lost connection in `reconnect.blood`.
 ///
 /// Every function sends its request and waits for the answer. Nothing runs in the background: a
-/// caller with nothing else to do has to call `Session.poll`, or the server ends the session.
+/// caller with nothing else to do has to call `Session.poll` or `Session.next_notice`, or the server
+/// ends the session.
 namespace balaur
 
 @derive(Eq, Show)
@@ -22,6 +24,11 @@ pub enum ClientError {
     PasswordNotEncrypted
     /// The server asks for an encrypted password, which isn't implemented yet. It was not sent.
     PasswordEncryptionUnsupported
+    /// The server ended this subscription, or the caller deleted it.
+    NoSuchSubscription
+    /// A subscription gave no sign of life for more than twice the time agreed, although Publish
+    /// requests were waiting. `Session.reconnect` is the way on.
+    SubscriptionSilent(Subscription)
 }
 
 /// Never shown. The caller's copy stays the caller's to wipe.
@@ -65,6 +72,12 @@ pub struct SessionConfig {
     pub request_timeout_ms: u32 = 10_000
     /// Most items in one request, if the server doesn't set a lower limit; 0 for no limit.
     pub max_items: u32 = 1000
+    /// How many Publish requests to keep waiting at the server. It's always one more than there are
+    /// subscriptions, at least, and fewer if the server refuses that many.
+    pub publish_requests: u32 = 3
+    /// With this many notices waiting for the caller, no more are asked for. The server queues them
+    /// then, as far as it can.
+    pub max_notices: u32 = 1000
 }
 
 /// Most items that the server takes in one request; 0 where it gives no limit.
@@ -77,6 +90,8 @@ pub struct OperationLimits {
     pub translate: u32 = 0
     /// Continuation points of Browse that the session can have open.
     pub continuation_points: u32 = 0
+    /// Monitored items to create, modify or delete.
+    pub monitored_items: u32 = 0
 }
 
 pub linear struct Session {
@@ -93,6 +108,11 @@ pub linear struct Session {
     priv limits: OperationLimits
     /// Requests whose answers nobody needs.
     priv loose: Vec<Ticket>
+    /// As typed by the caller.
+    priv url: str
+    /// From CreateSession.
+    priv endpoints: Vec<balaur.ua.EndpointDescription>
+    priv feed: Feed
 }
 
 priv const TCP_BINARY: str = "http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary"
@@ -118,7 +138,6 @@ pub fn Session.open(url: str, identity: Identity, config: SessionConfig) -> Sess
         .Ok(_) => s
         .Err(e) => {
             let error = e.clone()
-            if !s.token.is_null() { send_loose(mut s, balaur.ua.CloseSessionRequest { delete_subscriptions: true }) }
             drop_session(move s)
             fail error
         }
@@ -146,28 +165,6 @@ pub fn Session.timeout_ms(s: Session) -> f64 { s.timeout_ms }
 
 pub fn Session.limits(s: Session) -> OperationLimits { s.limits }
 
-/// Keeps the channel and the session alive for `ms`.
-pub fn Session.poll(mut s: Session, ms: u32) needs { Link, std.sys.Clock } fails { ClientError } {
-    let until = after_ms(std.sys.Clock.now(), ms)
-    while true {
-        tidy(mut s)
-        let now = std.sys.Clock.now()
-        let due = std.u64.saturating_add(s.last_request, keep_alive_ns(s.timeout_ms))
-        if now >= due {
-            let state = balaur.ua.ReadValueId {
-                node_id: NodeId.numeric(0, balaur.ids.SERVER_SERVER_STATUS_STATE), attribute_id: balaur.ids.ATTRIBUTE_VALUE,
-            }
-            let _answer: balaur.ua.ReadResponse =
-                exchange(mut s, balaur.ua.ReadRequest { timestamps_to_return: .Neither, nodes_to_read: .Some([state]) })?
-            continue
-        }
-        if now >= until { return }
-        let wait_ns = std.num.min<u64>(until, due) - now
-        // Rounded up, so that a rest below 1 ms can't make this spin.
-        s.connection.poll(((wait_ns + 999_999) / 1_000_000).to_u32()) catch { e => fail .Channel(e) }
-    }
-}
-
 /// Half the session's timeout, between 100 ms and an hour.
 priv fn keep_alive_ns(timeout_ms: f64) -> u64 {
     let half = timeout_ms / 2.0
@@ -188,6 +185,9 @@ priv fn unopened(url: str, config: SessionConfig) -> Session needs { Link, UaCry
         last_request: 0,
         limits: OperationLimits {},
         loose: [],
+        url: url.clone(),
+        endpoints: [],
+        feed: Feed {},
     }
 }
 
@@ -196,7 +196,20 @@ priv fn drop_session(move s: Session) needs { Link, std.sys.Clock } {
     connection.close()
 }
 
+/// Creates a session and logs in. If that fails, the session is as it was.
 priv fn establish(mut s: Session, identity: Identity) needs { Link, std.sys.Clock } fails { ClientError } {
+    let before = s.token.clone()
+    s.token = NodeId {}
+    begin(mut s, identity) catch {
+        e => {
+            if !s.token.is_null() { send_loose(mut s, balaur.ua.CloseSessionRequest { delete_subscriptions: true }) }
+            s.token = before
+            fail e
+        }
+    }
+}
+
+priv fn begin(mut s: Session, identity: Identity) needs { Link, std.sys.Clock } fails { ClientError } {
     // Without security there is nothing to sign, so no nonce and no certificate.
     let created: balaur.ua.CreateSessionResponse = exchange(mut s, balaur.ua.CreateSessionRequest {
         client_description: balaur.ua.ApplicationDescription {
@@ -217,15 +230,20 @@ priv fn establish(mut s: Session, identity: Identity) needs { Link, std.sys.Cloc
     let timeout = created.revised_session_timeout
     if !timeout.is_finite() || timeout <= 0.0 { fail .BadResponse }
     s.timeout_ms = timeout
+    s.endpoints = created.server_endpoints ?? []
+    activate(mut s, identity)?
+    s.limits = read_limits(mut s)?
+}
 
-    let token = identity_token(identity, s.config.channel.policy, created.server_endpoints ?? [], s.config.channel.limits)?
+/// Logs in, or moves the session to the channel in use.
+priv fn activate(mut s: Session, identity: Identity) needs { Link, std.sys.Clock } fails { ClientError } {
+    let token = identity_token(identity, s.config.channel.policy, s.endpoints, s.config.channel.limits)?
     let locales: Vec<Option<str>> = []
     for l in s.config.locales { locales.push(.Some(l.clone())) }
     let _activated: balaur.ua.ActivateSessionResponse = exchange(mut s, balaur.ua.ActivateSessionRequest {
         locale_ids: .Some(locales),
         user_identity_token: token,
     })?
-    s.limits = read_limits(mut s)?
 }
 
 /// The login for ActivateSession, by the rules of Part 4, 7.40.
@@ -273,6 +291,7 @@ priv fn read_limits(mut s: Session) -> OperationLimits needs { Link, std.sys.Clo
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_BROWSE,
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_TRANSLATE_BROWSE_PATHS_TO_NODE_IDS,
         balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_BROWSE_CONTINUATION_POINTS,
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_MONITORED_ITEMS_PER_CALL,
     ]
     let nodes: Vec<balaur.ua.ReadValueId> = []
     for id in ids { nodes.push(value_of(NodeId.numeric(0, id))) }
@@ -280,7 +299,7 @@ priv fn read_limits(mut s: Session) -> OperationLimits needs { Link, std.sys.Clo
     match (try s.read(nodes)) {
         .Ok(values) => for v in values { found.push(limit_in(v)) }
         .Err(.Fault(h)) => if h.service_result.base() == balaur.status.BAD_TOO_MANY_OPERATIONS {
-            // Even five are too many for this server.
+            // Even six are too many for this server.
             for n in nodes {
                 match (try s.read([n.clone()])) {
                     .Ok(values) => found.push(limit_in(values[0]))
@@ -291,8 +310,11 @@ priv fn read_limits(mut s: Session) -> OperationLimits needs { Link, std.sys.Clo
         }
         .Err(e) => fail e.clone()
     }
-    if found.len() < 5 { return OperationLimits {} }
-    OperationLimits { read: found[0], write: found[1], browse: found[2], translate: found[3], continuation_points: found[4] }
+    if found.len() < 6 { return OperationLimits {} }
+    OperationLimits {
+        read: found[0], write: found[1], browse: found[2], translate: found[3], continuation_points: found[4],
+        monitored_items: found[5],
+    }
 }
 
 priv fn limit_in(v: DataValue) -> u32 {
@@ -314,18 +336,23 @@ priv fn batch_size(s: Session, server_limit: u32) -> u64 {
 /// Encodes and sends a request with a header of its own.
 priv fn send<Q: Codec + Structure + Request>(mut s: Session, move request: Q) -> Ticket
     needs { Link, std.sys.Clock } fails { ClientError } {
+    send_for(mut s, move request, s.config.request_timeout_ms)?
+}
+
+priv fn send_for<Q: Codec + Structure + Request>(mut s: Session, move request: Q, timeout_ms: u32) -> Ticket
+    needs { Link, std.sys.Clock } fails { ClientError } {
     s.last_handle = std.u32.wrapping_add(s.last_handle, 1)
     let q = request
     Request.set_header(mut q, balaur.ua.RequestHeader {
         authentication_token: s.token.clone(),
         timestamp: DateTime.from_timestamp(std.sys.Clock.wall()),
         request_handle: s.last_handle,
-        timeout_hint: s.config.request_timeout_ms,
+        timeout_hint: timeout_ms,
     })
     let body = encode_message(q, s.config.channel.limits) catch { e => fail .Channel(.Encode(e)) }
     if s.max_request != 0 && body.len() > s.max_request.to_u64() { fail .Channel(.RequestTooLarge) }
     s.last_request = std.sys.Clock.now()
-    s.connection.request(body, s.config.request_timeout_ms)
+    s.connection.request(body, timeout_ms)
 }
 
 /// Sends a request and waits for its answer.
@@ -346,7 +373,8 @@ priv fn send_loose<Q: Codec + Structure + Request>(mut s: Session, move request:
     if (try send(mut s, move request)) is .Ok(ticket) { s.loose.push(ticket) }
 }
 
-/// Drops the answers that don't matter, and frees what late ones hold in the server.
+/// Drops the answers that don't matter, keeps late notifications, and frees what other late answers
+/// hold in the server.
 priv fn tidy(mut s: Session) needs { Link, std.sys.Clock } {
     let open: Vec<Ticket> = []
     for t in s.loose.clone() {
@@ -354,7 +382,17 @@ priv fn tidy(mut s: Session) needs { Link, std.sys.Clock } {
     }
     s.loose = open
     while s.connection.take_late() is .Some((_, body)) {
-        let held = points_in_late(body, s.config.channel.limits)
+        let limits = s.config.channel.limits
+        if (try decode_response<balaur.ua.PublishResponse>(body, limits)) is .Ok(a) {
+            take_published(mut s, a)
+            continue
+        }
+        if (try decode_response<balaur.ua.CreateSubscriptionResponse>(body, limits)) is .Ok(a) {
+            // Nobody knows about this one.
+            send_loose(mut s, balaur.ua.DeleteSubscriptionsRequest { subscription_ids: .Some([a.subscription_id]) })
+            continue
+        }
+        let held = points_in_late(body, limits)
         release(mut s, held)
     }
 }
