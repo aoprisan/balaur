@@ -73,10 +73,6 @@ PKCS#8, without a passphrase.
 
 ## Where this differs from the specification or the brief
 
-- **The policies' numbers aren't from Part 7.** On reference.opcfoundation.org it has no tables for them; those are
-  on `profiles.opcfoundation.org`, which couldn't be reached. Algorithms and key sizes come from
-  asyncua 3.0.1. That the algorithms are right shows in the messages exchanged with open62541 and, for `Basic256Sha256`, Milo.
-  open62541's source has the same limits of 2048 and 4096 bits.
 - **Key usage:** Part 6, 6.2.2 wants four bits in an application's certificate. The check here wants
   digitalSignature and one of the two for encryption, which is what the protocol uses.
 - Name constraints and unknown critical extensions aren't understood, so such certificates are refused as
@@ -86,6 +82,9 @@ PKCS#8, without a passphrase.
 
 ## What was checked
 
+- **The policies against the official profiles** on `profiles.opcfoundation.org`, where Part 7 now keeps them:
+  algorithms and their URIs, RSA keys from 2048 to 4096 bits, nonces of 32 bytes, a PSS salt of 32 bytes, and
+  certificates signed with SHA-256, 384 or 512. All as implemented.
 - **Published vectors:** RFC-style P_SHA256; AES-CBC from NIST; OAEP, PKCS#1 v1.5, PSS and CBC from Project
   Wycheproof.
 - **Whole messages** made by asyncua, both ways and to the byte, for each policy and mode, with keys of 2048, 3072
@@ -109,5 +108,4 @@ certificates made for the tests), and any device.
 
 ## Open points
 
-- The policies' numbers should still be compared with the profiles themselves.
 - `Identity.self_signed` makes a second copy of the private key for a moment, and it isn't wiped.
