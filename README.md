@@ -60,3 +60,6 @@ just check-timing   # the experimental cryptography under Valgrind
 just gen    # regenerate balaur/ua/ from the official schemas
 just interop asyncua   # run against a real server; without a name, against all three
 ```
+
+GitHub Actions runs `just all` and `just check-timing` on every pull request, and the servers every Monday
+and when `interop/` changes.
