@@ -1,0 +1,199 @@
+/// A model of the channel's life, explored exhaustively and compared step by step with `Channel`.
+/// Time moves in quarters of a token's lifetime, which is also how long the client waits for an
+/// answer to an OPN.
+namespace balaur
+
+priv const M_QUARTER: u64 = 250_000_000
+
+@derive(Eq, Hash, Copy, Show)
+priv struct Life {
+    priv phase: u8
+    /// Quarters since the current token was asked for.
+    priv age: u8
+    priv renewing: bool
+    /// Whether the old token still works.
+    priv old: bool
+    priv pending: u8
+}
+
+priv const M_IDLE: u8 = 0
+priv const M_GREETING: u8 = 1
+priv const M_OPENING: u8 = 2
+priv const M_OPEN: u8 = 3
+priv const M_CLOSED: u8 = 4
+
+@derive(Eq, Hash, Copy, Show)
+priv enum LifeAct { Connect, Acknowledge, OpenAnswer, Quarter, Ask, AnswerNew, AnswerOld, Close, Lose }
+
+@derive(Eq, Copy)
+priv enum LifeVariant { Right, KeepsOldToken, NeverRenews, AcceptsForEver }
+
+@derive(Copy)
+priv struct LifeModel { priv variant: LifeVariant }
+
+priv fn m_closed() -> Life { Life { phase: M_CLOSED, age: 0, renewing: false, old: false, pending: 0 } }
+
+impl verify.Model<Life, LifeAct> for LifeModel {
+    fn init(_m: Self, mut out: Vec<Life>) {
+        out.push(Life { phase: M_IDLE, age: 0, renewing: false, old: false, pending: 0 })
+    }
+
+    fn actions(_m: Self, s: Life, mut out: Vec<LifeAct>) {
+        if s.phase == M_IDLE { out.push(.Connect) }
+        for a in [LifeAct.Acknowledge, .OpenAnswer, .Quarter, .AnswerNew, .AnswerOld, .Close, .Lose] { out.push(a) }
+        if s.pending < 2 { out.push(.Ask) }
+    }
+
+    fn step(m: Self, s: Life, a: LifeAct) -> Option<Life> {
+        if s.phase == M_CLOSED { return .Some(s) }
+        let n = s
+        match a {
+            .Close | .Lose => return .Some(m_closed())
+            .Connect => n.phase = M_GREETING
+            .Acknowledge => {
+                if s.phase != M_GREETING { return .Some(m_closed()) }
+                n.phase = M_OPENING
+            }
+            .OpenAnswer => {
+                if s.phase != M_OPENING && !s.renewing { return .Some(m_closed()) }
+                n = Life { phase: M_OPEN, age: 0, renewing: false, old: s.renewing, pending: s.pending }
+            }
+            .Quarter => {
+                if s.phase == M_IDLE { return .Some(s) }
+                // No answer in time, or a token that is used up.
+                if s.phase != M_OPEN || s.age == 3 { return .Some(m_closed()) }
+                n.age += 1
+                n.renewing = n.age == 3 && m.variant != .NeverRenews
+                // The old token was 3 quarters old when the new one came, and is accepted for 5.
+                if n.age == 2 && m.variant != .AcceptsForEver { n.old = false }
+            }
+            .Ask => if s.phase == M_OPEN { n.pending += 1 }
+            .AnswerNew => {
+                if s.phase != M_OPEN || s.pending == 0 { return .Some(m_closed()) }
+                n.pending -= 1
+                if m.variant != .KeepsOldToken { n.old = false }
+            }
+            .AnswerOld => {
+                if !s.old || s.pending == 0 { return .Some(m_closed()) }
+                n.pending -= 1
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: Life, mut out: Vec<verify.FailureId>) {
+        // The wrong variants have to be caught by the comparison instead.
+        if m.variant != .Right { return }
+        if s.phase == M_OPEN && s.age == 3 && !s.renewing { m_broken(mut out, "token_not_renewed") }
+        if s.old && s.age >= 2 { m_broken(mut out, "old_token_too_long") }
+        if s.phase != M_OPEN && (s.pending != 0 || s.renewing || s.old) { m_broken(mut out, "leftovers") }
+    }
+}
+
+priv fn m_broken(mut out: Vec<verify.FailureId>, what: str) {
+    out.push(verify.FailureId.invariant("life", verify.FailureKind.Custom(what.clone())))
+}
+
+impl verify.Named<LifeAct> for LifeModel {
+    fn action_name(_m: Self, a: LifeAct) -> str { "$a" }
+}
+
+/// The real channel, driven with real bytes.
+priv struct LifeSut {
+    priv b: Bench
+    priv tokens: u32
+    /// Ids of requests without an answer.
+    priv ids: Vec<u32>
+    priv opening_id: u32
+}
+
+priv fn m_config() -> ChannelConfig { ChannelConfig { lifetime_ms: 1000, open_timeout_ms: 250 } }
+
+priv fn m_answer(mut sut: LifeSut, token: u32) {
+    sut.b.token = token
+    let id = sut.ids.remove(0) ?? 99
+    let m = t_chunk(mut sut.b, FINAL, id, [1])
+    let _ = t_step(mut sut.b, .Received(m))
+}
+
+impl verify.Sut<Life, LifeAct> for LifeSut {
+    fn reset(mut sut: Self) {
+        sut.b.c = Channel.new(T_URL, m_config()) ?? { return }
+        sut.b.ns = 0
+        sut.tokens = T_TOKEN
+        sut.ids = []
+        sut.opening_id = 0
+    }
+
+    fn observe(sut: Self) -> Life {
+        let c = sut.b.c
+        let age: u8 = if c.current is .Some(t) { (4 - (t.expires - sut.b.ns) / M_QUARTER).to_u8() } else { 0 }
+        Life {
+            phase: match c.phase() {
+                .Idle => M_IDLE
+                .Greeting => M_GREETING
+                .Opening => M_OPENING
+                .Open => M_OPEN
+                .Closed => M_CLOSED
+            },
+            age,
+            renewing: c.phase() == .Open && c.opening is .Some(_),
+            old: c.previous is .Some(_),
+            pending: c.in_flight().to_u8(),
+        }
+    }
+
+    fn apply(mut sut: Self, a: LifeAct) fails { verify.Refused } {
+        match a {
+            .Connect => { let _ = t_step(mut sut.b, .Connected) }
+            .Acknowledge => {
+                t_step(mut sut.b, .Received(t_ack()))
+                sut.opening_id = sut.b.last_id
+            }
+            .OpenAnswer => {
+                sut.tokens += 1
+                let m = t_open(mut sut.b, sut.opening_id, sut.tokens, 1000)
+                let _ = t_step(mut sut.b, .Received(m))
+            }
+            .Quarter => {
+                sut.b.ns += M_QUARTER
+                let out = t_step(mut sut.b, .Tick)
+                if out.len() == 1 && out[0] is .Transmit(_) { sut.opening_id = sut.b.last_id }
+            }
+            .Ask => {
+                let out = t_step(mut sut.b, .Request { tag: 1, body: [], timeout_ns: 3600 * 1000 * T_MS })
+                if out[0] is .Transmit(_) { sut.ids.push(sut.b.last_id) }
+            }
+            .AnswerNew => {
+                let token = sut.tokens
+                m_answer(mut sut, token)
+            }
+            .AnswerOld => {
+                let token = sut.tokens - 1
+                m_answer(mut sut, token)
+            }
+            .Close => { let _ = t_step(mut sut.b, .Close) }
+            .Lose => { let _ = t_step(mut sut.b, .Lost(.Ended)) }
+        }
+    }
+}
+
+priv fn m_sut() -> LifeSut fails { ChannelError } {
+    LifeSut { b: t_idle(m_config())?, tokens: T_TOKEN, ids: [], opening_id: 0 }
+}
+
+test "verify: the channel does what the model of its life says" {
+    let sp = verify.spec<LifeModel, Life, LifeAct>(LifeModel { variant: .Right })
+    let space = sp.explore(.{ name: "channel_life", deadlock: false })
+    let sut = m_sut()?
+    sp.conform(space, mut sut, .{ name: "channel_life" })
+}
+
+test "verify: the comparison notices a channel that differs" {
+    for variant in [LifeVariant.KeepsOldToken, .NeverRenews, .AcceptsForEver] {
+        let sp = verify.spec<LifeModel, Life, LifeAct>(LifeModel { variant })
+        let space = sp.explore(.{ name: "channel_life_mutant", deadlock: false })
+        let sut = m_sut()?
+        verify.breaks("mutant", sp.try_conform(space, mut sut, .{ name: "channel_life_mutant" }), .{}).assert_caught()
+    }
+}

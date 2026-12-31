@@ -1,0 +1,158 @@
+/// The byte stream under a channel. `Link.Tcp` is the live one; `Link.Script` plays a fixed script.
+namespace balaur
+
+@derive(Copy, Eq, Show)
+pub enum LinkError {
+    /// The host name has no usable address.
+    UnknownHost
+    TimedOut
+    /// The surrounding task was cancelled.
+    Cancelled
+    /// The other side ended the stream.
+    Ended
+    Io(std.sys.IoKind)
+}
+
+/// An open stream. Only the layer that made it can use it.
+pub linear enum Wire {
+    Socket(std.os.Fd)
+    /// For layers that keep the stream themselves.
+    Handle(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Turn {
+    pub sent: u64
+    pub received: u64
+    /// The other side won't send any more.
+    pub ended: bool
+}
+
+pub shareable service Link {
+    fn connect(host: str, port: u16, deadline_ns: u64) -> Wire fails { LinkError }
+    /// Sends some of `out` and appends at most `max` received bytes to `into`, waiting until either
+    /// makes progress. At `deadline_ns` it returns with nothing done, which isn't a failure; if that
+    /// has passed already, it still tries once. Doing both at once means that two sides that are
+    /// both busy sending can't block each other.
+    fn turn(wire: Wire, out: [u8], mut into: std.bytes.Bytes, max: u64, deadline_ns: u64) -> Turn fails { LinkError }
+    fn close(move wire: Wire)
+}
+
+/// How often a wait looks whether its task was cancelled.
+priv const SLICE_NS: u64 = 100_000_000
+
+pub layer Link.Tcp: Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    fn connect(host: str, port: u16, deadline_ns: u64) -> Wire fails { LinkError } {
+        let last: LinkError = .UnknownHost
+        for ip in addresses(host)? {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns { fail .TimedOut }
+            let left = deadline_ns - now
+            let timeout = std.os.Timespec {
+                sec: (left / 1_000_000_000).to_i64(),
+                nsec: (left % 1_000_000_000).to_i64(),
+            }
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(timeout)) catch {
+                e => {
+                    last = link_error(e)
+                    if last == .Cancelled { fail last }
+                    continue
+                }
+            }
+            let ready = try std.sys.Net.set_nonblocking(fd, true)
+            if ready is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                fail link_error(e)
+            }
+            return .Socket(move fd)
+        }
+        fail last
+    }
+
+    fn turn(wire: Wire, out: [u8], mut into: std.bytes.Bytes, max: u64, deadline_ns: u64) -> Turn fails { LinkError } {
+        match wire {
+            .Handle(_) => fail .Io(.Invalid)
+            .Socket(fd) => {
+                while true {
+                    let attempt = try try_send(fd, out)
+                    let got = try_receive(fd, mut into, max)?
+                    // A server that gives up says why before it closes, so read that first.
+                    let sent = match attempt {
+                        .Ok(n) => n
+                        .Err(e) => if (got ?? 0) == 0 { fail e } else { 0 }
+                    }
+                    let ended = got == .Some(0) && max > 0
+                    let received = got ?? 0
+                    if sent > 0 || received > 0 || ended { return Turn { sent, received, ended } }
+                    let now = std.sys.Clock.now()
+                    if now >= deadline_ns { return Turn { sent: 0, received: 0, ended: false } }
+                    wait_ready(fd, max > 0, out.len() > 0, std.num.min<u64>(deadline_ns - now, SLICE_NS))?
+                }
+                fail .Ended
+            }
+        }
+    }
+
+    fn close(move wire: Wire) {
+        match move wire {
+            .Handle(_) => {}
+            .Socket(fd) => std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn addresses(host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } fails { LinkError } {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return [ip] }
+    let names = std.sys.Dns.resolve(host) catch { _ => fail .UnknownHost }
+    let out: Vec<std.sys.IpAddr> = []
+    for name in names {
+        if (try std.sys.IpAddr.parse(name)) is .Ok(ip) { out.push(ip) }
+    }
+    out
+}
+
+priv fn link_error(e: std.sys.IoError) -> LinkError {
+    if e.kind is .TimedOut { return .TimedOut }
+    if e.kind is .Other { code } && code == std.os.ECANCELED { return .Cancelled }
+    .Io(e.kind)
+}
+
+/// True for the errors that only mean "not now".
+priv fn try_later(e: std.sys.IoError) -> bool {
+    if e.is_interrupted() || e.kind is .WouldBlock { return true }
+    e.kind is .Other { code } && code == std.os.EAGAIN
+}
+
+priv fn try_send(fd: std.os.Fd, out: [u8]) -> u64 needs { std.sys.Net } fails { LinkError } {
+    if out.len() == 0 { return 0 }
+    let nothing: [u8; 0] = []
+    std.sys.Net.send_vectored2(fd, out, nothing) catch {
+        e => if try_later(e) { 0 } else { fail link_error(e) }
+    }
+}
+
+/// `.None` if there is nothing to read now, `.Some(0)` at the end of the stream.
+priv fn try_receive(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Option<u64> needs { std.sys.Net } fails { LinkError } {
+    if max == 0 { return .None }
+    let n = std.sys.Net.recv_upto(fd, mut into, max) catch {
+        e => if try_later(e) { return .None } else { fail link_error(e) }
+    }
+    .Some(n)
+}
+
+priv fn wait_ready(fd: std.os.Fd, reading: bool, writing: bool, timeout_ns: u64) needs { std.sys.Poll } fails { LinkError } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let want = std.sys.Interest.empty()
+    if reading { want = want.with(.Readable) }
+    if writing { want = want.with(.Writable) }
+    let poll = std.sys.Poll.open() catch { e => fail link_error(e) }
+    let waited: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, want)?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut poll, mut events, .Some(timeout_ns))?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let closed = try std.sys.Poll.close(mut poll)
+    if waited is .Err(e) && !e.is_interrupted() { fail link_error(e) }
+    if closed is .Err(e) { fail link_error(e) }
+}

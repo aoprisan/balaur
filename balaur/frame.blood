@@ -1,0 +1,234 @@
+/// Messages on the wire, below the services: the OPC UA Connection Protocol (Part 6, 7.1) and the
+/// chunk headers of UA Secure Conversation (Part 6, 6.7.2). Pure functions over bytes.
+namespace balaur
+
+/// Smallest buffer that either side may offer (Part 6, 7.1.2.3; ECC policies allow less).
+pub const MIN_BUFFER: u32 = 8192
+/// Longest reason in an Error message or an abort chunk. Longer ones are ignored (7.1.2.5, 6.7.3).
+priv const MAX_REASON: u64 = 4096
+/// An endpoint URL has to be shorter than this (7.1.2.3).
+priv const MAX_URL: u64 = 4096
+/// Longest SecurityPolicyUri (6.7.2.3).
+priv const MAX_POLICY_URI: u64 = 255
+priv const HEADER_LEN: u64 = 8
+/// Message header, SecureChannelId, TokenId and sequence header of a MSG or CLO chunk.
+priv const SYMMETRIC_LEN: u64 = 24
+
+priv const FINAL: u8 = 0x46
+priv const INTERMEDIATE: u8 = 0x43
+priv const ABORT: u8 = 0x41
+
+@derive(Copy, Eq, Show)
+priv enum MessageKind { Hello, Acknowledge, Error, Open, Message, Close }
+
+/// One message or chunk, without its 8-byte header.
+priv struct Frame {
+    priv kind: MessageKind
+    priv flag: u8
+    priv rest: Vec<u8>
+}
+
+/// Splits the byte stream into frames. A frame's size is checked as soon as its header is there,
+/// so a peer can't make the buffer grow past one frame plus one read.
+priv struct FrameReader { priv held: Vec<u8> }
+
+priv fn feed_frames(mut r: FrameReader, move bytes: Vec<u8>) { r.held.append_move(move bytes) }
+
+/// The next complete frame, `.None` if more bytes are needed.
+priv fn next_frame(mut r: FrameReader, max: u32) -> Option<Frame> fails { ChannelError } {
+    if r.held.len() < HEADER_LEN { return .None }
+    let kind = kind_of(r.held[0..3]) ?? { fail .BadMessage }
+    let size = u32_at(r.held, 4)
+    if size > max { fail .ChunkTooLarge }
+    let end = size.to_u64()
+    if end < HEADER_LEN { fail .BadMessage }
+    if r.held.len() < end { return .None }
+    let frame = Frame { kind, flag: r.held[3], rest: r.held[HEADER_LEN..end].to_vec() }
+    r.held.drop_front(end)
+    .Some(move frame)
+}
+
+/// ReverseHello isn't among them: this client never listens for servers.
+priv fn kind_of(code: [u8]) -> Option<MessageKind> {
+    if code == b"HEL" { return .Some(.Hello) }
+    if code == b"ACK" { return .Some(.Acknowledge) }
+    if code == b"ERR" { return .Some(.Error) }
+    if code == b"OPN" { return .Some(.Open) }
+    if code == b"MSG" { return .Some(.Message) }
+    if code == b"CLO" { return .Some(.Close) }
+    .None
+}
+
+priv fn code_of(kind: MessageKind) -> str {
+    match kind {
+        .Hello => "HEL"
+        .Acknowledge => "ACK"
+        .Error => "ERR"
+        .Open => "OPN"
+        .Message => "MSG"
+        .Close => "CLO"
+    }
+}
+
+/// The caller has checked that four bytes are there.
+priv fn u32_at(bytes: [u8], at: u64) -> u32 {
+    let x: u32 = 0
+    for i in 0..4 { x |= bytes[at + i].to_u32() << (8 * i).to_u32() }
+    x
+}
+
+priv fn put_header(mut out: std.bytes.Bytes, kind: MessageKind, flag: u8, size: u64) {
+    out.push_bytes(std.bytes.of_str(code_of(kind)))
+    out.push_byte(flag)
+    out.push_u32_le(size.to_u32())
+}
+
+/// The numbers that Hello and Acknowledge exchange. Zero in the last two means no limit.
+@derive(Copy, Eq, Show)
+priv struct BufferSizes {
+    priv protocol_version: u32
+    priv receive_buffer: u32
+    priv send_buffer: u32
+    priv max_message: u32
+    priv max_chunks: u32
+}
+
+priv fn put_sizes(mut out: std.bytes.Bytes, s: BufferSizes) {
+    for x in [s.protocol_version, s.receive_buffer, s.send_buffer, s.max_message, s.max_chunks] {
+        out.push_u32_le(x)
+    }
+}
+
+priv fn hello_frame(s: BufferSizes, url: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_header(mut out, .Hello, FINAL, HEADER_LEN + 24 + url.len())
+    put_sizes(mut out, s)
+    out.push_u32_le(url.len().to_u32())
+    out.push_bytes(std.bytes.of_str(url))
+    out.into_vec()
+}
+
+priv fn read_acknowledge(rest: [u8]) -> BufferSizes fails { ChannelError } {
+    if rest.len() != 20 { fail .BadMessage }
+    BufferSizes {
+        protocol_version: u32_at(rest, 0),
+        receive_buffer: u32_at(rest, 4),
+        send_buffer: u32_at(rest, 8),
+        max_message: u32_at(rest, 12),
+        max_chunks: u32_at(rest, 16),
+    }
+}
+
+/// What an Error message or an abort chunk says. The code is what counts, so a reason that is too
+/// long or damaged is left out instead of hiding it.
+@derive(Eq, Show)
+pub struct PeerError {
+    pub status: StatusCode
+    pub reason: Option<str>
+}
+
+priv fn read_peer_error(rest: [u8]) -> PeerError fails { ChannelError } {
+    if rest.len() < 4 { fail .BadMessage }
+    PeerError { status: StatusCode { code: u32_at(rest, 0) }, reason: read_reason(rest[4..rest.len()]) }
+}
+
+priv fn read_reason(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 4 { return .None }
+    let n = u32_at(bytes, 0).to_u64()
+    if n > MAX_REASON || n != bytes.len() - 4 { return .None }
+    let text = std.text.from_utf8(bytes[4..4 + n].to_vec()) ?? { return .None }
+    .Some(text)
+}
+
+@derive(Copy, Eq, Show)
+priv struct Sequence {
+    priv number: u32
+    priv request_id: u32
+}
+
+/// An OPN chunk without its message header, for a policy that neither signs nor encrypts it.
+priv struct OpenChunk {
+    priv channel_id: u32
+    priv policy_uri: Vec<u8>
+    priv sequence: Sequence
+    priv body: Vec<u8>
+}
+
+priv fn open_frame(channel_id: u32, policy_uri: str, s: Sequence, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_header(mut out, .Open, FINAL, HEADER_LEN + 4 + 4 + policy_uri.len() + 4 + 4 + 8 + body.len())
+    out.push_u32_le(channel_id)
+    out.push_u32_le(policy_uri.len().to_u32())
+    out.push_bytes(std.bytes.of_str(policy_uri))
+    // No SenderCertificate and no ReceiverCertificateThumbprint.
+    out.push_u32_le(NULL_LENGTH)
+    out.push_u32_le(NULL_LENGTH)
+    out.push_u32_le(s.number)
+    out.push_u32_le(s.request_id)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// A field with an invalid length has to close the channel (6.7.2.3).
+priv fn read_open(rest: [u8]) -> OpenChunk fails { ChannelError } {
+    if rest.len() < 4 { fail .SecurityFailed }
+    let (uri_from, uri_to) = field(rest, 4, MAX_POLICY_URI)?
+    // The certificate can't be longer than the chunk, whose size is already limited.
+    let (_, certificate_to) = field(rest, uri_to, rest.len())?
+    let (thumbprint_from, at) = field(rest, certificate_to, 20)?
+    if at != thumbprint_from && at - thumbprint_from != 20 { fail .SecurityFailed }
+    if rest.len() - at < 8 { fail .SecurityFailed }
+    OpenChunk {
+        channel_id: u32_at(rest, 0),
+        policy_uri: rest[uri_from..uri_to].to_vec(),
+        sequence: Sequence { number: u32_at(rest, at), request_id: u32_at(rest, at + 4) },
+        body: rest[at + 8..rest.len()].to_vec(),
+    }
+}
+
+/// Start and end of the length-prefixed field at `at`; empty for a null one.
+priv fn field(rest: [u8], at: u64, max: u64) -> (u64, u64) fails { ChannelError } {
+    if rest.len() - at < 4 { fail .SecurityFailed }
+    let raw = u32_at(rest, at)
+    let from = at + 4
+    if raw == NULL_LENGTH { return (from, from) }
+    let n = raw.to_u64()
+    if n > max || n > rest.len() - from { fail .SecurityFailed }
+    (from, from + n)
+}
+
+/// The fixed part of a MSG or CLO chunk; the body starts at `SYMMETRIC_LEN - HEADER_LEN`.
+@derive(Copy, Eq, Show)
+priv struct SymmetricHeader {
+    priv channel_id: u32
+    priv token_id: u32
+    priv sequence: Sequence
+}
+
+priv fn put_symmetric(mut out: std.bytes.Bytes, kind: MessageKind, flag: u8, h: SymmetricHeader, body: [u8]) {
+    put_header(mut out, kind, flag, SYMMETRIC_LEN + body.len())
+    out.push_u32_le(h.channel_id)
+    out.push_u32_le(h.token_id)
+    out.push_u32_le(h.sequence.number)
+    out.push_u32_le(h.sequence.request_id)
+    out.push_bytes(body)
+}
+
+priv fn read_symmetric(rest: [u8]) -> SymmetricHeader fails { ChannelError } {
+    if rest.len() < SYMMETRIC_LEN - HEADER_LEN { fail .SecurityFailed }
+    SymmetricHeader {
+        channel_id: u32_at(rest, 0),
+        token_id: u32_at(rest, 4),
+        sequence: Sequence { number: u32_at(rest, 8), request_id: u32_at(rest, 12) },
+    }
+}
+
+/// The number after `n`. Wrapping only after UInt32.Max, and to 0, is right both for policies with
+/// LegacySequenceNumbers and for those without (Part 6, 6.7.2.4).
+priv fn next_sequence(n: u32) -> u32 { if n == std.u32.MAX { 0 } else { n + 1 } }
+
+/// Whether `n` may follow `last`. A legacy peer may wrap early: once past UInt32.Max - 1024, to
+/// anything below 1024.
+priv fn follows(last: u32, n: u32) -> bool {
+    n == next_sequence(last) || (last > 4_294_966_271 && n < 1024)
+}

@@ -1,0 +1,219 @@
+/// The driver over a scripted stream, in virtual time.
+namespace balaur
+
+/// Bytes of the Hello and of each OpenSecureChannel request that the client sends in these tests.
+priv const S_HELLO: u64 = 56
+priv const S_OPEN: u64 = 132
+
+priv struct Play { priv b: Bench, priv steps: Vec<ScriptStep> }
+
+/// A server that accepts the connection and gives tokens of 1000 ms.
+priv fn s_play() -> Play fails { ChannelError } {
+    let b = t_idle(t_config())?
+    let answer = t_open(mut b, 1, T_TOKEN, 1000)
+    let steps: Vec<ScriptStep> = [
+        .AfterSent(S_HELLO), .Deliver(t_ack()), .AfterSent(S_HELLO + S_OPEN), .Deliver(answer),
+    ]
+    Play { b, steps }
+}
+
+test "a connection opens, answers out of order and closes" {
+    for max_turn in [1u64, 7, 100_000] {
+        let p = s_play()?
+        let opened = S_HELLO + S_OPEN
+        let second = t_chunk(mut p.b, FINAL, 3, [2])
+        let first = t_chunk(mut p.b, FINAL, 2, [1])
+        p.steps.append_move([.AfterSent(opened + 54), .Deliver(second), .Deliver(first)])
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Link.Script(Script { steps: p.steps, max_turn }) } {
+            let c = Connection.open(T_URL, t_config())?
+            let one = c.request([1, 2, 3], 50)
+            let two = c.request([1, 2, 3], 50)
+            let first_result = try c.wait(one)
+            let second_result = try c.wait(two)
+            let again = try c.wait(two)
+            c.close()
+            assert first_result == .Ok([1]) && second_result == .Ok([2]) && again == .Err(.Closed)
+            assert LinkScript.is_closed()
+            let frames = frames_of(LinkScript.sent())
+            assert frames.len() == 5 && frames[0].kind == .Hello && frames[4].kind == .Close
+        }
+    }
+}
+
+test "an idle connection renews its token in virtual time" {
+    let p = s_play()?
+    for i in 2..6 {
+        p.steps.push(.AfterSent(S_HELLO + i * S_OPEN))
+        p.steps.push(.Deliver(t_open(mut p.b, i.to_u32(), T_TOKEN + i.to_u32(), 1000)))
+    }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Link.Script(Script { steps: p.steps }) } {
+        let c = Connection.open(T_URL, t_config())?
+        let polled = try c.poll(3100)
+        let renewals = c.renewals()
+        c.close()
+        assert polled is .Ok(_) && renewals == 4
+        assert std.sys.Clock.Test.reading() == 3100 * T_MS
+    }
+}
+
+test "requests time out in virtual time, and late data is kept" {
+    let p = s_play()?
+    let answer = t_chunk(mut p.b, FINAL, 2, [5])
+    p.steps.append_move([.AfterSent(S_HELLO + S_OPEN + 27), .Pause(80 * T_MS), .Deliver(answer)])
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Link.Script(Script { steps: p.steps }) } {
+        let c = Connection.open(T_URL, t_config())?
+        let ticket = c.request([1, 2, 3], 50)
+        let result = try c.wait(ticket)
+        let at = std.sys.Clock.Test.reading()
+        let polled = try c.poll(500)
+        let late = c.take_late()
+        let nothing = c.take_late()
+        c.close()
+        assert result == .Err(.TimedOut) && at == 50 * T_MS && polled is .Ok(_)
+        assert late == .Some((ticket, [5])) && nothing == .None
+    }
+}
+
+test "a lost stream fails what is waiting" {
+    for step in [ScriptStep.End, .Break(.Io(.BrokenPipe))] {
+        let p = s_play()?
+        let error: LinkError = if step is .End { .Ended } else { .Io(.BrokenPipe) }
+        p.steps.push(.AfterSent(S_HELLO + S_OPEN + 27))
+        p.steps.push(step.clone())
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Link.Script(Script { steps: p.steps }) } {
+            let c = Connection.open(T_URL, t_config())?
+            let ticket = c.request([1, 2, 3], 50)
+            let result = try c.wait(ticket)
+            let polled = try c.poll(10)
+            c.close()
+            assert result == .Err(.Link(error)) && polled == .Err(.Link(error))
+        }
+    }
+}
+
+test "a silent server fails the opening and the stream is closed" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Link.Script(Script { steps: [] }) } {
+        assert match (try Connection.open(T_URL, t_config())) {
+            .Err(e) => e == .TimedOut
+            .Ok(c) => { c.close(); false }
+        }
+        assert LinkScript.is_closed() && std.sys.Clock.Test.reading() == 100 * T_MS
+    }
+}
+
+/// Claims to support everything, which must not be enough.
+priv layer BoastfulCrypto: UaCrypto {
+    fn check_policy(_policy: SecurityPolicy) {}
+    fn random(_n: u64) -> Vec<u8> { [] }
+    fn certificate() -> Vec<u8> { [] }
+    fn thumbprint(_certificate: [u8]) -> Vec<u8> { [] }
+    fn asymmetric_sign(_policy: SecurityPolicy, _data: [u8]) -> Vec<u8> { [] }
+    fn asymmetric_verify(_policy: SecurityPolicy, _certificate: [u8], _data: [u8], _signature: [u8]) {}
+    fn asymmetric_encrypt(_policy: SecurityPolicy, _certificate: [u8], _plain: [u8]) -> Vec<u8> { [] }
+    fn asymmetric_decrypt(_policy: SecurityPolicy, _cipher: [u8]) -> Vec<u8> { [] }
+    fn derive(_policy: SecurityPolicy, _secret: [u8], _seed: [u8], _n: u64) -> Vec<u8> { [] }
+    fn symmetric_sign(_policy: SecurityPolicy, _key: [u8], _data: [u8]) -> Vec<u8> { [] }
+    fn symmetric_verify(_policy: SecurityPolicy, _key: [u8], _data: [u8], _signature: [u8]) {}
+    fn symmetric_encrypt(_policy: SecurityPolicy, _key: [u8], _iv: [u8], _plain: [u8]) -> Vec<u8> { [] }
+    fn symmetric_decrypt(_policy: SecurityPolicy, _key: [u8], _iv: [u8], _cipher: [u8]) -> Vec<u8> { [] }
+}
+
+priv fn s_refused() -> bool needs { Link, LinkScript, UaCrypto, std.sys.Clock } {
+    let config = ChannelConfig { policy: .Basic256Sha256 }
+    let refused = match (try Connection.open(T_URL, config)) {
+        .Err(e) => e == .Unsupported
+        .Ok(c) => { c.close(); false }
+    }
+    refused && LinkScript.sent().len() == 0
+}
+
+test "a secured connection is refused before anything is sent" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Link.Script(Script { steps: [] }) } {
+        assert (try UaCrypto.check_policy(.Basic256Sha256)) is .Err(.Unsupported)
+        assert (try UaCrypto.random(32)) is .Err(.Unsupported)
+        assert s_refused()
+    }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto = BoastfulCrypto, Link.Script(Script { steps: [] }) } {
+        assert s_refused()
+    }
+}
+
+test "responses and service faults are told apart" {
+    let fault = balaur.ua.ServiceFault {
+        response_header: balaur.ua.ResponseHeader { service_result: balaur.status.BAD_TIMEOUT },
+    }
+    let result = try decode_response<balaur.ua.OpenSecureChannelResponse>(encode_message(fault, Limits {})?, Limits {})
+    assert result == .Err(.Fault(fault.response_header))
+    let good = balaur.ua.OpenSecureChannelResponse { server_protocol_version: 3 }
+    let result = try decode_response<balaur.ua.OpenSecureChannelResponse>(encode_message(good, Limits {})?, Limits {})
+    assert result == .Ok(good)
+    let wrong = try decode_response<balaur.ua.OpenSecureChannelResponse>([], Limits {})
+    assert wrong is .Err(.Decode(_))
+}
+
+test "the TCP layer moves bytes, waits and sees the end" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, Link.Tcp } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let soon = std.sys.Clock.now() + 5000 * T_MS
+        let wire = Link.connect("127.0.0.1", port, soon)?
+        defer Link.close(move wire)
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let into = std.bytes.Bytes.new()
+
+        let at = std.sys.Clock.now() + 30 * T_MS
+        assert Link.turn(wire, [], mut into, 10, at)? == Turn { sent: 0, received: 0, ended: false }
+        assert std.sys.Clock.now() >= at
+
+        assert Link.turn(wire, [1, 2, 3], mut into, 10, soon)?.sent == 3
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut got, 10)? == 3
+        std.sys.Net.send(peer, [4, 5])?
+        assert Link.turn(wire, [], mut into, 1, soon)?.received == 1
+        assert Link.turn(wire, [], mut into, 10, soon)?.received == 1
+        assert into.into_vec() == [4, 5]
+        std.sys.Net.shutdown_write(peer)?
+        let rest = std.bytes.Bytes.new()
+        assert Link.turn(wire, [], mut rest, 10, soon)?.ended
+    }
+}
+
+test "the TCP layer reports a closed port and an unknown host" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, Link.Tcp } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        let found = try std.sys.Net.local_port(listener)
+        std.sys.Net.close_quiet(move listener)
+        let port = found?
+        let soon = std.sys.Clock.now() + 5000 * T_MS
+        for (host, unknown) in [("127.0.0.1", false), ("no-such-host.invalid", true)] {
+            assert match (try Link.connect(host, port, soon)) {
+                .Err(e) => (e == .UnknownHost) == unknown
+                .Ok(w) => { Link.close(move w); false }
+            }
+        }
+    }
+}
+
+test "the TCP layer hands over the last words of a server that closed" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, Link.Tcp } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let soon = std.sys.Clock.now() + 5000 * T_MS
+        let wire = Link.connect("localhost", std.sys.Net.local_port(listener)?, soon)?
+        defer Link.close(move wire)
+        let peer = std.sys.Net.accept(listener)?
+        let said = try std.sys.Net.send(peer, [7, 8])
+        std.sys.Net.close_quiet(move peer)
+        said?
+        let into = std.bytes.Bytes.new()
+        // Without reading: the first send gets a reset back, and the second one fails. Over loopback
+        // the reset is there at once.
+        let first = Link.turn(wire, [1], mut into, 0, soon)?
+        let second = Link.turn(wire, [1], mut into, 10, soon)?
+        assert first.sent == 1 && second == Turn { sent: 0, received: 2, ended: false }
+        assert (try Link.turn(wire, [1], mut into, 10, soon)) is .Err(_)
+        assert into.into_vec() == [7, 8]
+    }
+}

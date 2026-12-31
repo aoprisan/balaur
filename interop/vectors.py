@@ -1,6 +1,6 @@
 """Writes balaur/vectors_tests.blood: messages encoded by another OPC UA stack, asyncua.
 
-They check the generated structures against an implementation that shares no code with balaur.
+They check the generated structures and the framing against an implementation that shares no code with balaur.
 Run from the repository's root with asyncua 3.0.1 installed: python3 interop/vectors.py
 """
 
@@ -14,6 +14,8 @@ import typing
 import uuid
 
 from asyncua import ua
+from asyncua.common.connection import SecureConnection, TransportLimits
+from asyncua.crypto.security_policies import SecurityPolicyNone
 from asyncua.ua import ua_binary
 
 # A fixed seed: the same vectors on every run.
@@ -116,6 +118,56 @@ def fill(cls):
     return out
 
 
+def frames():
+    """Connection messages and chunks, as the client side of asyncua sends them."""
+    url = "opc.tcp://localhost:4840"
+    hello = ua.Hello(1, 65536, 8192, 1000, 5, url)
+    ack = ua.Acknowledge(0, 8192, 65536, 0, 9)
+    error = ua.ErrorMessage(ua.StatusCode(0x80800000), "too large")
+    connection = SecureConnection(SecurityPolicyNone(), TransportLimits(max_send_buffer=8192))
+    opening = connection.message_to_binary(b"body", ua.MessageType.SecureOpen, 3)
+    connection.security_token.ChannelId = 7
+    connection.security_token.TokenId = 100
+    chunks = connection.message_to_binary(bytes(9000), ua.MessageType.SecureMessage, 4)
+    # A MSG header is 24 bytes; the zeros of the body are left out below.
+    size = int.from_bytes(chunks[4:8], "little")
+    first, second = chunks[:24], chunks[size : size + 24]
+    return [
+        "",
+        'test "frames match asyncua" {',
+        f'    let hello = std.enc.hex_decode_vec("{ua_binary.uatcp_to_binary(ua.MessageType.Hello, hello).hex()}")?',
+        f"    let sizes = {sizes(hello)}",
+        f'    assert hello_frame(sizes, "{url}") == hello',
+        f'    let raw = std.enc.hex_decode_vec("{ua_binary.uatcp_to_binary(ua.MessageType.Acknowledge, ack).hex()}")?',
+        f"    assert read_acknowledge(raw[8..raw.len()])? == {sizes(ack)}",
+        f'    let raw = std.enc.hex_decode_vec("{ua_binary.uatcp_to_binary(ua.MessageType.Error, error).hex()}")?',
+        "    let status = balaur.status.BAD_TCP_MESSAGE_TOO_LARGE",
+        '    assert read_peer_error(raw[8..raw.len()])? == PeerError { status, reason: .Some("too large") }',
+        f'    let raw = std.enc.hex_decode_vec("{opening.hex()}")?',
+        '    let sequence = Sequence { number: 1, request_id: 3 }',
+        '    assert open_frame(0, SecurityPolicy.None.uri(), sequence, b"body") == raw',
+        "    let chunk = read_open(raw[8..raw.len()])?",
+        '    assert chunk.sequence == sequence && chunk.channel_id == 0 && chunk.body == b"body".to_vec()',
+        "    let out = std.bytes.Bytes.new()",
+        "    let head = SymmetricHeader { channel_id: 7, token_id: 100, sequence: Sequence { number: 2, request_id: 4 } }",
+        f"    let body: Vec<u8> = Vec.filled({size - 24}, 0)",
+        "    put_symmetric(mut out, .Message, INTERMEDIATE, head, body)",
+        "    head.sequence.number = 3",
+        f"    put_symmetric(mut out, .Message, FINAL, head, body[0..{9000 - size + 24}])",
+        "    let raw = out.into_vec()",
+        f'    assert raw[0..24] == std.enc.hex_decode_vec("{first.hex()}")?',
+        f'    assert raw[{size}..{size + 24}] == std.enc.hex_decode_vec("{second.hex()}")?',
+        "}",
+    ]
+
+
+def sizes(m):
+    return (
+        f"BufferSizes {{ protocol_version: {m.ProtocolVersion}, receive_buffer: {m.ReceiveBufferSize}, "
+        f"send_buffer: {m.SendBufferSize}, max_message: {m.MaxMessageSize}, max_chunks: {m.MaxChunkCount} }}"
+    )
+
+
 def main():
     source = open("balaur/ua/types.blood", encoding="utf-8").read()
     names = re.findall(r"^pub struct (\w+)", source, re.M)
@@ -143,6 +195,7 @@ def main():
         raw = ua_binary.struct_to_binary(item)
         out.append(f'    assert same<balaur.ua.{name}>({str(is_message).lower()}, "{raw.hex()}")?')
     out.append("}")
+    out += frames()
     with open("balaur/vectors_tests.blood", "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
     print(f"wrote {len(names)} vectors")

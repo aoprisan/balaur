@@ -1,0 +1,110 @@
+/// A `Link` that plays a script instead of using the network, for tests.
+namespace balaur
+
+pub enum ScriptStep {
+    Deliver(Vec<u8>)
+    /// Deliver nothing more until the client has sent this many bytes in total.
+    AfterSent(u64)
+    /// Deliver nothing for this long, by `std.sys.Clock`.
+    Pause(u64)
+    End
+    Break(LinkError)
+}
+
+pub struct Script {
+    pub steps: Vec<ScriptStep>
+    /// Most bytes that one `turn` sends and receives, to split messages at awkward places.
+    pub max_turn: u64 = 1_048_576
+}
+
+pub shareable service LinkScript {
+    /// Everything the client has sent.
+    fn sent() -> Vec<u8>
+    fn is_closed() -> bool
+}
+
+priv struct ScriptState {
+    priv steps: Vec<ScriptStep>
+    priv max_turn: u64
+    priv sent: Vec<u8>
+    priv closed: bool
+}
+
+@derive(Copy)
+priv enum ScriptOutcome {
+    Done(Turn)
+    Wait(u64)
+    Fail(LinkError)
+}
+
+/// Once the script is played, it stays silent. It allows one connection.
+pub layer Link.Script(move script: Script): Link, LinkScript needs { std.sys.Clock, std.sys.Net } {
+    let state: std.sync.Shared<std.sync.Mutex<ScriptState>> = new_script_state(script)
+
+    fn sent() -> Vec<u8> { state.with_mutex { mut s => s.sent.clone() } }
+    fn is_closed() -> bool { state.with_mutex { mut s => s.closed } }
+
+    fn connect(_host: str, _port: u16, _deadline_ns: u64) -> Wire { .Handle(1) }
+
+    fn turn(_wire: Wire, out: [u8], mut into: std.bytes.Bytes, max: u64, deadline_ns: u64) -> Turn fails { LinkError } {
+        while true {
+            let got: Vec<u8> = []
+            let outcome = state.with_mutex { mut s => play(mut s, out, mut got, max) }
+            match outcome {
+                .Done(turn) => {
+                    into.push_bytes(got)
+                    return turn
+                }
+                .Fail(e) => fail e
+                .Wait(ns) => {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline_ns { return Turn { sent: 0, received: 0, ended: false } }
+                    let sleep = std.num.min<u64>(ns, deadline_ns - now)
+                    std.sys.Clock.sleep(std.time.nanos(sleep))
+                    if sleep == ns { state.with_mutex { mut s => s.steps.drop_front(1) } }
+                }
+            }
+        }
+        fail .Ended
+    }
+
+    fn close(move wire: Wire) {
+        match move wire {
+            .Handle(_) => state.with_mutex { mut s => s.closed = true }
+            .Socket(fd) => std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn new_script_state(script: Script) -> std.sync.Shared<std.sync.Mutex<ScriptState>> {
+    std.sync.Shared.new_mutex(
+        ScriptState { steps: script.steps.clone(), max_turn: script.max_turn, sent: [], closed: false }
+    )
+}
+
+priv fn play(mut s: ScriptState, out: [u8], mut got: Vec<u8>, max: u64) -> ScriptOutcome {
+    let sent = std.num.min<u64>(out.len(), s.max_turn)
+    if sent > 0 {
+        s.sent.append_copy(out[0..sent].to_vec())
+        return .Done(Turn { sent, received: 0, ended: false })
+    }
+    while s.steps.len() > 0 {
+        match s.steps[0].clone() {
+            .AfterSent(n) => if s.sent.len() < n { return .Wait(std.i64.MAX.to_u64()) } else { s.steps.drop_front(1) }
+            .Pause(ns) => return .Wait(ns)
+            .End => return .Done(Turn { sent: 0, received: 0, ended: true })
+            .Break(e) => return .Fail(e)
+            .Deliver(bytes) => {
+                let n = std.num.min<u64>(std.num.min<u64>(bytes.len(), max), s.max_turn)
+                got.append_copy(bytes[0..n].to_vec())
+                if n == bytes.len() {
+                    s.steps.drop_front(1)
+                } else {
+                    s.steps[0] = .Deliver(bytes[n..bytes.len()].to_vec())
+                }
+                if n > 0 { return .Done(Turn { sent: 0, received: n, ended: false }) }
+            }
+        }
+    }
+    .Wait(std.i64.MAX.to_u64())
+}

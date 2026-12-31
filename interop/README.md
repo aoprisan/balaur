@@ -1,6 +1,9 @@
 # interop
 
-Scripts that start reference servers (Python `asyncua`, then open62541 and Eclipse Milo).
-They arrive in phase 2; results and versions will go in `docs/interop.md`.
+`run.sh` (or `just interop [asyncua] [open62541] [milo]`) builds the reference servers into
+`out/interop` at pinned versions, starts them on this machine, and runs `client/` against each. It
+needs Python 3 with venv, git, CMake, a C compiler, a JDK and Maven, but only for the servers named.
+Ports 48401, 48402 and 12686 have to be free. Results: [docs/interop.md](../docs/interop.md).
 
-`vectors.py` writes `balaur/vectors_tests.blood`: every generated structure as asyncua encodes it.
+`vectors.py` writes `balaur/vectors_tests.blood`: every generated structure, and the frames of a
+connection, as asyncua encodes them.

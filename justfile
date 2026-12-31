@@ -28,6 +28,6 @@ gen-check:
 vectors:
     python3 interop/vectors.py
 
-# Run against real servers
-interop:
-    @echo "interop: not implemented yet (phase 2)" >&2; exit 1
+# Run against real servers: all of them, or those named (asyncua, open62541, milo)
+interop *servers:
+    interop/run.sh {{servers}}

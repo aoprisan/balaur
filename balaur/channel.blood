@@ -1,0 +1,533 @@
+/// The client side of a secure channel (Part 6, 6.7 and 7.1; Part 4, 5.6) as a pure state machine:
+/// an event and the time go in, actions come out. It does no I/O and reads no clock.
+namespace balaur
+
+@derive(Eq, Show)
+pub enum ChannelError {
+    /// A `ChannelConfig` value outside its documented range.
+    BadConfig
+    BadUrl
+    /// No implementation for the security policy.
+    Unsupported
+    Link(LinkError)
+    /// The server ended the connection with an Error message.
+    Server(PeerError)
+    /// The server refused to open or renew the channel.
+    Refused { status: StatusCode }
+    /// The server gave up while it was sending this response. The channel stays open.
+    Aborted(PeerError)
+    /// Bytes that aren't a valid message.
+    BadMessage
+    /// A valid message that can't come at this point.
+    Unexpected
+    BadProtocolVersion
+    /// Offered buffers that are too small, or a token without a lifetime.
+    BadNegotiation
+    ChunkTooLarge
+    /// Over `max_message` or `max_chunks`.
+    ResponseTooLarge
+    /// Over a limit that the server set. Nothing was sent.
+    RequestTooLarge
+    /// The one answer to every failed check on a received chunk.
+    SecurityFailed
+    TimedOut
+    /// The token ran out before `step` was called to renew it.
+    TokenExpired
+    TooManyRequests
+    NotOpen
+    /// Closed by this side.
+    Closed
+    Encode(EncodeError)
+}
+
+@derive(Eq, Show)
+pub struct ChannelConfig {
+    pub policy: SecurityPolicy = .None
+    /// Largest chunk to accept and to send, in bytes: from `MIN_BUFFER` to 16 MiB.
+    pub receive_buffer: u32 = 65_536
+    pub send_buffer: u32 = 65_536
+    /// Most chunks in one response. Its size is limited by `limits.max_message`.
+    pub max_chunks: u32 = 4096
+    /// Token lifetime to ask for. The server may give less.
+    pub lifetime_ms: u32 = 3_600_000
+    /// How long to wait for the answer to each step of opening, and to a renewal.
+    pub open_timeout_ms: u32 = 10_000
+    /// Most requests that wait for a response at once, counting those that timed out but could
+    /// still be answered.
+    pub max_in_flight: u64 = 1024
+    /// `max_message` has to be from 8192 to UInt32.Max.
+    pub limits: Limits = Limits {}
+}
+
+/// A moment, by both clocks. Only `ns`, which is monotonic, decides anything.
+@derive(Copy, Eq, Show)
+pub struct Now {
+    pub ns: u64
+    /// Goes into request headers.
+    pub wall: DateTime = DATE_TIME_MIN
+}
+
+pub enum Event {
+    /// The byte stream is connected.
+    Connected
+    Received(Vec<u8>)
+    /// Time went by; `Channel.next_deadline` says when this is needed.
+    Tick
+    /// Send an encoded message. `tag` is the caller's name for it and must not be in use.
+    Request { tag: u64, body: Vec<u8>, timeout_ns: u64 }
+    Close
+    /// The byte stream ended or broke.
+    Lost(LinkError)
+}
+
+@derive(Eq)
+pub enum Action {
+    Transmit(Vec<u8>)
+    /// Requests can be sent from now on.
+    Opened
+    Renewed
+    /// The message that answers a request, whole but not decoded.
+    Response { tag: u64, body: Vec<u8> }
+    Failed { tag: u64, error: ChannelError }
+    /// An answer to a request that had already failed with `.TimedOut`.
+    Late { tag: u64, body: Vec<u8> }
+    /// Close the byte stream after sending what is left. Always the last action.
+    Closed(ChannelError)
+}
+
+/// Shows no message bytes: they can hold secrets.
+impl std.Show for Action {
+    fn show(x: Action, mut s: str) {
+        match x {
+            .Transmit(bytes) => s.push("Transmit(${bytes.len()} bytes)")
+            .Opened => s.push("Opened")
+            .Renewed => s.push("Renewed")
+            .Response { tag, body } => s.push("Response { tag: $tag, body: ${body.len()} bytes }")
+            .Failed { tag, error } => s.push("Failed { tag: $tag, error: $error }")
+            .Late { tag, body } => s.push("Late { tag: $tag, body: ${body.len()} bytes }")
+            .Closed(e) => s.push("Closed($e)")
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Waiting for the byte stream.
+    Idle
+    /// Hello is sent.
+    Greeting
+    /// The first OpenSecureChannel request is sent.
+    Opening
+    Open
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+priv struct Token {
+    priv id: u32
+    /// When to ask for the next one: at 75 % of the lifetime (Part 4, 5.6.2).
+    priv renew_at: u64
+    /// No sending with it from here on. Counted from when it was asked for, so never too late.
+    priv expires: u64
+    /// Receiving is allowed for 25 % longer (Part 4, 5.6.2), counted from when it arrived.
+    priv accept_until: u64
+}
+
+/// An OpenSecureChannel request without its answer.
+@derive(Copy, Eq, Show)
+priv struct Opening {
+    priv request_id: u32
+    priv sent_at: u64
+    priv deadline: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct Pending {
+    priv request_id: u32
+    priv tag: u64
+    priv deadline: u64
+    /// It has failed with `.TimedOut`, but its id stays known.
+    priv late: bool
+}
+
+/// The chunks received so far of one message.
+priv struct Partial {
+    priv request_id: u32
+    priv chunks: u32
+    priv body: Vec<u8>
+}
+
+pub struct Channel {
+    priv config: ChannelConfig
+    priv url: str
+    priv phase: Phase
+    priv reader: FrameReader
+    priv partial: Option<Partial>
+    /// What both sides agreed on; the last two are the server's, zero for no limit.
+    priv send_buffer: u32
+    priv peer_max_message: u32
+    priv peer_max_chunks: u32
+    priv protocol_version: u32
+    /// End of the wait for Acknowledge.
+    priv greeting_deadline: u64
+    priv opening: Option<Opening>
+    priv id: u32
+    priv current: Option<Token>
+    /// The token before `current`, until the server is seen to use the new one.
+    priv previous: Option<Token>
+    priv last_sent: u32
+    priv last_received: Option<u32>
+    priv last_request_id: u32
+    priv pending: Vec<Pending>
+}
+
+priv const PROTOCOL_VERSION: u32 = 0
+priv const MAX_BUFFER: u32 = 16_777_216
+
+/// `url` is the endpoint's, as `EndpointUrl.parse` accepts it.
+pub fn Channel.new(url: str, config: ChannelConfig) -> Channel fails { ChannelError } {
+    // Policies other than None need signing and encryption, which don't exist yet (phase 5).
+    if config.policy != .None { fail .Unsupported }
+    if url.len() == 0 || url.len() >= MAX_URL { fail .BadUrl }
+    for n in [config.receive_buffer, config.send_buffer] {
+        if n < MIN_BUFFER || n > MAX_BUFFER { fail .BadConfig }
+    }
+    // Zero would tell the server that there is no limit.
+    if config.max_chunks == 0 || config.lifetime_ms == 0 || config.open_timeout_ms == 0 { fail .BadConfig }
+    if config.max_in_flight == 0 { fail .BadConfig }
+    let max_message = config.limits.max_message
+    if max_message < 8192 || max_message > std.u32.MAX.to_u64() { fail .BadConfig }
+    Channel {
+        config: config.clone(),
+        url: url.clone(),
+        phase: .Idle,
+        reader: FrameReader { held: [] },
+        partial: .None,
+        send_buffer: config.send_buffer,
+        peer_max_message: 0,
+        peer_max_chunks: 0,
+        protocol_version: PROTOCOL_VERSION,
+        greeting_deadline: 0,
+        opening: .None,
+        id: 0,
+        current: .None,
+        previous: .None,
+        last_sent: 0,
+        last_received: .None,
+        last_request_id: 0,
+        pending: [],
+    }
+}
+
+pub fn Channel.phase(c: Channel) -> Phase { c.phase }
+
+/// Requests without a response, including those that timed out.
+pub fn Channel.in_flight(c: Channel) -> u64 { c.pending.len() }
+
+/// When to call `step` with `.Tick`, if nothing else happens before.
+pub fn Channel.next_deadline(c: Channel) -> Option<u64> {
+    if c.phase is .Idle | .Closed { return .None }
+    let at = std.u64.MAX
+    if c.phase == .Greeting { at = c.greeting_deadline }
+    if c.opening is .Some(o) {
+        at = std.num.min<u64>(at, o.deadline)
+    } else if c.current is .Some(t) {
+        at = std.num.min<u64>(at, t.renew_at)
+    }
+    for p in c.pending {
+        if !p.late { at = std.num.min<u64>(at, p.deadline) }
+    }
+    .Some(at)
+}
+
+/// The only way in. Time runs out first, then the event is handled.
+pub fn Channel.step(mut c: Channel, now: Now, move event: Event) -> Vec<Action> {
+    let out: Vec<Action> = []
+    try { run_clock(mut c, now, mut out)? } catch { e => shut(mut c, now, e, mut out) }
+    if event is .Request { tag, .. } && c.phase != .Open {
+        out.push(.Failed { tag, error: if c.phase == .Closed { .Closed } else { .NotOpen } })
+        return out
+    }
+    if c.phase == .Closed { return out }
+    try { handle(mut c, now, move event, mut out)? } catch { e => shut(mut c, now, e, mut out) }
+    out
+}
+
+priv fn handle(mut c: Channel, now: Now, move event: Event, mut out: Vec<Action>) fails { ChannelError } {
+    match move event {
+        .Tick => {}
+        .Close => fail .Closed
+        .Lost(e) => fail .Link(e)
+        .Connected => {
+            if c.phase != .Idle { fail .Unexpected }
+            out.push(.Transmit(hello_frame(
+                BufferSizes {
+                    protocol_version: PROTOCOL_VERSION,
+                    receive_buffer: c.config.receive_buffer,
+                    send_buffer: c.config.send_buffer,
+                    max_message: c.config.limits.max_message.to_u32(),
+                    max_chunks: c.config.max_chunks,
+                },
+                c.url,
+            )))
+            c.greeting_deadline = after_ms(now.ns, c.config.open_timeout_ms)
+            c.phase = .Greeting
+        }
+        .Received(bytes) => {
+            feed_frames(mut c.reader, move bytes)
+            while true {
+                let frame = next_frame(mut c.reader, c.config.receive_buffer)? ?? { break }
+                receive(mut c, now, move frame, mut out)?
+            }
+        }
+        .Request { tag, body, timeout_ns } => {
+            let sent = try send_request(mut c, now, tag, body, timeout_ns, mut out)
+            if sent is .Err(error) { out.push(.Failed { tag, error }) }
+        }
+    }
+}
+
+priv fn after_ms(ns: u64, ms: u32) -> u64 { std.u64.saturating_add(ns, ms.to_u64() * 1_000_000) }
+
+/// Everything that happens because of the time alone.
+priv fn run_clock(mut c: Channel, now: Now, mut out: Vec<Action>) fails { ChannelError } {
+    if c.phase == .Greeting && now.ns >= c.greeting_deadline { fail .TimedOut }
+    if c.opening is .Some(o) && now.ns >= o.deadline { fail .TimedOut }
+    if c.phase != .Open { return }
+    for i in 0..c.pending.len() {
+        let p = c.pending[i]
+        if p.late || now.ns < p.deadline { continue }
+        c.pending[i].late = true
+        out.push(.Failed { tag: p.tag, error: .TimedOut })
+    }
+    if c.previous is .Some(t) && now.ns >= t.accept_until { c.previous = .None }
+    let current = c.current ?? { return }
+    if now.ns >= current.expires { fail .TokenExpired }
+    if c.opening is .None && now.ns >= current.renew_at {
+        // The old token can't be used after it expires, so there is no point in waiting longer.
+        let deadline = std.num.min<u64>(after_ms(now.ns, c.config.open_timeout_ms), current.expires)
+        send_open(mut c, now, .Renew, deadline, mut out)?
+    }
+}
+
+/// Ends the channel. A fatal error is followed by CloseSecureChannel (Part 6, 7.1.5), except where
+/// the other side is already gone.
+priv fn shut(mut c: Channel, now: Now, move why: ChannelError, mut out: Vec<Action>) {
+    let gone = why is .Link(_) | .Server(_)
+    if c.phase == .Open && !gone {
+        // Nothing more can be done for a peer that doesn't get this.
+        let sent = try send_close(mut c, now, mut out)
+        if sent is .Err(_) { c.phase = .Closed }
+    }
+    c.phase = .Closed
+    for p in c.pending {
+        if !p.late { out.push(.Failed { tag: p.tag, error: why.clone() }) }
+    }
+    c.pending.clear()
+    c.partial = .None
+    c.reader.held = []
+    c.opening = .None
+    c.current = .None
+    c.previous = .None
+    out.push(.Closed(move why))
+}
+
+// ---- sending
+
+priv fn new_request_id(mut c: Channel) -> u32 {
+    while true {
+        c.last_request_id = if c.last_request_id == std.u32.MAX { 1 } else { c.last_request_id + 1 }
+        if !id_in_use(c, c.last_request_id) { break }
+    }
+    c.last_request_id
+}
+
+priv fn id_in_use(c: Channel, id: u32) -> bool {
+    if c.opening is .Some(o) && o.request_id == id { return true }
+    c.pending.any({ p => p.request_id == id })
+}
+
+/// Starts at 1, as other stacks do. Part 6 gives no first number for legacy policies.
+priv fn next_sent(mut c: Channel) -> u32 {
+    c.last_sent = next_sequence(c.last_sent)
+    c.last_sent
+}
+
+priv fn send_open(
+    mut c: Channel,
+    now: Now,
+    request_type: balaur.ua.SecurityTokenRequestType,
+    deadline: u64,
+    mut out: Vec<Action>,
+) fails { ChannelError } {
+    let request_id = new_request_id(mut c)
+    let body = encode_request(balaur.ua.OpenSecureChannelRequest {
+        request_header: header(now, request_id, c.config.open_timeout_ms),
+        client_protocol_version: PROTOCOL_VERSION,
+        request_type,
+        security_mode: .None,
+        requested_lifetime: c.config.lifetime_ms,
+    }, c.config.limits)?
+    let sequence = Sequence { number: next_sent(mut c), request_id }
+    out.push(.Transmit(open_frame(c.id, c.config.policy.uri(), sequence, body)))
+    c.opening = .Some(Opening { request_id, sent_at: now.ns, deadline })
+}
+
+priv fn send_close(mut c: Channel, now: Now, mut out: Vec<Action>) fails { ChannelError } {
+    let request_id = new_request_id(mut c)
+    let body = encode_request(
+        balaur.ua.CloseSecureChannelRequest { request_header: header(now, request_id, 0) },
+        c.config.limits,
+    )?
+    send_chunks(mut c, .Close, request_id, body, mut out)?
+}
+
+priv fn header(now: Now, handle: u32, timeout_hint: u32) -> balaur.ua.RequestHeader {
+    balaur.ua.RequestHeader { timestamp: now.wall, request_handle: handle, timeout_hint }
+}
+
+priv fn encode_request<T: Codec + Structure>(x: T, limits: Limits) -> Vec<u8> fails { ChannelError } {
+    encode_message(x, limits) catch { e => fail .Encode(e) }
+}
+
+priv fn send_request(mut c: Channel, now: Now, tag: u64, body: [u8], timeout_ns: u64, mut out: Vec<Action>) fails { ChannelError } {
+    if c.pending.len() >= c.config.max_in_flight { fail .TooManyRequests }
+    let request_id = new_request_id(mut c)
+    send_chunks(mut c, .Message, request_id, body, mut out)?
+    let deadline = std.u64.saturating_add(now.ns, timeout_ns)
+    c.pending.push(Pending { request_id, tag, deadline, late: false })
+}
+
+/// Splits a message into chunks. The server's limits are checked first, so there is never a reason
+/// to abort a message that is half sent.
+priv fn send_chunks(mut c: Channel, kind: MessageKind, request_id: u32, body: [u8], mut out: Vec<Action>) fails { ChannelError } {
+    let token = c.current ?? { fail .NotOpen }
+    let room = c.send_buffer.to_u64() - SYMMETRIC_LEN
+    let chunks = if body.len() == 0 { 1 } else { (body.len() - 1) / room + 1 }
+    if c.peer_max_message != 0 && body.len() > c.peer_max_message.to_u64() { fail .RequestTooLarge }
+    if c.peer_max_chunks != 0 && chunks > c.peer_max_chunks.to_u64() { fail .RequestTooLarge }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..chunks {
+        let from = i * room
+        let to = std.num.min<u64>(from + room, body.len())
+        let sequence = Sequence { number: next_sent(mut c), request_id }
+        let flag = if i + 1 == chunks { FINAL } else { INTERMEDIATE }
+        let head = SymmetricHeader { channel_id: c.id, token_id: token.id, sequence }
+        put_symmetric(mut bytes, kind, flag, head, body[from..to])
+    }
+    out.push(.Transmit(bytes.into_vec()))
+}
+
+// ---- receiving
+
+priv fn receive(mut c: Channel, now: Now, move frame: Frame, mut out: Vec<Action>) fails { ChannelError } {
+    match frame.kind {
+        .Error => fail .Server(read_peer_error(frame.rest)?)
+        .Acknowledge => {
+            if c.phase != .Greeting { fail .Unexpected }
+            acknowledge(mut c, read_acknowledge(frame.rest)?)?
+            c.phase = .Opening
+            send_open(mut c, now, .Issue, after_ms(now.ns, c.config.open_timeout_ms), mut out)?
+        }
+        .Open => receive_open(mut c, now, frame, mut out)?
+        .Message => receive_chunk(mut c, frame, mut out)?
+        .Hello | .Close => fail .Unexpected
+    }
+}
+
+priv fn acknowledge(mut c: Channel, a: BufferSizes) fails { ChannelError } {
+    if a.protocol_version > PROTOCOL_VERSION { fail .BadProtocolVersion }
+    if a.receive_buffer < MIN_BUFFER || a.send_buffer < MIN_BUFFER { fail .BadNegotiation }
+    // The server may not ask for more than was offered. If it does, the offer still stands.
+    c.send_buffer = std.num.min<u32>(c.config.send_buffer, a.receive_buffer)
+    c.peer_max_message = a.max_message
+    c.peer_max_chunks = a.max_chunks
+    c.protocol_version = a.protocol_version
+}
+
+priv fn check_sequence(mut c: Channel, number: u32) fails { ChannelError } {
+    if c.last_received is .Some(last) && !follows(last, number) { fail .SecurityFailed }
+    c.last_received = .Some(number)
+}
+
+priv fn receive_open(mut c: Channel, now: Now, frame: Frame, mut out: Vec<Action>) fails { ChannelError } {
+    let opening = c.opening ?? { fail .Unexpected }
+    if frame.flag != FINAL { fail .BadMessage }
+    let chunk = read_open(frame.rest)?
+    let renewing = c.phase == .Open
+    if chunk.policy_uri != std.bytes.of_str(c.config.policy.uri()) { fail .SecurityFailed }
+    if renewing && chunk.channel_id != c.id { fail .SecurityFailed }
+    check_sequence(mut c, chunk.sequence.number)?
+    // The chunks of one message have to follow each other directly.
+    if chunk.sequence.request_id != opening.request_id || c.partial is .Some(_) { fail .SecurityFailed }
+    let answer = decode_response<balaur.ua.OpenSecureChannelResponse>(chunk.body, c.config.limits) catch {
+        ResponseError.Fault(header) => fail .Refused { status: header.service_result }
+        ResponseError.Decode(_) => fail .BadMessage
+    }
+    if answer.response_header.service_result.is_bad() {
+        fail .Refused { status: answer.response_header.service_result }
+    }
+    if answer.server_protocol_version != c.protocol_version { fail .BadProtocolVersion }
+    let given = answer.security_token
+    if given.channel_id == 0 || given.channel_id != chunk.channel_id { fail .SecurityFailed }
+    if given.revised_lifetime == 0 { fail .BadNegotiation }
+    if c.current is .Some(t) && t.id == given.token_id { fail .SecurityFailed }
+    let lifetime = given.revised_lifetime.to_u64() * 1_000_000
+    c.previous = c.current
+    c.current = .Some(Token {
+        id: given.token_id,
+        renew_at: std.u64.saturating_add(opening.sent_at, lifetime / 4 * 3),
+        expires: std.u64.saturating_add(opening.sent_at, lifetime),
+        accept_until: std.u64.saturating_add(now.ns, lifetime / 4 * 5),
+    })
+    c.id = given.channel_id
+    c.opening = .None
+    c.phase = .Open
+    out.push(if renewing { .Renewed } else { .Opened })
+}
+
+priv fn receive_chunk(mut c: Channel, frame: Frame, mut out: Vec<Action>) fails { ChannelError } {
+    if c.phase != .Open { fail .Unexpected }
+    if frame.flag != FINAL && frame.flag != INTERMEDIATE && frame.flag != ABORT { fail .BadMessage }
+    let head = read_symmetric(frame.rest)?
+    if head.channel_id != c.id { fail .SecurityFailed }
+    check_token(mut c, head.token_id)?
+    check_sequence(mut c, head.sequence.number)?
+    let request_id = head.sequence.request_id
+    let index = c.pending.find_index({ p => p.request_id == request_id }) ?? { fail .SecurityFailed }
+    let request = c.pending[index]
+    let body = frame.rest[SYMMETRIC_LEN - HEADER_LEN..frame.rest.len()]
+
+    let held = Partial { request_id, chunks: 0, body: [] }
+    if c.partial.take() is .Some(p) { held = p }
+    if held.request_id != request_id { fail .SecurityFailed }
+    if frame.flag == ABORT {
+        let error = read_peer_error(body)?
+        c.pending.remove(index) ?? { fail .SecurityFailed }
+        if !request.late { out.push(.Failed { tag: request.tag, error: .Aborted(error) }) }
+        return
+    }
+    // Checked before the chunk is kept, so a message never takes more memory than allowed.
+    if held.chunks >= c.config.max_chunks { fail .ResponseTooLarge }
+    if body.len() > c.config.limits.max_message - held.body.len() { fail .ResponseTooLarge }
+    held.chunks += 1
+    held.body.append_copy(body.to_vec())
+    if frame.flag == INTERMEDIATE {
+        c.partial = .Some(move held)
+        return
+    }
+    c.pending.remove(index) ?? { fail .SecurityFailed }
+    let Partial { body: whole, .. } = move held
+    out.push(if request.late { .Late { tag: request.tag, body: whole } } else { .Response { tag: request.tag, body: whole } })
+}
+
+/// The first chunk with the new token retires the old one (Part 6, 6.7.4). `run_clock` has already
+/// dropped an old token that is past its time.
+priv fn check_token(mut c: Channel, id: u32) fails { ChannelError } {
+    if c.current is .Some(t) && t.id == id {
+        c.previous = .None
+        return
+    }
+    if c.previous is .Some(t) && t.id == id { return }
+    fail .SecurityFailed
+}

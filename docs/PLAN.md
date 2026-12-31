@@ -28,14 +28,16 @@ Findings: `docs/phase1.md`.
 
 ## Phase 2: transport and secure channel, policy None
 
-- [ ] `Link` service: live TCP layer and scripted fake
-- [ ] `UaCrypto` service, with only a fail-closed `.Unsupported` layer
-- [ ] `HEL`/`ACK`/`ERR` and negotiated limits; `OPN`/`MSG`/`CLO`
-- [ ] Chunking and reassembly, abort chunks, limits enforced while reassembling
-- [ ] Sequence numbers with the wrap rule; request ids; out-of-order responses
-- [ ] Token renewal with overlap
-- [ ] Channel as a pure state machine, modelled with `verify.spec`; renewal and timeouts in virtual time
-- [ ] `just interop` with `asyncua` and a second independent server; `docs/interop.md`
+- [x] `Link` service: live TCP layer and scripted fake
+- [x] `UaCrypto` service, with only a fail-closed `.Unsupported` layer
+- [x] `HEL`/`ACK`/`ERR` and negotiated limits; `OPN`/`MSG`/`CLO`
+- [x] Chunking and reassembly, abort chunks, limits enforced while reassembling
+- [x] Sequence numbers with the wrap rule; request ids; out-of-order responses
+- [x] Token renewal with overlap
+- [x] Channel as a pure state machine, modelled with `verify.spec`; renewal and timeouts in virtual time
+- [x] `just interop` with `asyncua` and a second independent server; `docs/interop.md`
+
+Findings: `docs/phase2.md`.
 
 ## Phase 3: sessions and basic services
 

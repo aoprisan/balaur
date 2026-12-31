@@ -1,0 +1,22 @@
+namespace balaur
+
+test "endpoint URLs" {
+    let parse = EndpointUrl.parse("opc.tcp://plc.example:4841/path?x")?
+    assert parse.host == "plc.example" && parse.port == 4841 && parse.text == "opc.tcp://plc.example:4841/path?x"
+    assert EndpointUrl.parse("OPC.TCP://h")?.port == DEFAULT_PORT
+    assert EndpointUrl.parse("opc.tcp://[fe80::1]:5/")?.host == "fe80::1"
+    assert EndpointUrl.parse("opc.tcp://[::1]")?.port == DEFAULT_PORT
+}
+
+test "bad endpoint URLs" {
+    for text in [
+        "", "opc.tcp:/", "opc.tcp://", "http://h", "opc.tcp://:1", "opc.tcp://h:", "opc.tcp://h:0", "opc.tcp://h:65536",
+        "opc.tcp://h:4 8", "opc.tcp://h:+48", "opc.tcp://h:123456", "opc.tcp://[::1", "opc.tcp://[::1]x", "opc.tcp://[]",
+        "opc.tcp://me:secret@h", "opc.tcp://h/\n", "opc.tcp://a b",
+    ] {
+        assert (try EndpointUrl.parse(text)) is .Err(_)
+    }
+    let long: str = "opc.tcp://"
+    for _ in 0..4086 { long.push("a") }
+    assert (try EndpointUrl.parse(long)) is .Err(_)
+}

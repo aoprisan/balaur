@@ -1,0 +1,87 @@
+/// Security policies, and the service that phase 5 implements for them.
+namespace balaur
+
+/// Basic128Rsa15 and Basic256 are deprecated and left out on purpose.
+@derive(Copy, Eq, Hash, Show)
+pub enum SecurityPolicy {
+    None
+    Basic256Sha256
+    Aes128Sha256RsaOaep
+    Aes256Sha256RsaPss
+}
+
+pub fn SecurityPolicy.uri(p: SecurityPolicy) -> str {
+    match p {
+        .None => "http://opcfoundation.org/UA/SecurityPolicy#None"
+        .Basic256Sha256 => "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"
+        .Aes128Sha256RsaOaep => "http://opcfoundation.org/UA/SecurityPolicy#Aes128_Sha256_RsaOaep"
+        .Aes256Sha256RsaPss => "http://opcfoundation.org/UA/SecurityPolicy#Aes256_Sha256_RsaPss"
+    }
+}
+
+/// Deliberately says no more than this: details about a failure can help an attacker.
+@derive(Copy, Eq, Show)
+pub enum CryptoError {
+    /// This layer can't do what the policy needs.
+    Unsupported
+    Failed
+}
+
+/// The cryptography that the security policies need. The client's private key stays inside the
+/// layer, so it never passes through the library.
+///
+/// Certificates are DER. No operation may be called for `SecurityPolicy.None`.
+pub shareable service UaCrypto default UaCrypto.Unsupported {
+    /// Fails with `.Unsupported` unless every other operation works for `policy`.
+    fn check_policy(policy: SecurityPolicy) fails { CryptoError }
+    /// Cryptographically secure random bytes, for nonces.
+    fn random(n: u64) -> Vec<u8> fails { CryptoError }
+    /// The client's own certificate.
+    fn certificate() -> Vec<u8> fails { CryptoError }
+    /// SHA-1 of a certificate, as ReceiverCertificateThumbprint.
+    fn thumbprint(certificate: [u8]) -> Vec<u8> fails { CryptoError }
+
+    fn asymmetric_sign(policy: SecurityPolicy, data: [u8]) -> Vec<u8> fails { CryptoError }
+    fn asymmetric_verify(policy: SecurityPolicy, certificate: [u8], data: [u8], signature: [u8]) fails { CryptoError }
+    fn asymmetric_encrypt(policy: SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError }
+    fn asymmetric_decrypt(policy: SecurityPolicy, cipher: [u8]) -> Vec<u8> fails { CryptoError }
+
+    /// The policy's key derivation function (Part 6, 6.7.5), `n` bytes long.
+    fn derive(policy: SecurityPolicy, secret: [u8], seed: [u8], n: u64) -> Vec<u8> fails { CryptoError }
+    fn symmetric_sign(policy: SecurityPolicy, key: [u8], data: [u8]) -> Vec<u8> fails { CryptoError }
+    fn symmetric_verify(policy: SecurityPolicy, key: [u8], data: [u8], signature: [u8]) fails { CryptoError }
+    /// AES-CBC over whole blocks; padding belongs to the message layer.
+    fn symmetric_encrypt(policy: SecurityPolicy, key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError }
+    fn symmetric_decrypt(policy: SecurityPolicy, key: [u8], iv: [u8], cipher: [u8]) -> Vec<u8> fails { CryptoError }
+}
+
+/// Fails every operation, so a secured connection can't quietly become an unsecured one.
+pub layer UaCrypto.Unsupported: UaCrypto {
+    fn check_policy(_policy: SecurityPolicy) fails { CryptoError } { fail .Unsupported }
+    fn random(_n: u64) -> Vec<u8> fails { CryptoError } { fail .Unsupported }
+    fn certificate() -> Vec<u8> fails { CryptoError } { fail .Unsupported }
+    fn thumbprint(_certificate: [u8]) -> Vec<u8> fails { CryptoError } { fail .Unsupported }
+    fn asymmetric_sign(_policy: SecurityPolicy, _data: [u8]) -> Vec<u8> fails { CryptoError } { fail .Unsupported }
+    fn asymmetric_verify(_policy: SecurityPolicy, _certificate: [u8], _data: [u8], _signature: [u8]) fails { CryptoError } {
+        fail .Unsupported
+    }
+    fn asymmetric_encrypt(_policy: SecurityPolicy, _certificate: [u8], _plain: [u8]) -> Vec<u8> fails { CryptoError } {
+        fail .Unsupported
+    }
+    fn asymmetric_decrypt(_policy: SecurityPolicy, _cipher: [u8]) -> Vec<u8> fails { CryptoError } { fail .Unsupported }
+    fn derive(_policy: SecurityPolicy, _secret: [u8], _seed: [u8], _n: u64) -> Vec<u8> fails { CryptoError } {
+        fail .Unsupported
+    }
+    fn symmetric_sign(_policy: SecurityPolicy, _key: [u8], _data: [u8]) -> Vec<u8> fails { CryptoError } {
+        fail .Unsupported
+    }
+    fn symmetric_verify(_policy: SecurityPolicy, _key: [u8], _data: [u8], _signature: [u8]) fails { CryptoError } {
+        fail .Unsupported
+    }
+    fn symmetric_encrypt(_policy: SecurityPolicy, _key: [u8], _iv: [u8], _plain: [u8]) -> Vec<u8> fails { CryptoError } {
+        fail .Unsupported
+    }
+    fn symmetric_decrypt(_policy: SecurityPolicy, _key: [u8], _iv: [u8], _cipher: [u8]) -> Vec<u8> fails { CryptoError } {
+        fail .Unsupported
+    }
+}
