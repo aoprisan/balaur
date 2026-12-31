@@ -5,8 +5,8 @@ Package {
     // No symbols of its own; needed to provide `balaur_awslc.AwsLc` outside of `main`.
     ffi: Ffi { symbols: [] }
     deps: [
-        Dep { name: "balaur", source: .Workspace },
-        Dep { name: "balaur_awslc", source: .Workspace, caps: [.Clock, .Fs], allow_ffi: true },
-        Dep { name: "balaur_certs", source: .Workspace, caps: [.Fs] },
+        Dep { name: "balaur", source: .Workspace, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_awslc", source: .Workspace, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
+        Dep { name: "balaur_certs", source: .Workspace, caps: [.Clock, .Fs, .Net, .Random] },
     ]
 }
