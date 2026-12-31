@@ -1,5 +1,7 @@
 /// The same server, with security.
 ///
+/// `experimental` after DIR takes `balaur_experimental_crypto` instead of AWS-LC, to try it out.
+///
 /// DIR has `own.pem` and `own.key`, the client's certificate and key, and `pki`, its trust list.
 namespace interop_client
 
@@ -18,17 +20,41 @@ priv fn load(dir: str) -> balaur_awslc.Identity needs { std.sys.Fs, balaur_awslc
     balaur_awslc.Identity.new(certificate, key) catch { e => fail broken("own.pem", "$e") }
 }
 
+priv fn load_experimental(dir: str) -> balaur_experimental_crypto.Identity needs { std.sys.Fs } fails { Broken } {
+    let certificate = std.sys.Fs.read("$dir/own.pem") catch { e => fail broken("own.pem", "$e") }
+    let text = std.sys.Fs.read("$dir/own.key") catch { e => fail broken("own.key", "$e") }
+    let key = balaur_experimental_crypto.PrivateKey.parse(text) catch { e => fail broken("own.key", "$e") }
+    balaur_experimental_crypto.Identity.new(certificate, key) catch { e => fail broken("own.pem", "$e") }
+}
+
 /// `args` as on the command line.
 priv fn run_secured(args: [str])
     needs { balaur.Link, balaur_awslc.Sys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Broken } {
     let (url, part, extra, dir) = (args[0].clone(), args[1].clone(), args[2].clone(), args[3].clone())
+    let experimental = args.len() == 5
     if url == "openssl" {
-        if part == "make" { make_files(extra, dir)? } else { check_files(dir)? }
+        if part == "make" { make_files(extra, dir)? }
+        if experimental {
+            provide { balaur_experimental_crypto.Pure(load_experimental(dir)?) } { use_files(part, dir)? }
+        } else {
+            provide { balaur_awslc.AwsLc(load(dir)?) } { use_files(part, dir)? }
+        }
         return
     }
-    let id = load(dir)?
-    let uri = balaur_certs.application_uri(id.certificate()) catch { e => fail broken("own.pem", "$e") }
-    provide { balaur_awslc.AwsLc(id), balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}) } {
+    if experimental {
+        say("EXPERIMENTAL cryptography in pure Blood")
+        provide { balaur_experimental_crypto.Pure(load_experimental(dir)?) } { run_with(args)? }
+    } else {
+        provide { balaur_awslc.AwsLc(load(dir)?) } { run_with(args)? }
+    }
+}
+
+priv fn run_with(args: [str])
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    let (url, part, extra, dir) = (args[0].clone(), args[1].clone(), args[2].clone(), args[3].clone())
+    let own = balaur.UaCrypto.certificate() catch { e => fail broken("own.pem", "$e") }
+    let uri = balaur_certs.application_uri(own) catch { e => fail broken("own.pem", "$e") }
+    provide { balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}) } {
         if part == "secure" { exercise_security(url, extra, dir, secured(.Basic256Sha256, .SignAndEncrypt, uri))? } else {
             survive_restart(url, extra, Access { config: secured(.Basic256Sha256, .SignAndEncrypt, uri), who: user(PASSWORD) })?
         }
@@ -129,7 +155,7 @@ priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Broken } {
     std.sys.Fs.write(path, bytes) catch { e => fail broken(path, "$e") }
 }
 
-/// A key, a certificate, signatures and secrets for `openssl` to look at.
+/// A key and a certificate for `openssl` to look at.
 priv fn make_files(bits: str, dir: str) needs { balaur_awslc.Sys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
     let size = std.num.parse_u64(bits) ?? { fail broken("arguments", "BITS") }
     let key = balaur_awslc.PrivateKey.generate(size.to_u32()) catch { e => fail broken("generate", "$e") }
@@ -142,25 +168,23 @@ priv fn make_files(bits: str, dir: str) needs { balaur_awslc.Sys, std.sys.Clock,
     let der = id.certificate()
     save("$dir/own.der", der)?
     save("$dir/own.pem", std.bytes.of_str(balaur_certs.to_pem("CERTIFICATE", der)))?
+    save("$dir/text", std.bytes.of_str(TEXT))?
+    say("made a key of $bits bits and a certificate")
+}
+
+/// `make` writes signatures and secrets, `check` reads those that `openssl` made for the same key.
+priv fn use_files(part: str, dir: str) needs { balaur.UaCrypto, std.sys.Fs, std.sys.Stdio } fails { Broken } {
     let text = std.bytes.of_str(TEXT)
-    save("$dir/text", text)?
-    provide { balaur_awslc.AwsLc(id) } {
+    let der = balaur.UaCrypto.certificate() catch { e => fail broken("own.pem", "$e") }
+    if part == "make" {
         for (name, policy) in [("sha1", balaur.SecurityPolicy.Basic256Sha256), ("sha256", .Aes256Sha256RsaPss)] {
             let signature = balaur.UaCrypto.asymmetric_sign(policy, text) catch { e => fail broken("sign", "$e") }
             save("$dir/$name.sig", signature)?
             let cipher = balaur.UaCrypto.asymmetric_encrypt(policy, der, text) catch { e => fail broken("encrypt", "$e") }
             save("$dir/$name.oaep", cipher)?
         }
-    }
-    say("made a key of $bits bits, a certificate, signatures and secrets")
-}
-
-/// The other way round: `openssl` signed and encrypted for the same key.
-priv fn check_files(dir: str) needs { balaur_awslc.Sys, std.sys.Fs, std.sys.Stdio } fails { Broken } {
-    let id = load(dir)?
-    let der = id.certificate()
-    let text = std.bytes.of_str(TEXT)
-    provide { balaur_awslc.AwsLc(id) } {
+        say("made signatures and secrets")
+    } else {
         for (name, policy) in [("sha1", balaur.SecurityPolicy.Basic256Sha256), ("sha256", .Aes256Sha256RsaPss)] {
             let signature = std.sys.Fs.read("$dir/openssl-$name.sig") catch { e => fail broken("read", "$e") }
             balaur.UaCrypto.asymmetric_verify(policy, der, text, signature) catch { e => fail broken("verify $name", "$e") }
@@ -168,6 +192,6 @@ priv fn check_files(dir: str) needs { balaur_awslc.Sys, std.sys.Fs, std.sys.Stdi
             let plain = balaur.UaCrypto.asymmetric_decrypt(policy, cipher) catch { e => fail broken("decrypt $name", "$e") }
             if plain != text { fail broken("decrypt $name", "another text") }
         }
+        say("signatures and secrets by openssl: ok")
     }
-    say("signatures and secrets by openssl: ok")
 }

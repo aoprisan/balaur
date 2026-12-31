@@ -36,6 +36,10 @@ vectors:
 crypto-vectors:
     python3 interop/crypto_vectors.py
 
+# Look for branches and addresses that depend on secrets in balaur_experimental_crypto (needs Valgrind, x86-64 Linux)
+check-timing:
+    interop/timing/run.sh
+
 # Run against real servers: all of them, or those named (asyncua, open62541, milo)
 interop *servers:
     interop/run.sh {{servers}}

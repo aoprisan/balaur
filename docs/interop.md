@@ -9,6 +9,8 @@ runs next to the others, and the restarts come last.
 | open62541 (C) | 1.5.11, commit `0efcedd79fde` | 2 to 5 | None, and all three with both modes | 2026-12-31 | passed |
 | Eclipse Milo (Java), `milo-server-examples` | 1.1.8 | 2 to 5 | None, `Basic256Sha256` with SignAndEncrypt | 2026-12-31 | passed |
 
+Phase 6 ran everything secured once more with `BALAUR_CRYPTO=experimental`, on the same day and with the same results.
+
 ## What phase 2 runs
 
 With 8192-byte buffers and a requested token lifetime of 2 s:

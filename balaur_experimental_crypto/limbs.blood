@@ -1,0 +1,257 @@
+/// Arithmetic on numbers of a fixed size, for RSA: little-endian 64-bit limbs in Montgomery form.
+///
+/// EXPERIMENTAL AND UNAUDITED. How long a function here takes, and which memory it touches, may depend
+/// on the lengths of its arguments, never on what is in them. `variable_inverse` is the only exception.
+/// `just check-timing` watches the compiled code for this.
+namespace balaur_experimental_crypto
+
+/// An odd modulus, with what multiplying modulo it needs. With k limbs, R is 2^(64k).
+priv struct Modulus {
+    m: Vec<u64>
+    /// -1 / m modulo 2^64.
+    inverse: u64
+    /// R^2 modulo m.
+    r2: Vec<u64>
+}
+
+/// `bytes` is big-endian, odd, and its first byte isn't zero.
+priv fn new_modulus(bytes: [u8]) -> Modulus {
+    let k = (bytes.len() + 7) / 8
+    let m = from_bytes(bytes, k)
+    // Newton's method: every step doubles the number of correct bits, from 3 to 96.
+    let x = m[0]
+    for _ in 0..5 { x = x.wrapping_mul(2u64.wrapping_sub(m[0].wrapping_mul(x))) }
+    let out = Modulus { m, inverse: 0u64.wrapping_sub(x), r2: zeros(k) }
+    // Doubling 1 as often as R^2 has bits.
+    out.r2[0] = 1
+    let t = zeros(k)
+    for _ in 0..128 * k { double(mut out.r2, out.m, mut t) }
+    std.mem.volatile_zero_slice(mut t)
+    out
+}
+
+priv fn wipe_modulus(mut m: Modulus) {
+    std.mem.volatile_zero_slice(mut m.m)
+    std.mem.volatile_zero_slice(mut m.r2)
+    m.inverse = 0
+}
+
+priv fn zeros(k: u64) -> Vec<u64> { Vec.filled(k, 0u64) }
+
+/// Big-endian bytes, at most 8 * k of them.
+priv fn from_bytes(bytes: [u8], k: u64) -> Vec<u64> {
+    let out = zeros(k)
+    let n = bytes.len()
+    for i in 0..n { out[i / 8] |= bytes[n - 1 - i].to_u64() << (8 * (i % 8)) }
+    out
+}
+
+/// The lowest `n` bytes, big-endian.
+priv fn to_bytes(x: [u64], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { out[n - 1 - i] = ((x[i / 8] >> (8 * (i % 8))) & 0xff).to_u8() }
+    out
+}
+
+/// a + b * c + carry, which always fits: low half first.
+@inline(always)
+priv fn multiply_add(a: u64, b: u64, c: u64, carry: u64) -> (u64, u64) {
+    let p = b.mul_wide(c)
+    let (lo, c1) = std.u64.carrying_add(p.lo, a, false)
+    let (lo, c2) = std.u64.carrying_add(lo, carry, false)
+    let (hi, _) = std.u64.carrying_add(p.hi, 0, c1)
+    let (hi, _) = std.u64.carrying_add(hi, 0, c2)
+    (lo, hi)
+}
+
+/// out = a - b, and whether it went below zero: 1 or 0.
+priv fn subtract(mut out: [u64], a: [u64], b: [u64]) -> u64 {
+    let borrow = false
+    for i in 0..out.len() {
+        let (d, next) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        out[i] = d
+        borrow = next
+    }
+    let (bit, _) = std.u64.carrying_add(0, 0, borrow)
+    bit
+}
+
+/// a += b, and what is carried out.
+priv fn add(mut a: [u64], b: [u64]) -> u64 {
+    let carry = false
+    for i in 0..a.len() {
+        let (s, next) = std.u64.carrying_add(a[i], b[i], carry)
+        a[i] = s
+        carry = next
+    }
+    let (bit, _) = std.u64.carrying_add(0, 0, carry)
+    bit
+}
+
+/// a = b if `bit` is 1, and a if it's 0.
+priv fn copy_if(bit: u64, mut a: [u64], b: [u64]) {
+    let mask = std.crypto.ct_mask_u64(bit)
+    for i in 0..a.len() { a[i] = std.crypto.ct_pick_u64(mask, b[i], a[i]) }
+}
+
+/// Takes `m` off once if `high`, the limb above `a`, isn't zero or if a >= m. `t` is scratch.
+priv fn reduce_once(high: u64, mut a: [u64], m: [u64], mut t: [u64]) {
+    let below = subtract(mut t, a, m)
+    copy_if(high | (below ^ 1), mut a, t)
+}
+
+/// a = 2a modulo m, for a < m.
+priv fn double(mut a: [u64], m: [u64], mut t: [u64]) {
+    let carry: u64 = 0
+    for i in 0..a.len() {
+        let next = a[i] >> 63
+        a[i] = (a[i] << 1) | carry
+        carry = next
+    }
+    reduce_once(carry, mut a, m, mut t)
+}
+
+/// a * b / R modulo m, below m if a * b < R * m.
+priv fn multiply(a: [u64], b: [u64], m: Modulus) -> Vec<u64> {
+    let k = m.m.len()
+    let t = zeros(k + 2)
+    for i in 0..k {
+        let carry: u64 = 0
+        let ai = a[i]
+        for j in 0..k {
+            let (lo, hi) = multiply_add(t[j], ai, b[j], carry)
+            t[j] = lo
+            carry = hi
+        }
+        let (s, c) = std.u64.carrying_add(t[k], carry, false)
+        let (top, _) = std.u64.carrying_add(0, 0, c)
+        let f = t[0].wrapping_mul(m.inverse)
+        let (_, carry) = multiply_add(t[0], f, m.m[0], 0)
+        for j in 1..k {
+            let (lo, hi) = multiply_add(t[j], f, m.m[j], carry)
+            t[j - 1] = lo
+            carry = hi
+        }
+        let (s, c) = std.u64.carrying_add(s, carry, false)
+        t[k - 1] = s
+        let (top, _) = std.u64.carrying_add(top, 0, c)
+        t[k] = top
+    }
+    let out = zeros(k)
+    for i in 0..k { out[i] = t[i] }
+    reduce_once(t[k], mut out, m.m, mut t[0..k])
+    std.mem.volatile_zero_slice(mut t)
+    out
+}
+
+/// Out of Montgomery form.
+priv fn leave(a: [u64], m: Modulus) -> Vec<u64> {
+    let one = zeros(m.m.len())
+    one[0] = 1
+    multiply(a, one, m)
+}
+
+/// base^exponent modulo m, in and out in Montgomery form. Four bits at a time, over all limbs of the
+/// exponent. Every power in the table is read every time.
+priv fn power(base: [u64], exponent: [u64], m: Modulus) -> Vec<u64> {
+    let k = m.m.len()
+    let table = zeros(16 * k)
+    defer std.mem.volatile_zero_slice(mut table)
+    let one = leave(m.r2, m)
+    for j in 0..k { table[j] = one[j] }
+    for i in 1u64..16 {
+        let next = multiply(table[(i - 1) * k..i * k], base, m)
+        for j in 0..k { table[i * k + j] = next[j] }
+        std.mem.volatile_zero_slice(mut next)
+    }
+    let acc = one
+    let factor = zeros(k)
+    let left = exponent.len() * 16
+    while left > 0 {
+        left -= 1
+        for _ in 0..4 {
+            let square = multiply(acc, acc, m)
+            replace(mut acc, move square)
+        }
+        let digit = (exponent[left / 16] >> (4 * (left % 16))) & 15
+        for i in 0u64..16 { copy_if(std.crypto.ct_is_zero_u64(digit ^ i), mut factor, table[i * k..(i + 1) * k]) }
+        let next = multiply(acc, factor, m)
+        replace(mut acc, move next)
+    }
+    std.mem.volatile_zero_slice(mut factor)
+    acc
+}
+
+/// a = b, and nothing stays in b.
+priv fn replace(mut a: [u64], move b: Vec<u64>) {
+    for i in 0..a.len() { a[i] = b[i] }
+    std.mem.volatile_zero_slice(mut b)
+}
+
+/// x modulo m in Montgomery form, for an x of twice as many limbs.
+priv fn enter_wide(x: [u64], m: Modulus) -> Vec<u64> {
+    let k = m.m.len()
+    // x = high * R + low. Each `multiply` by R^2 is a factor R.
+    let high = multiply(x[k..2 * k], m.r2, m)
+    let out = multiply(high, m.r2, m)
+    let low = multiply(x[0..k], m.r2, m)
+    let carry = add(mut out, low)
+    reduce_once(carry, mut out, m.m, mut high)
+    std.mem.volatile_zero_slice(mut high)
+    std.mem.volatile_zero_slice(mut low)
+    out
+}
+
+/// The whole product, of a.len() + b.len() limbs.
+priv fn product(a: [u64], b: [u64]) -> Vec<u64> {
+    let out = zeros(a.len() + b.len())
+    for i in 0..a.len() {
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let (lo, hi) = multiply_add(out[i + j], a[i], b[j], carry)
+            out[i + j] = lo
+            carry = hi
+        }
+        out[i + b.len()] = carry
+    }
+    out
+}
+
+/// 1 if a < b, or else 0.
+priv fn is_below(a: [u64], b: [u64]) -> u64 {
+    let t = zeros(a.len())
+    let out = subtract(mut t, a, b)
+    std.mem.volatile_zero_slice(mut t)
+    out
+}
+
+/// 1 if a == b, or else 0.
+priv fn is_same(a: [u64], b: [u64]) -> u64 {
+    let difference: u64 = 0
+    for i in 0..a.len() { difference |= a[i] ^ b[i] }
+    std.crypto.ct_is_zero_u64(difference)
+}
+
+/// 1 / x modulo n, or `.None` if there isn't one. Big-endian, as long as n. How long it takes depends on
+/// x: only for numbers that anybody may know.
+priv fn variable_inverse(x: [u8], n: [u8]) -> Option<Vec<u8>> {
+    let modulus = big(n)
+    let (a, b) = (modulus.clone(), big(x))
+    let (s, t) = (std.bigint.BigInt.zero(), std.bigint.BigInt.one())
+    while !b.is_zero() {
+        let (quotient, rest) = a.div_rem(b) ?? { return .None }
+        let next = s.sub(quotient.mul(t))
+        a = b
+        b = rest
+        s = t
+        t = next
+    }
+    if a != std.bigint.BigInt.one() { return .None }
+    if s.is_neg() { s = s.add(modulus) }
+    let digits = s.to_str_radix(16)
+    .Some(std.enc.hex_decode_vec("${"0".repeat(2 * n.len() - digits.len())}$digits") ?? { return .None })
+}
+
+priv fn big(x: [u8]) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(std.enc.hex_str(x), 16) ?? std.bigint.BigInt.zero()
+}

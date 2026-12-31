@@ -3,7 +3,7 @@
 OPC UA client library in Blood (blood-lang.org). `solomonar` is a separate SOAP library; don't mix
 them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
-override the original brief: `docs/phase0.md` to `docs/phase5.md`.
+override the original brief: `docs/phase0.md` to `docs/phase6.md`.
 
 ## Ground rules
 
@@ -27,9 +27,10 @@ override the original brief: `docs/phase0.md` to `docs/phase5.md`.
 | `balaur/` | the library: codec, transport, channel, session, client. No FFI, no C |
 | `balaur_certs/` | certificates: parse, check, write; `Folder`, the trust list. No FFI |
 | `balaur_awslc/` | `UaCrypto` layer over AWS-LC (needs `allow_ffi`) |
+| `balaur_experimental_crypto/` | `UaCrypto` in pure Blood. An unaudited experiment: never a default, a fallback or in an example. No FFI |
 | `codegen/` | generates `balaur/ua/` from the official schemas in `codegen/schemas/` |
 | `examples/` | browse, subscribe, secure |
-| `interop/` | `run.sh` builds and starts reference servers, `client/` is the program that runs against them |
+| `interop/` | `run.sh` builds and starts reference servers, `client/` is the program that runs against them; `timing/` looks for timing leaks |
 | `docs/phase0-probe/` | throwaway AWS-LC probe, its own workspace; not part of the build |
 
 Pure functions in the middle, I/O behind services, no host access chosen by the library.
@@ -60,6 +61,8 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - Never send a password unencrypted. Never lose subscription data silently: each way to lose it has a notice (`docs/phase4.md`).
 - Security failures on receive all give the same error and close the channel; verify the signature
   before looking at the padding.
+- In `balaur_experimental_crypto` nothing may branch on a secret or use one as an index. Blood's overflow check on
+  `+`, `-` and `*` is a branch too. Run `just check-timing` after a change, and compare with AWS-LC in `interop/client`.
 - Unknown certificates are rejected by default.
 - Closures that capture can't be stored: notifications are pull-based, not callbacks.
 
@@ -70,4 +73,4 @@ JSON/XML encoding, ECC policies, Basic128Rsa15, Basic256. Leave room, but don't 
 
 ## Commands
 
-`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just crypto-vectors`, `just check-bindings`, `just interop`; `just all` is the finish gate.
+`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just crypto-vectors`, `just check-bindings`, `just check-timing`, `just interop`; `just all` is the finish gate.

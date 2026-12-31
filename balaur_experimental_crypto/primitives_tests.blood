@@ -1,0 +1,101 @@
+/// The arithmetic and AES by themselves.
+namespace balaur_experimental_crypto
+
+priv fn t_hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+priv fn t_big(x: [u64]) -> std.bigint.BigInt { big(to_bytes(x, 8 * x.len())) }
+
+/// Limbs that are often all zeros or all ones, where carries go wrong.
+priv fn t_limb(mut t: std.Tape) -> u64 {
+    match t.uint_span(0, 3) { 0 => 0, 1 => std.u64.MAX, _ => t.draw<u64>() }
+}
+
+test "Montgomery arithmetic agrees with std.bigint" {
+    verify.property(seed: 61, trials: 150) { mut t =>
+        let k = t.uint_span(1, 6)
+        let (m, a, b, e): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [t_limb(mut t)])
+        for _ in 0..k { m.push(t_limb(mut t)); a.push(t_limb(mut t)); b.push(t_limb(mut t)) }
+        m[0] |= 1
+        m[k - 1] |= 1 << 63
+        let modulus = new_modulus(to_bytes(m, 8 * k))
+        let n = t_big(m)
+        let r = std.bigint.BigInt.one().shl(64 * k)
+        // `b` below m, `a` anything below R.
+        let scratch = zeros(k)
+        reduce_once(0, mut b, m, mut scratch)
+        assert t_big(modulus.r2) == r.mul(r).rem(n)?
+        let c = multiply(a, b, modulus)
+        assert t_big(c).mul(r).rem(n)? == t_big(a).mul(t_big(b)).rem(n)? && is_below(c, m) == 1
+        assert t_big(product(a, b)) == t_big(a).mul(t_big(b))
+        let wide = a.clone()
+        for x in b { wide.push(x) }
+        assert t_big(leave(enter_wide(wide, modulus), modulus)) == t_big(wide).rem(n)?
+        let inside = multiply(b, modulus.r2, modulus)
+        let want = std.bigint.BigInt.one()
+        let square = t_big(b)
+        for i in 0u64..64 {
+            if (e[0] >> i) & 1 == 1 { want = want.mul(square).rem(n)? }
+            square = square.mul(square).rem(n)?
+        }
+        t_big(leave(power(inside, e, modulus), modulus)) == want
+    }
+}
+
+test "the public inverse is one, or isn't there" {
+    let n = t_hex("0100000000000000000000000000000f") // 3 * 5 * ...
+    let modulus = big(n)
+    for x in ["02", "010001", "ffffffffffffffff", "00", "0100000000000000000000000000000e"] {
+        let value = t_hex("${"0".repeat(32 - x.len())}$x")
+        match variable_inverse(value, n) {
+            .Some(i) => { assert i.len() == n.len() && big(i).mul(big(value)).rem(modulus)? == std.bigint.BigInt.one() }
+            .None => { assert x == "00" }
+        }
+    }
+    assert variable_inverse(t_hex("06"), t_hex("0f")) == .None
+}
+
+/// The S-box by its definition: inversion in GF(2^8), then the affine map.
+priv fn t_sbox(x: u8) -> u8 {
+    let inverse: u8 = 0
+    for y in 0u64..256 {
+        let (a, b, product) = (x.to_u32(), y.to_u32(), 0u32)
+        while b > 0 {
+            if b & 1 == 1 { product ^= a }
+            a = a << 1
+            if a > 255 { a ^= 0x11b }
+            b = b >> 1
+        }
+        if product == 1 { inverse = y.to_u8() }
+    }
+    let out: u8 = 0x63
+    for i in 0u8..5 { out ^= inverse.rotate_left(i) }
+    out
+}
+
+test "the S-box circuit is the S-box for every byte, both ways" {
+    for start in 0u64..16 {
+        let block: [u8; 16] = [0; 16]
+        for i in 0u64..16 { block[i] = (16 * start + i).to_u8() }
+        let p: [simd<u8, 16>; 8] = [std.simd.u8x16.load(block, 0); 8]
+        flip(mut p)
+        substitute(mut p)
+        let back = p
+        flip(mut p)
+        substitute_back(mut back)
+        flip(mut back)
+        for i in 0u64..16 {
+            assert std.simd.u8x16.lane(p[3], i) == t_sbox(block[i])
+            assert std.simd.u8x16.lane(back[5], i) == block[i]
+        }
+    }
+}
+
+test "AES gives what FIPS 197 says" {
+    let plain = t_hex("00112233445566778899aabbccddeeff")
+    let zero: Vec<u8> = Vec.filled(16, 0)
+    for (key, cipher) in [("000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a"),
+        ("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "8ea2b7ca516745bfeafc49904b496089")] {
+        assert cbc_blocks(true, t_hex(key), zero, plain) == t_hex(cipher)
+        assert cbc_blocks(false, t_hex(key), zero, t_hex(cipher)) == plain
+    }
+}

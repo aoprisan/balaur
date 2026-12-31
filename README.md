@@ -7,11 +7,11 @@ In Romanian folklore a balaur is a many-headed dragon, ridden by those who learn
 > **Not for production or critical infrastructure.** Blood is pre-alpha. This library and the
 > crypto bindings it uses are unaudited.
 
-**Status: phase 5 finished.** It opens a session, unsecured or signed and encrypted, browses, reads, writes,
+**Status: all planned phases finished.** It opens a session, unsecured or signed and encrypted, browses, reads, writes,
 subscribes, and reconnects. Unknown servers are refused until somebody trusts them. See
 [docs/PLAN.md](docs/PLAN.md) for the plan, and [phase0](docs/phase0.md), [phase1](docs/phase1.md),
-[phase2](docs/phase2.md), [phase3](docs/phase3.md), [phase4](docs/phase4.md)
-and [phase5](docs/phase5.md) for what was found on the way.
+[phase2](docs/phase2.md), [phase3](docs/phase3.md), [phase4](docs/phase4.md),
+[phase5](docs/phase5.md) and [phase6](docs/phase6.md) for what was found on the way.
 
 ## Try it
 
@@ -46,6 +46,9 @@ says that the server isn't trusted; [phase5](docs/phase5.md) tells what to do th
 
 What exactly was tested: [docs/interop.md](docs/interop.md).
 
+The cryptography is AWS-LC's. `balaur_experimental_crypto` does the same in pure Blood, as an
+experiment only: **don't use it for anything real**. See [phase6](docs/phase6.md).
+
 ## Development
 
 Needs Blood 0.0.28 (pinned in `workspace.blood`), Clang 16+ and [just](https://just.systems).
@@ -53,6 +56,7 @@ Needs Blood 0.0.28 (pinned in `workspace.blood`), Clang 16+ and [just](https://j
 ```sh
 just all    # check, test, lint, and compare the generated files
 just check-bindings   # only the C declarations, against the AWS-LC headers
+just check-timing   # the experimental cryptography under Valgrind
 just gen    # regenerate balaur/ua/ from the official schemas
 just interop asyncua   # run against a real server; without a name, against all three
 ```

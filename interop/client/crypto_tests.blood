@@ -1,0 +1,106 @@
+/// `balaur_experimental_crypto` against AWS-LC, with new keys and random data. No server needed.
+namespace interop_client
+
+priv const POLICIES: [balaur.SecurityPolicy; 3] = [.Basic256Sha256, .Aes128Sha256RsaOaep, .Aes256Sha256RsaPss]
+
+/// A new key with a certificate, and both layers' identities with it.
+priv fn identities(bits: u32) -> (balaur_experimental_crypto.Identity, balaur_awslc.Identity) needs { balaur_awslc.Sys, std.sys.Clock } fails { balaur.CryptoError } {
+    let app = balaur_certs.Application {
+        name: "test", organization: "Balaur", uri: "urn:h:balaur", dns_names: ["h"], addresses: [],
+    }
+    let other = balaur_awslc.PrivateKey.generate(bits) catch { _ => fail .Failed }
+    let pem = other.to_pem()
+    let theirs = balaur_awslc.Identity.self_signed(app, move other, 30) catch { _ => fail .Failed }
+    let mine = balaur_experimental_crypto.PrivateKey.parse(std.bytes.of_str(pem)) catch { _ => fail .Failed }
+    let ours = balaur_experimental_crypto.Identity.new(theirs.certificate(), move mine) catch { _ => fail .Failed };
+    (move ours, move theirs)
+}
+
+/// Data, encrypted and signed.
+priv struct Written {
+    policy: balaur.SecurityPolicy
+    plain: Vec<u8>
+    cipher: Vec<u8>
+    signature: Vec<u8>
+}
+
+priv fn write_all(items: Vec<(balaur.SecurityPolicy, Vec<u8>)>) -> Vec<Written> needs { balaur.UaCrypto } fails { balaur.CryptoError } {
+    let certificate = balaur.UaCrypto.certificate()?
+    let out: Vec<Written> = []
+    for (policy, plain) in items {
+        let cipher = balaur.UaCrypto.asymmetric_encrypt(policy, certificate, plain)?
+        let signature = balaur.UaCrypto.asymmetric_sign(policy, plain)?
+        out.push(Written { policy, plain: plain.clone(), cipher, signature })
+    }
+    out
+}
+
+/// Also that a changed bit is refused.
+priv fn read_all(items: Vec<Written>) needs { balaur.UaCrypto } fails { balaur.CryptoError } {
+    let certificate = balaur.UaCrypto.certificate()?
+    for w in items {
+        assert balaur.UaCrypto.asymmetric_decrypt(w.policy, w.cipher)? == w.plain
+        balaur.UaCrypto.asymmetric_verify(w.policy, certificate, w.plain, w.signature)?
+        let bad = w.cipher.clone()
+        bad[w.plain.len() % bad.len()] ^= 1
+        assert (try balaur.UaCrypto.asymmetric_decrypt(w.policy, bad)) == .Err(.Failed)
+        assert (try balaur.UaCrypto.asymmetric_verify(w.policy, certificate, bad, w.signature)) == .Err(.Failed)
+    }
+}
+
+/// What one layer writes the other one reads, both ways.
+priv fn compare(bits: u32, trials: u64) needs { balaur_awslc.Sys, std.sys.Clock, std.sys.Random } fails { balaur.CryptoError } {
+    let (ours, theirs) = identities(bits)?
+    let items: Vec<(balaur.SecurityPolicy, Vec<u8>)> = []
+    provide { balaur_experimental_crypto.Pure(ours) } {
+        for i in 0..3 * trials {
+            let n = balaur.UaCrypto.random(2)?
+            items.push((POLICIES[i % 3], balaur.UaCrypto.random(1 + (n[0].to_u64() + 256 * n[1].to_u64()) % 700)?))
+        }
+        let a = write_all(items)?
+        let b = provide { balaur_awslc.AwsLc(theirs) } {
+            read_all(a)?
+            write_all(items)?
+        }
+        read_all(b)?
+        for i in 0..a.len() {
+            // PKCS#1 v1.5 has nothing random in it, OAEP and PSS do.
+            assert (a[i].signature == b[i].signature) == (a[i].policy != .Aes256Sha256RsaPss)
+            assert a[i].cipher.len() == b[i].cipher.len() && a[i].cipher != b[i].cipher
+        }
+    }
+}
+
+test "RSA agrees with AWS-LC, 2048 bits" {
+    provide { balaur_awslc.Sys, std.sys.Clock.Live, std.sys.Random.Live } { compare(2048, 3)? }
+}
+
+test "RSA agrees with AWS-LC, 3072 bits" {
+    provide { balaur_awslc.Sys, std.sys.Clock.Live, std.sys.Random.Live } { compare(3072, 1)? }
+}
+
+test "RSA agrees with AWS-LC, 4096 bits" {
+    provide { balaur_awslc.Sys, std.sys.Clock.Live, std.sys.Random.Live } { compare(4096, 1)? }
+}
+
+test "AES-CBC agrees with AWS-LC" {
+    provide { balaur_awslc.Sys, std.sys.Clock.Live, std.sys.Random.Live } {
+        let (ours, theirs) = identities(2048)?
+        let made: Vec<(balaur.SecurityPolicy, [Vec<u8>; 4])> = []
+        provide { balaur_experimental_crypto.Pure(ours) } {
+            for i in 0u64..90 {
+                let policy = POLICIES[i % 3]
+                let key = balaur.UaCrypto.random(if policy == .Aes128Sha256RsaOaep { 16 } else { 32 })?
+                let iv = balaur.UaCrypto.random(16)?
+                // Every number of blocks around the eight that are done side by side.
+                let plain = balaur.UaCrypto.random(16 * (i % 30 + 1))?
+                let cipher = balaur.UaCrypto.symmetric_encrypt(policy, key, iv, plain)?
+                assert balaur.UaCrypto.symmetric_decrypt(policy, key, iv, cipher)? == plain
+                made.push((policy, [key, iv, plain, cipher]))
+            }
+        }
+        provide { balaur_awslc.AwsLc(theirs) } {
+            for (policy, x) in made { assert balaur.UaCrypto.symmetric_encrypt(policy, x[0], x[1], x[2])? == x[3] }
+        }
+    }
+}

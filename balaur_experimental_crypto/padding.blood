@@ -1,0 +1,115 @@
+/// The encodings around RSA (RFC 8017): OAEP, PSS and PKCS#1 v1.5.
+///
+/// EXPERIMENTAL AND UNAUDITED.
+namespace balaur_experimental_crypto
+
+/// SHA-1 or SHA-256, for OAEP and its MGF1.
+priv fn digest(sha256: bool, data: [u8]) -> Vec<u8> {
+    if sha256 { std.crypto.sha256(data).to_vec() } else { std.crypto.sha1(data).to_vec() }
+}
+
+priv fn digest_len(sha256: bool) -> u64 { if sha256 { 32 } else { 20 } }
+
+/// Bytes that OAEP adds.
+priv fn oaep_overhead(sha256: bool) -> u64 { 2 * digest_len(sha256) + 2 }
+
+/// data ^= MGF1(seed).
+priv fn mask(sha256: bool, seed: [u8], mut data: [u8]) {
+    let h = digest_len(sha256)
+    let input = seed.to_vec()
+    for _ in 0..4 { input.push(0) }
+    let n = data.len()
+    let i: u64 = 0
+    while i * h < n {
+        // At most 512 / 20 rounds, so the counter fits in one byte.
+        input[seed.len() + 3] = i.to_u8()
+        let block = digest(sha256, input)
+        for j in 0..std.num.min<u64>(h, n - i * h) { data[i * h + j] ^= block[j] }
+        std.mem.volatile_zero(mut block)
+        i += 1
+    }
+    std.mem.volatile_zero(mut input)
+}
+
+/// EME-OAEP with an empty label. `message` has at most size - oaep_overhead bytes, and `seed` as many as
+/// the hash.
+priv fn oaep_pad(sha256: bool, size: u64, message: [u8], seed: [u8]) -> Vec<u8> {
+    let h = digest_len(sha256)
+    let db: Vec<u8> = Vec.filled(size - h - 1, 0)
+    let label = digest(sha256, [])
+    for i in 0..h { db[i] = label[i] }
+    let start = db.len() - message.len()
+    db[start - 1] = 1
+    for i in 0..message.len() { db[start + i] = message[i] }
+    mask(sha256, seed, mut db)
+    let hidden = seed.to_vec()
+    mask(sha256, db, mut hidden)
+    let out: Vec<u8> = Vec.filled(size, 0)
+    for i in 0..h { out[1 + i] = hidden[i] }
+    for i in 0..db.len() { out[1 + h + i] = db[i] }
+    std.mem.volatile_zero(mut db)
+    out
+}
+
+/// Takes the masks off `block`, and says whether it's well-formed (1 or 0) and where the message starts.
+///
+/// Nothing in here branches on what it finds, not even to check a sum for overflow: which of the checks failed is what Manger's attack needs
+/// (CRYPTO 2001). `block` has at least oaep_overhead bytes.
+priv fn oaep_open(sha256: bool, mut block: [u8]) -> (u64, u64) {
+    let h = digest_len(sha256)
+    let n = block.len()
+    let seed = block[1..1 + h].to_vec()
+    let db = block[1 + h..n].to_vec()
+    mask(sha256, db, mut seed)
+    mask(sha256, seed, mut db)
+    std.mem.volatile_zero(mut seed)
+    let label = digest(sha256, [])
+    let wrong = block[0].to_u64()
+    for i in 0..h { wrong |= (db[i] ^ label[i]).to_u64() }
+    let found: u64 = 0
+    let start: u64 = 0
+    for i in h..db.len() {
+        let one = std.crypto.ct_is_zero_u64((db[i] ^ 1).to_u64())
+        let zero = std.crypto.ct_is_zero_u64(db[i].to_u64())
+        start = std.crypto.ct_select_u64(one & (found ^ 1), h + i + 2, start)
+        found |= one
+        wrong |= (found | zero) ^ 1
+    }
+    wrong |= found ^ 1
+    for i in 0..db.len() { block[1 + h + i] = db[i] }
+    std.mem.volatile_zero(mut db)
+    (std.crypto.ct_is_zero_u64(wrong), start)
+}
+
+/// DER in front of a SHA-256 digest (RFC 8017, 9.2).
+priv const DIGEST_INFO: [u8; 19] = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+]
+
+/// EMSA-PKCS1-v1_5 with SHA-256.
+priv fn pkcs1_pad(size: u64, hash: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(size, 0xff)
+    out[0] = 0
+    out[1] = 1
+    out[size - 52] = 0
+    for i in 0u64..19 { out[size - 51 + i] = DIGEST_INFO[i] }
+    for i in 0u64..32 { out[size - 32 + i] = hash[i] }
+    out
+}
+
+/// EMSA-PSS with SHA-256, for keys whose size in bits is a multiple of 8. `salt` has 32 bytes.
+priv fn pss_pad(size: u64, hash: [u8; 32], salt: [u8]) -> Vec<u8> {
+    let input: Vec<u8> = Vec.filled(8, 0)
+    input.append_copy(hash.to_vec())
+    input.append_copy(salt.to_vec())
+    let h = std.crypto.sha256(input)
+    let out: Vec<u8> = Vec.filled(size - 33, 0)
+    let start = out.len() - 32
+    out[start - 1] = 1
+    for i in 0u64..32 { out[start + i] = salt[i] }
+    mask(true, h, mut out)
+    out[0] &= 0x7f
+    out.append_copy(h.to_vec())
+    out.push(0xbc)
+    out
+}

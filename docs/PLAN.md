@@ -81,11 +81,9 @@ phase 5.
 
 Findings: `docs/phase5.md`. Milo accepted the transfer; asyncua and open62541 did not.
 
-## Phase 6 (optional): pure-Blood crypto. Not built
+## Phase 6 (optional): pure-Blood crypto, an experiment
 
-Decided on 2026-12-31: a C library makes more sense, and `balaur_awslc` already uses one, AWS-LC. A
-pure-Blood layer would need its own constant-time RSA, with blinding, and its own AES-CBC: `std` offers AES only as GCM, and the
-constant-time RSA in `tls` is private to it (`docs/phase0.md`, section 4). That would be new, unaudited code for what
-AWS-LC already does. Worth another look if `std` or `tls` makes those parts public.
+- [x] Separate experimental package, `balaur_experimental_crypto`; never a default or a fallback
+- [x] Blinding and constant-time arithmetic; differential tests against the AWS-LC layer
 
-`UaCrypto` stays a service, so another layer can still be added without changing the library.
+AWS-LC stays the one to use. Results and limits: `docs/phase6.md`. Nothing was proposed upstream.

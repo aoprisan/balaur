@@ -102,12 +102,12 @@ pub fn main() -> u8 {
             if args.len() == 3 {
                 // Unsecured, so without any cryptography or trust.
                 provide { balaur.UaCrypto.Unsupported, balaur.Trust.Nobody } { run(args[0], args[1], args[2])? }
-            } else if args.len() == 4 {
+            } else if args.len() == 4 || args.len() == 5 && args[4] == "experimental" {
                 run_secured(args)?
             } else {
                 std.sys.Stdio.eprintln("usage: interop_client URL channel SECONDS | session PATH | restart PATH")
-                std.sys.Stdio.eprintln("       interop_client URL secure PATH DIR | secure-restart PATH DIR")
-                std.sys.Stdio.eprintln("       interop_client openssl make|check BITS DIR")
+                std.sys.Stdio.eprintln("       interop_client URL secure PATH DIR | secure-restart PATH DIR [experimental]")
+                std.sys.Stdio.eprintln("       interop_client openssl make|check BITS DIR [experimental]")
                 return 2
             }
             0

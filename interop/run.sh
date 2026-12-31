@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the reference servers into out/interop (once), starts them on this machine, and runs
 # interop/client against each, also while the server restarts. Usage: interop/run.sh [asyncua] [open62541] [milo]
+# BALAUR_CRYPTO=experimental uses balaur_experimental_crypto instead of AWS-LC, to try it out.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,6 +12,9 @@ work=$PWD/out/interop
 mkdir -p "$work"
 servers=("$@")
 [ ${#servers[@]} -gt 0 ] || servers=(asyncua open62541 milo)
+
+layer=()
+[ "${BALAUR_CRYPTO:-}" != experimental ] || layer=(experimental)
 
 pids=()
 stop() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
@@ -86,7 +90,7 @@ against_openssl() { # bits
     local dir=$work/openssl-$1 pss=(-sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32 -sigopt rsa_mgf1_md:sha256)
     rm -rf "$dir"
     mkdir -p "$dir"
-    "$work/client" openssl make "$1" "$dir"
+    "$work/client" openssl make "$1" "$dir" "${layer[@]}"
     openssl pkey -in "$dir/own.key" -check -noout > /dev/null
     openssl verify -x509_strict -check_ss_sig -CAfile "$dir/own.pem" "$dir/own.pem" > /dev/null
     openssl x509 -in "$dir/own.pem" -noout -checkend 0 > /dev/null
@@ -103,7 +107,7 @@ against_openssl() { # bits
         openssl pkeyutl -decrypt -inkey "$dir/own.key" "${oaep[@]}" -in "$dir/$h.oaep" | cmp - "$dir/text"
         openssl pkeyutl -encrypt -pubin -inkey "$dir/public.pem" "${oaep[@]}" -in "$dir/text" -out "$dir/openssl-$h.oaep"
     done
-    "$work/client" openssl check "$1" "$dir"
+    "$work/client" openssl check "$1" "$dir" "${layer[@]}"
     echo "  openssl accepts the key, the certificate, the signatures and the secrets of $1 bits"
 }
 
@@ -163,13 +167,13 @@ exercise() { # name
     timeout 100 "$work/client" "$url" channel "$seconds" > "$work/$1-channel.txt" 2>&1 &
     local channel=$! result=0
     timeout 100 "$work/client" "$url" session "$level" > "$work/$1-session.txt" 2>&1 || result=1
-    timeout 200 "$work/client" "$url" secure "$level" "$work/$1-client" > "$work/$1-secure.txt" 2>&1 || result=1
+    timeout 200 "$work/client" "$url" secure "$level" "$work/$1-client" "${layer[@]}" > "$work/$1-secure.txt" 2>&1 || result=1
     wait "$channel" || result=1
     # The others have reasons to refuse it, see docs/phase5.md.
     if [ "$1" = milo ] && ! grep -q "TransferSubscriptions: accepted" "$work/$1-secure.txt"; then result=1; fi
     cat "$work/$1-channel.txt" "$work/$1-session.txt" "$work/$1-secure.txt"
     restart "$1" restart "$level" || result=1
-    restart "$1" secure-restart "$level" "$work/$1-client" || result=1
+    restart "$1" secure-restart "$level" "$work/$1-client" "${layer[@]}" || result=1
     return $result
 }
 

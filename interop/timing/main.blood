@@ -1,0 +1,136 @@
+/// Runs the parts of balaur_experimental_crypto that see secrets, with the secrets marked as undefined.
+/// Valgrind then reports every branch and every address that depends on them. `run.sh` puts this file into
+/// a copy of the package, so that it can call what is private.
+namespace balaur_experimental_crypto
+
+extern service Mark {
+    fn hide(mut x: [u8]) = "balaur_ct_hide"
+    fn hide64(mut x: [u64]) = "balaur_ct_hide64"
+    fn show(mut x: [u8]) = "balaur_ct_show"
+    fn show64(mut x: [u64]) = "balaur_ct_show64"
+    /// For a result that is meant to be seen.
+    fn show_word(x: u64) -> u64 = "balaur_ct_show_word"
+    fn watched() -> u32 = "balaur_ct_watched"
+}
+
+priv struct Wrong { what: str }
+
+priv fn expect(good: bool, what: str) fails { Wrong } { if !good { fail Wrong { what: what.clone() } } }
+
+priv fn some_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push((i * 37 + 11).to_u8()) }
+    out
+}
+
+/// Both must be reported, or the check checks nothing.
+priv fn control(address: bool) -> u64 needs { Mark, std.sys.Stdio } {
+    let secret = some_bytes(16)
+    Mark.hide(mut secret)
+    if address {
+        let table = some_bytes(256)
+        return Mark.show_word(table[(secret[3].to_u64() & 255).black_box()].to_u64())
+    }
+    if secret[3] == 122 { std.sys.Stdio.eprintln("leaked") }
+    0
+}
+
+priv fn check_aes() needs { Mark } fails { Wrong } {
+    for key_len in [16u64, 32] {
+        let (key, iv, plain) = (some_bytes(key_len), some_bytes(16), some_bytes(16 * 19))
+        let want = cbc_blocks(true, key, iv, plain)
+        Mark.hide(mut key)
+        Mark.hide(mut iv)
+        let hidden = plain.clone()
+        Mark.hide(mut hidden)
+        let cipher = cbc_blocks(true, key, iv, hidden)
+        let back = cbc_blocks(false, key, iv, cipher)
+        Mark.show(mut cipher)
+        Mark.show(mut back)
+        expect(cipher == want && back == plain, "AES")?
+    }
+}
+
+priv fn check_oaep() needs { Mark } fails { Wrong } {
+    for sha256 in [false, true] {
+        let text = some_bytes(50)
+        let good = oaep_pad(sha256, 256, text, some_bytes(digest_len(sha256)))
+        // Whole, with a wrong first byte, with a damaged seed, and with damaged data.
+        for at in [256u64, 0, 5, 100] {
+            let block = good.clone()
+            if at < 256 { block[at] ^= 1 }
+            Mark.hide(mut block)
+            let (ok, start) = oaep_open(sha256, mut block)
+            Mark.show(mut block)
+            let (ok, start) = (Mark.show_word(ok), Mark.show_word(start))
+            expect((ok == 1) == (at == 256), "OAEP")?
+            if ok == 1 { expect(block[start..256].to_vec() == text, "OAEP, text")? }
+        }
+        let seed = some_bytes(digest_len(sha256))
+        Mark.hide(mut seed)
+        let hidden = text.clone()
+        Mark.hide(mut hidden)
+        let block = oaep_pad(sha256, 256, hidden, seed)
+        Mark.show(mut block)
+        expect(block == good, "OAEP, padding")?
+    }
+}
+
+priv fn check_rsa(der: [u8]) needs { Mark, std.sys.Random } fails { Wrong, balaur.CryptoError, tls.BadDer } {
+    let parts = key_parts(der)?
+    let plain_key = new_key(parts)
+    let block = some_bytes(parts[0].len())
+    let secret = parts.clone()
+    for i in 2..secret.len() { Mark.hide(mut secret[i]) }
+    let key = new_key(secret)
+
+    let hidden = block.clone()
+    Mark.hide(mut hidden)
+    let public = new_public(parts[0], parts[1])?
+    let cipher = public_power(public, hidden)
+    Mark.show(mut cipher)
+    expect(cipher == public_power(public, block), "public")?
+
+    let (r, s) = (random_below(plain_key)?, random_below(plain_key)?)
+    Mark.hide64(mut r)
+    Mark.hide64(mut s)
+    let masked = to_bytes(blinding_mask(key, r, s), key.size)
+    // r * s may be seen, that is what s is for.
+    Mark.show(mut masked)
+    let inverse = variable_inverse(masked, key.modulus) ?? { fail Wrong { what: "inverse" } }
+    let blinding = new_blinding_from(key, r, s, inverse)
+
+    let x = from_bytes(cipher, key.n.m.len())
+    Mark.hide64(mut x)
+    let (good, out) = blinded_power(key, x, blinding)
+    Mark.show(mut out)
+    expect(Mark.show_word(good) == 1 && out == block, "private")?
+}
+
+priv fn run(args: [str]) needs { Mark, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Wrong, balaur.CryptoError, tls.BadDer } {
+    let what = if args.len() > 0 { args[0].clone() } else { "" }
+    match what {
+        "branch" => { control(false); () }
+        "address" => { control(true); () }
+        "aes" => check_aes()?
+        "oaep" => check_oaep()?
+        "rsa" => {
+            let der = std.sys.Fs.read(args[1]) catch { _ => fail Wrong { what: "key file" } }
+            check_rsa(der)?
+        }
+        _ => fail Wrong { what: "arguments" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Mark } {
+        try {
+            run(std.os.args())?
+            std.sys.Stdio.eprintln(if Mark.watched() != 0 { "done, watched" } else { "done, NOT watched" })
+            0
+        } catch {
+            Wrong { what } => { std.sys.Stdio.eprintln("WRONG RESULT: $what"); 3 }
+            _ => { std.sys.Stdio.eprintln("FAILED"); 3 }
+        }
+    }
+}

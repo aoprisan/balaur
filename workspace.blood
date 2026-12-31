@@ -1,4 +1,4 @@
 Workspace {
-    members: ["balaur", "balaur_awslc", "balaur_certs", "codegen", "examples", "interop/client"]
+    members: ["balaur", "balaur_awslc", "balaur_certs", "balaur_experimental_crypto", "codegen", "examples", "interop/client"]
     toolchain: "0.0.28"
 }

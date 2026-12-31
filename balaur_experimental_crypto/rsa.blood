@@ -1,0 +1,161 @@
+/// RSA itself, without padding.
+///
+/// EXPERIMENTAL AND UNAUDITED.
+namespace balaur_experimental_crypto
+
+/// A server's key, or our own public half.
+priv struct PublicKey {
+    size: u64
+    n: Modulus
+    e: Vec<u64>
+}
+
+/// The policies' limits: 2048 to 4096 bits, in whole bytes. `tls` adds that n is odd, and e odd and between
+/// 65537 and 2^33.
+priv fn new_public(modulus: [u8], exponent: [u8]) -> PublicKey fails { balaur.CryptoError } {
+    let size = modulus.len()
+    if size < 256 || size > 512 || modulus[0] < 0x80 || !tls.rsa_key_ok(modulus, exponent) { fail .Failed }
+    PublicKey { size, n: new_modulus(modulus), e: from_bytes(exponent, 1) }
+}
+
+/// block^e. `block` may be secret; it's as long as the key, and below n.
+priv fn public_power(key: PublicKey, block: [u8]) -> Vec<u8> {
+    let x = from_bytes(block, key.n.m.len())
+    let inside = multiply(x, key.n.r2, key.n)
+    let y = power(inside, key.e, key.n)
+    replace(mut x, leave(y, key.n))
+    let out = to_bytes(x, key.size)
+    std.mem.volatile_zero_slice(mut x)
+    std.mem.volatile_zero_slice(mut inside)
+    std.mem.volatile_zero_slice(mut y)
+    out
+}
+
+/// r^e and 1 / r for a random r, both modulo n and in Montgomery form. Used once.
+priv struct Blinding {
+    hide: Vec<u64>
+    show: Vec<u64>
+}
+
+priv fn wipe_blinding(mut b: Blinding) {
+    std.mem.volatile_zero_slice(mut b.hide)
+    std.mem.volatile_zero_slice(mut b.show)
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { balaur.CryptoError } {
+    let out = std.sys.Random.bytes(n) catch { _ => fail .Failed }
+    if out.len() != n { fail .Failed }
+    out
+}
+
+/// A random number below n, in as many limbs.
+priv fn random_below(key: PrivateKey) -> Vec<u64> needs { std.sys.Random } fails { balaur.CryptoError } {
+    // The highest bit of n is set, so each attempt succeeds with at least one half.
+    for _ in 0..128 {
+        let bytes = random_bytes(key.size)?
+        let x = from_bytes(bytes, key.n.m.len())
+        std.mem.volatile_zero(mut bytes)
+        if is_below(x, key.n.m) == 1 { return x }
+    }
+    fail .Failed
+}
+
+/// The inverse isn't computed in constant time, so it works on r * s, which says nothing about r as long
+/// as s is random and secret too: 1 / r = s / (r * s).
+priv fn new_blinding(key: PrivateKey) -> Blinding needs { std.sys.Random } fails { balaur.CryptoError } {
+    let r = random_below(key)?
+    defer std.mem.volatile_zero_slice(mut r)
+    let s = random_below(key)?
+    defer std.mem.volatile_zero_slice(mut s)
+    let masked = to_bytes(blinding_mask(key, r, s), key.size)
+    let inverse = variable_inverse(masked, key.modulus) ?? { fail .Failed }
+    new_blinding_from(key, r, s, inverse)
+}
+
+/// r * s / R.
+priv fn blinding_mask(key: PrivateKey, r: [u64], s: [u64]) -> Vec<u64> { multiply(r, s, key.n) }
+
+/// `inverse` is R / (r * s).
+priv fn new_blinding_from(key: PrivateKey, r: [u64], s: [u64], inverse: [u8]) -> Blinding {
+    // s * inverse / R is 1 / r. Then into Montgomery form, like `hide`.
+    let half = multiply(s, from_bytes(inverse, key.n.m.len()), key.n)
+    let show = multiply(half, key.n.r2, key.n)
+    let inside = multiply(r, key.n.r2, key.n)
+    let hide = power(inside, key.e, key.n)
+    std.mem.volatile_zero_slice(mut half)
+    std.mem.volatile_zero_slice(mut inside)
+    Blinding { hide, show }
+}
+
+/// block^d for a block as long as the key.
+priv fn private_power(key: PrivateKey, block: [u8]) -> Vec<u8> needs { std.sys.Random } fails { balaur.CryptoError } {
+    if key.size == 0 || block.len() != key.size { fail .Failed }
+    let x = from_bytes(block, key.n.m.len())
+    defer std.mem.volatile_zero_slice(mut x)
+    if is_below(x, key.n.m) == 0 { fail .Failed }
+    let blinding = new_blinding(key)?
+    defer wipe_blinding(mut blinding)
+    let (good, out) = blinded_power(key, x, blinding)
+    if good == 1 { return out }
+    std.mem.volatile_zero_slice(mut out)
+    fail .Failed
+}
+
+/// x^d by way of the two primes, and 1 if that is right. One wrong result would give the primes away
+/// (Boneh, DeMillo and Lipton, 1997), so it mustn't leave this package.
+priv fn blinded_power(key: PrivateKey, x: [u64], blinding: Blinding) -> (u64, Vec<u8>) {
+    let half = key.p.m.len()
+    // x is a plain number and `hide` in Montgomery form, so this is one too.
+    let hidden = multiply(x, blinding.hide, key.n)
+    defer std.mem.volatile_zero_slice(mut hidden)
+    let wide = zeros(2 * half)
+    defer std.mem.volatile_zero_slice(mut wide)
+    for i in 0..hidden.len() { wide[i] = hidden[i] }
+
+    let in_p = enter_wide(wide, key.p)
+    defer std.mem.volatile_zero_slice(mut in_p)
+    let in_q = enter_wide(wide, key.q)
+    defer std.mem.volatile_zero_slice(mut in_q)
+    let power_p = power(in_p, key.dp, key.p)
+    defer std.mem.volatile_zero_slice(mut power_p)
+    let power_q = power(in_q, key.dq, key.q)
+    defer std.mem.volatile_zero_slice(mut power_q)
+    let a = leave(power_p, key.p)
+    defer std.mem.volatile_zero_slice(mut a)
+    let b = leave(power_q, key.q)
+    defer std.mem.volatile_zero_slice(mut b)
+
+    // Garner: b + q * ((a - b) / q mod p). Both primes have the same length, so b < 2p.
+    let scratch = zeros(half)
+    defer std.mem.volatile_zero_slice(mut scratch)
+    let b_in_p = b.clone()
+    defer std.mem.volatile_zero_slice(mut b_in_p)
+    reduce_once(0, mut b_in_p, key.p.m, mut scratch)
+    let difference = zeros(half)
+    defer std.mem.volatile_zero_slice(mut difference)
+    let below = subtract(mut difference, a, b_in_p)
+    let corrected = difference.clone()
+    defer std.mem.volatile_zero_slice(mut corrected)
+    add(mut corrected, key.p.m)
+    copy_if(below, mut difference, corrected)
+    let factor = multiply(difference, key.q_inverse, key.p)
+    defer std.mem.volatile_zero_slice(mut factor)
+    let sum = product(factor, key.q.m)
+    defer std.mem.volatile_zero_slice(mut sum)
+    let wide_b = zeros(2 * half)
+    defer std.mem.volatile_zero_slice(mut wide_b)
+    for i in 0..half { wide_b[i] = b[i] }
+    add(mut sum, wide_b)
+
+    // Below n, so the limbs above n's are zero.
+    let k = key.n.m.len()
+    let inside = multiply(sum[0..k], key.n.r2, key.n)
+    defer std.mem.volatile_zero_slice(mut inside)
+    let again = power(inside, key.e, key.n)
+    defer std.mem.volatile_zero_slice(mut again)
+    let checked = leave(again, key.n)
+    defer std.mem.volatile_zero_slice(mut checked)
+    let result = multiply(sum[0..k], blinding.show, key.n)
+    defer std.mem.volatile_zero_slice(mut result)
+    (is_same(checked, hidden), to_bytes(result, key.size))
+}

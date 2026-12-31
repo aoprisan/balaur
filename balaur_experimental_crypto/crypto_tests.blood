@@ -1,0 +1,259 @@
+/// The whole layer: against published vectors, another implementation's messages.
+/// The comparison with AWS-LC is in interop/client, because this package can't call C, not even in tests.
+namespace balaur_experimental_crypto
+
+priv const T_POLICIES: [balaur.SecurityPolicy; 3] = [.Basic256Sha256, .Aes128Sha256RsaOaep, .Aes256Sha256RsaPss]
+
+/// n and e of a PKCS#1 RSAPublicKey.
+priv fn t_public(hex: str) -> (Vec<u8>, Vec<u8>) {
+    let der = t_hex(hex)
+    try {
+        let top = tls.DerReader.new(der)
+        let whole = top.expect(der, 0x30)?
+        let r = top.enter(whole)?
+        let n = r.expect(der, 0x02)?
+        let e = r.expect(der, 0x02)?
+        (bytes_at(der, tls.der_uint(der, n)?), bytes_at(der, tls.der_uint(der, e)?))
+    } catch { tls.BadDer { .. } => ([], []) }
+}
+
+priv fn t_oaep(policy: balaur.SecurityPolicy, der: str, tests: [(str, str, bool)]) -> u64 needs { std.sys.Random } {
+    let key = PrivateKey.parse(t_hex(der)) ?? { return 0 }
+    let count: u64 = 0
+    for (msg, ct, valid) in tests {
+        let got = try oaep_decrypt(policy, key, t_hex(ct))
+        // Every failure is the same one.
+        assert if valid { got == .Ok(t_hex(msg)) } else { got == .Err(.Failed) }
+        count += 1
+    }
+    count
+}
+
+test "OAEP with SHA-1 decrypts as Wycheproof says" {
+    provide { std.sys.Random.Live } { assert t_oaep(.Basic256Sha256, W_OAEP_2048_SHA1_KEY, W_OAEP_2048_SHA1) == 29 }
+}
+
+test "OAEP with SHA-256 decrypts as Wycheproof says" {
+    provide { std.sys.Random.Live } { assert t_oaep(.Aes256Sha256RsaPss, W_OAEP_2048_SHA256_KEY, W_OAEP_2048_SHA256) == 29 }
+}
+
+test "OAEP with longer keys decrypts as Wycheproof says" {
+    provide { std.sys.Random.Live } {
+        assert t_oaep(.Aes256Sha256RsaPss, W_OAEP_3072_SHA256_KEY, W_OAEP_3072_SHA256) >= 5
+        assert t_oaep(.Aes256Sha256RsaPss, W_OAEP_4096_SHA256_KEY, W_OAEP_4096_SHA256) >= 5
+    }
+}
+
+test "signatures are accepted and refused as Wycheproof says" {
+    let valid: u64 = 0
+    for (key, msg, sig, good) in W_SIGNATURE {
+        let (n, e) = t_public(W_SIGNATURE_KEYS[key])
+        // Stricter than AWS-LC: `tls` takes no exponent below 65537, and three of the keys have a 3.
+        let want = good && e != [3u8].to_vec()
+        assert (try rsa_verify(.Basic256Sha256, n, e, t_hex(msg), t_hex(sig))) is .Ok(_) == want
+        if want { valid += 1 }
+    }
+    for (key, msg, sig, good) in W_PSS {
+        let (n, e) = t_public(W_PSS_KEYS[key])
+        assert (try rsa_verify(.Aes256Sha256RsaPss, n, e, t_hex(msg), t_hex(sig))) is .Ok(_) == good
+        if good { valid += 1 }
+    }
+    assert valid > 60
+}
+
+test "AES-CBC gives what Wycheproof says" {
+    for (key, iv, plain, cipher) in W_CBC {
+        let policy: balaur.SecurityPolicy = if key.len() == 32 { .Aes128Sha256RsaOaep } else { .Aes256Sha256RsaPss }
+        assert cbc(true, policy, t_hex(key), t_hex(iv), t_hex(plain))? == t_hex(cipher)
+        assert cbc(false, policy, t_hex(key), t_hex(iv), t_hex(cipher))? == t_hex(plain)
+    }
+}
+
+test "wrong lengths and policies are refused" {
+    provide { std.sys.Random.Live } {
+        let key = PrivateKey.parse(t_hex(W_OAEP_2048_SHA1_KEY))?
+        let k32: Vec<u8> = Vec.filled(32, 1)
+        let k16: Vec<u8> = Vec.filled(16, 1)
+        for (k, iv, n) in [(k16.clone(), 16u64, 16u64), (k32.clone(), 15, 16), (k32.clone(), 17, 16), (k32.clone(), 0, 16),
+            (k32.clone(), 16, 0), (k32.clone(), 16, 15), (k32.clone(), 16, 17), ([], 16, 16)] {
+            for encrypt in [true, false] {
+                assert (try cbc(encrypt, .Basic256Sha256, k, Vec.filled(iv, 0u8), Vec.filled(n, 0u8))) == .Err(.Failed)
+            }
+        }
+        assert (try cbc(true, .Aes128Sha256RsaOaep, k32, k16, k16)) == .Err(.Failed)
+        for n in [0u64, 1, 255, 257, 511] {
+            assert (try oaep_decrypt(.Basic256Sha256, key, Vec.filled(n, 1u8))) == .Err(.Failed)
+            assert (try rsa_verify(.Basic256Sha256, key.modulus, [1, 0, 1], [1], Vec.filled(n, 1u8))) == .Err(.Failed)
+        }
+        // Not below the modulus.
+        assert (try oaep_decrypt(.Basic256Sha256, key, Vec.filled(256, 0xffu8))) == .Err(.Failed)
+        assert (try oaep_decrypt(.Basic256Sha256, key, key.modulus)) == .Err(.Failed)
+        assert (try oaep_encrypt(.Basic256Sha256, key.modulus, [1, 0, 1], [])) == .Err(.Failed)
+        let even = key.modulus.clone()
+        even[255] ^= 1
+        for (n, e) in [(even, [1u8, 0, 1].to_vec()), (key.modulus[1..256].to_vec(), [1, 0, 1]), ([], [1, 0, 1]), (key.modulus.clone(), []),
+            (key.modulus.clone(), [3]), (key.modulus.clone(), [1, 0, 0]), (Vec.filled(513, 0xffu8), [1, 0, 1])] {
+            assert (try oaep_encrypt(.Basic256Sha256, n, e, [1])) == .Err(.Failed)
+            assert (try rsa_verify(.Basic256Sha256, n, e, [1], Vec.filled(256, 1u8))) == .Err(.Failed)
+        }
+        assert (try rsa_sign(.None, key, [1])) == .Err(.Unsupported)
+        assert (try rsa_verify(.None, key.modulus, [1, 0, 1], [1], k32)) == .Err(.Unsupported)
+        assert (try oaep_encrypt(.None, key.modulus, [1, 0, 1], [1])) == .Err(.Unsupported)
+        assert (try oaep_decrypt(.None, key, Vec.filled(256, 1u8))) == .Err(.Unsupported)
+        assert (try cbc(true, .None, k32, k16, k16)) == .Err(.Unsupported)
+    }
+}
+
+test "keys that can't be used are refused, and a wiped one does nothing" {
+    let good = t_hex(W_OAEP_2048_SHA1_KEY)
+    // A damaged number inside, one after the other.
+    for i in [30u64, 300, 400, 600, 700, 850, 1000, 1150] {
+        let bad = good.clone()
+        bad[i] ^= 4
+        assert (try PrivateKey.parse(bad)) is .Err(_)
+    }
+    for bad in [t_hex(""), t_hex("30"), t_hex("3003020101"), good[0..good.len() - 1].to_vec(), Vec.filled(20_000, 0x30u8)] {
+        assert (try PrivateKey.parse(bad)) is .Err(_)
+    }
+    for text in ["x", "-----BEGIN PRIVATE KEY-----\n", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n"] {
+        assert (try PrivateKey.parse(std.bytes.of_str(text))) is .Err(_)
+    }
+    let key = PrivateKey.parse(std.bytes.of_str(balaur_certs.to_pem("RSA PRIVATE KEY", good)))?
+    assert "$key" == "<redacted>" && key.public().len() == 270
+    key.wipe()
+    for x in [key.dp.clone(), key.dq.clone(), key.p.m.clone(), key.q.m.clone(), key.p.r2.clone(), key.q_inverse.clone()] { assert x == zeros(x.len()) }
+    provide { std.sys.Random.Live } {
+        assert (try rsa_sign(.Basic256Sha256, key, [1])) == .Err(.Failed)
+        assert (try oaep_decrypt(.Basic256Sha256, key, Vec.filled(256, 1u8))) == .Err(.Failed)
+    }
+}
+
+test "a wrong result never gets out" {
+    provide { std.sys.Random.Live } {
+        // As if the processor had made a mistake modulo one of the primes.
+        for which in 0u64..3 {
+            let key = PrivateKey.parse(t_hex(W_OAEP_2048_SHA1_KEY))?
+            if which == 0 { key.dp[3] ^= 8 } else if which == 1 { key.dq[0] ^= 2 } else { key.q_inverse[5] ^= 1 }
+            assert (try rsa_sign(.Basic256Sha256, key, [1])) == .Err(.Failed)
+            assert (try oaep_decrypt(.Basic256Sha256, key, t_hex(W_OAEP_2048_SHA1[0].1))) == .Err(.Failed)
+        }
+    }
+}
+
+test "the primes can come in either order" {
+    provide { std.sys.Random.Live } {
+        // Most programs put the larger one first, as in this key. Here it comes second.
+        let parts = key_parts(t_hex(W_OAEP_2048_SHA1_KEY))?
+        assert big(parts[3]) > big(parts[4])
+        let p = parts[4].clone()
+        let q = parts[3].clone()
+        let inverse = variable_inverse(q, p) ?? []
+        let swapped: Vec<Vec<u8>> = [parts[0].clone(), parts[1].clone(), parts[2].clone(), p, q, parts[6].clone(), parts[5].clone(), inverse]
+        let key = PrivateKey.parse(balaur_certs.rsa_private_der(swapped))?
+        let usual = PrivateKey.parse(t_hex(W_OAEP_2048_SHA1_KEY))?
+        assert rsa_sign(.Basic256Sha256, key, [1])? == rsa_sign(.Basic256Sha256, usual, [1])?
+
+        // The worst case for the last step: 0 modulo p and -1 modulo q, not blinded.
+        let one = std.bigint.BigInt.one()
+        let (p, q) = (big(swapped[3]), big(swapped[4]))
+        let factor = big(variable_inverse(swapped[3], swapped[4]) ?? []).mul(q.sub(one)).rem(q)?
+        let digits = p.mul(factor).to_str_radix(16)
+        let text = t_hex("${"0".repeat(512 - digits.len())}$digits")
+        let none = Blinding { hide: leave(key.n.r2, key.n), show: leave(key.n.r2, key.n) }
+        let cipher = public_power(new_public(key.modulus, [1, 0, 1])?, text)
+        let (good, back) = blinded_power(key, from_bytes(cipher, 32), none)
+        assert good == 1 && back == text
+    }
+}
+
+/// Gives nothing.
+priv layer NoRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> { [] }
+}
+
+test "blinding is new each time, and one factor undoes the other" {
+    provide { std.sys.Random.Live } {
+        let key = PrivateKey.parse(t_hex(W_OAEP_2048_SHA1_KEY))?
+        let a = new_blinding(key)?
+        let b = new_blinding(key)?
+        assert a.hide != b.hide && a.show != b.show
+        // hide = r^e and show = 1 / r, so hide * show^e = 1.
+        let power = power(a.show, key.e, key.n)
+        let one = zeros(32)
+        one[0] = 1
+        assert leave(multiply(a.hide, power, key.n), key.n) == one
+    }
+    // Without random numbers there is no private operation at all.
+    provide { NoRandom } {
+        let key = PrivateKey.parse(t_hex(W_OAEP_2048_SHA1_KEY))?
+        assert (try rsa_sign(.Basic256Sha256, key, [1])) == .Err(.Failed)
+    }
+}
+
+/// `Pure`, but the nonce is always 0, 1, 2 and so on, as in `W_MESSAGES`.
+priv layer SameNonce(move own: Identity): balaur.UaCrypto needs { std.sys.Random } {
+    fn check_policy(_policy: balaur.SecurityPolicy) fails { balaur.CryptoError } {}
+    fn random(n: u64) -> Vec<u8> fails { balaur.CryptoError } {
+        let out: Vec<u8> = []
+        for i in 0..n { out.push(i.to_u8()) }
+        out
+    }
+    fn certificate() -> Vec<u8> fails { balaur.CryptoError } { own.certificate.clone() }
+    fn key_bytes(certificate: [u8]) -> u64 fails { balaur.CryptoError } {
+        parsed(certificate)?.modulus.len()
+    }
+    fn asymmetric_sign(policy: balaur.SecurityPolicy, data: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        rsa_sign(policy, own.key, data)?
+    }
+    fn asymmetric_verify(policy: balaur.SecurityPolicy, certificate: [u8], data: [u8], signature: [u8]) fails { balaur.CryptoError } {
+        { let c = parsed(certificate)?; rsa_verify(policy, c.modulus, c.exponent, data, signature)? }
+    }
+    fn asymmetric_encrypt(policy: balaur.SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        { let c = parsed(certificate)?; oaep_encrypt(policy, c.modulus, c.exponent, plain)? }
+    }
+    fn asymmetric_decrypt(policy: balaur.SecurityPolicy, cipher: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        oaep_decrypt(policy, own.key, cipher)?
+    }
+    fn symmetric_encrypt(policy: balaur.SecurityPolicy, key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        cbc(true, policy, key, iv, plain)?
+    }
+    fn symmetric_decrypt(policy: balaur.SecurityPolicy, key: [u8], iv: [u8], cipher: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        cbc(false, policy, key, iv, cipher)?
+    }
+}
+
+priv fn v_closed(actions: Vec<balaur.Action>) -> Option<balaur.ChannelError> {
+    if actions.len() > 0 && actions[actions.len() - 1] is .Closed(e) { .Some(e.clone()) } else { .None }
+}
+
+test "secured messages are read and written as asyncua does it" {
+    let now = balaur.Now { ns: 1 }
+    let ack = t_hex("41434b461c0000000000000000000100000001000000000000000000")
+    for (policy, mode, ours, key, theirs, opened, ask, answer) in W_MESSAGES {
+        provide { std.sys.Random.Live } {
+            let id = Identity.new(t_hex(ours), PrivateKey.parse(t_hex(key))?)?
+            provide { SameNonce(id) } {
+                let config = balaur.ChannelConfig { policy, mode, server_certificate: t_hex(theirs) }
+                let c = balaur.Channel.new("opc.tcp://h", config)?
+                c.step(now, .Connected)
+                c.step(now, .Received(ack.clone()))
+                assert c.step(now, .Received(t_hex(opened))) == [.Opened]
+                let body = std.bytes.of_str("answer to a request that is longer than one block")
+                let sent = c.step(now, .Request { tag: 1, body: body[0..23].to_vec(), timeout_ns: 1_000_000 })
+                // The keys come from the nonces, so this one has to be the same to the last byte.
+                assert sent == [.Transmit(t_hex(ask))]
+                assert c.step(now, .Received(t_hex(answer))) == [.Response { tag: 1, body: body.clone() }]
+
+                // A changed bit in the OPN, wherever it is.
+                for i in [40u64, 100, 600, t_hex(opened).len() - 1] {
+                    let c = balaur.Channel.new("opc.tcp://h", config)?
+                    c.step(now, .Connected)
+                    c.step(now, .Received(ack.clone()))
+                    let bad = t_hex(opened)
+                    bad[i] ^= 1
+                    assert v_closed(c.step(now, .Received(bad))) == .Some(.SecurityFailed)
+                }
+            }
+        }
+    }
+}

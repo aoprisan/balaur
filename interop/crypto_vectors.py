@@ -1,4 +1,4 @@
-"""Writes the test data of balaur_awslc and balaur_certs:
+"""Writes the test data of balaur_awslc, balaur_experimental_crypto and balaur_certs:
 
 - published vectors for RSA and AES, from Project Wycheproof (Apache License 2.0),
 - whole secured messages made by another OPC UA stack, asyncua,
@@ -283,7 +283,9 @@ def write_vectors():
                 rows.append(f'("{t["key"]}", "{t["iv"]}", "{t["msg"]}{bytes([n]).hex() * n}", "{t["ct"]}")')
     out += array("W_CBC", "(str, str, str, str)", rows)
     out += messages()
-    open("balaur_awslc/vectors_tests.blood", "w").write(out)
+    for package in "balaur_awslc", "balaur_experimental_crypto":
+        text = out.replace("namespace balaur_awslc\n", f"namespace {package}\n")
+        open(f"{package}/vectors_tests.blood", "w").write(text)
 
 
 write_certificates()
