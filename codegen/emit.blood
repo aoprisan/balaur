@@ -1,0 +1,364 @@
+/// Turns the parsed schemas into Blood source.
+namespace codegen
+
+/// What the client services need. Types that these refer to are added on their own.
+///
+/// Events and alarms are out of scope, so an EventNotificationList stays an undecoded
+/// ExtensionObject.
+priv const ROOTS: [str; 48] = [
+    "ServiceFault"
+    "OpenSecureChannelRequest"
+    "OpenSecureChannelResponse"
+    "CloseSecureChannelRequest"
+    "CloseSecureChannelResponse"
+    "GetEndpointsRequest"
+    "GetEndpointsResponse"
+    "CreateSessionRequest"
+    "CreateSessionResponse"
+    "ActivateSessionRequest"
+    "ActivateSessionResponse"
+    "CloseSessionRequest"
+    "CloseSessionResponse"
+    "AnonymousIdentityToken"
+    "UserNameIdentityToken"
+    "BrowseRequest"
+    "BrowseResponse"
+    "BrowseNextRequest"
+    "BrowseNextResponse"
+    "TranslateBrowsePathsToNodeIdsRequest"
+    "TranslateBrowsePathsToNodeIdsResponse"
+    "ReadRequest"
+    "ReadResponse"
+    "WriteRequest"
+    "WriteResponse"
+    "CreateSubscriptionRequest"
+    "CreateSubscriptionResponse"
+    "ModifySubscriptionRequest"
+    "ModifySubscriptionResponse"
+    "SetPublishingModeRequest"
+    "SetPublishingModeResponse"
+    "DeleteSubscriptionsRequest"
+    "DeleteSubscriptionsResponse"
+    "TransferSubscriptionsRequest"
+    "TransferSubscriptionsResponse"
+    "CreateMonitoredItemsRequest"
+    "CreateMonitoredItemsResponse"
+    "ModifyMonitoredItemsRequest"
+    "ModifyMonitoredItemsResponse"
+    "DeleteMonitoredItemsRequest"
+    "DeleteMonitoredItemsResponse"
+    "PublishRequest"
+    "PublishResponse"
+    "RepublishRequest"
+    "RepublishResponse"
+    "DataChangeNotification"
+    "StatusChangeNotification"
+    "DataChangeFilter"
+]
+
+/// Well-known nodes, by their name in NodeIds.csv.
+priv const NODES: [str; 25] = [
+    "References"
+    "HierarchicalReferences"
+    "NonHierarchicalReferences"
+    "HasChild"
+    "Organizes"
+    "HasTypeDefinition"
+    "HasSubtype"
+    "HasProperty"
+    "HasComponent"
+    "RootFolder"
+    "ObjectsFolder"
+    "TypesFolder"
+    "ViewsFolder"
+    "Server"
+    "Server_ServerArray"
+    "Server_NamespaceArray"
+    "Server_ServerStatus"
+    "Server_ServerStatus_State"
+    "Server_ServerStatus_CurrentTime"
+    "Server_ServerCapabilities_MaxBrowseContinuationPoints"
+    "Server_ServerCapabilities_OperationLimits_MaxNodesPerRead"
+    "Server_ServerCapabilities_OperationLimits_MaxNodesPerWrite"
+    "Server_ServerCapabilities_OperationLimits_MaxNodesPerBrowse"
+    "Server_ServerCapabilities_OperationLimits_MaxNodesPerTranslateBrowsePathsToNodeIds"
+    "Server_ServerCapabilities_OperationLimits_MaxMonitoredItemsPerCall"
+]
+
+/// Fields that `Show` must hide: the password, the token that authorizes a session, and the
+/// nonces that channel keys are derived from.
+priv const SECRETS: [str; 4] = ["Password", "AuthenticationToken", "ClientNonce", "ServerNonce"]
+
+priv fn is_hidden(field: str) -> bool {
+    for name in SECRETS { if name == field { return true } }
+    false
+}
+
+/// The Blood type of a built-in type, or `.None` for a type of the schema.
+priv fn builtin(name: str) -> Option<str> {
+    let found = match name {
+        "Boolean" => "bool"
+        "SByte" => "i8"
+        "Byte" => "u8"
+        "Int16" => "i16"
+        "UInt16" => "u16"
+        "Int32" => "i32"
+        "UInt32" => "u32"
+        "Int64" => "i64"
+        "UInt64" => "u64"
+        "Float" => "f32"
+        "Double" => "f64"
+        "String" | "CharArray" => "Option<str>"
+        "ByteString" => "Option<Vec<u8>>"
+        "DateTime" | "Guid" | "XmlElement" | "NodeId" | "ExpandedNodeId" | "StatusCode" => "balaur.$name"
+        "QualifiedName" | "LocalizedText" | "ExtensionObject" | "DataValue" | "Variant" => "balaur.$name"
+        "DiagnosticInfo" => "balaur.$name"
+        _ => return .None
+    }
+    .Some(found)
+}
+
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_lower(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') }
+
+/// `NodeId` to `node_id`, `RevisedMaxKeepAliveCount` to `revised_max_keep_alive_count`.
+pub fn snake(name: str) -> str {
+    let src = std.bytes.of_str(name)
+    let out = ""
+    for i in 0..src.len() {
+        let c = src[i]
+        if is_upper(c) && i > 0 {
+            let after_lower = is_lower(src[i - 1])
+            let ends_acronym = is_upper(src[i - 1]) && i + 1 < src.len() && is_lower(src[i + 1])
+            if after_lower || ends_acronym { out.push("_") }
+        }
+        out.push(name[i..i + 1])
+    }
+    std.text.lower(out)
+}
+
+priv fn screaming(name: str) -> str { std.text.upper(snake(name)) }
+
+/// The types that `ROOTS` need, with every type after the ones it uses.
+priv fn closure(schema: Schema) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for name in ROOTS { visit(schema, name, mut seen, mut out)? }
+    out
+}
+
+priv fn visit(schema: Schema, name: str, mut seen: Map<str, bool>, mut out: Vec<str>) fails { Fault } {
+    if builtin(name) is .Some(_) || seen.contains(name) { return }
+    seen.insert(name.clone(), true)
+    let def = schema.types.get(name) catch { _ => fail Fault { msg: "the schema has no type $name" } }
+    if def.unsupported is .Some(why) { fail Fault { msg: "can't generate $name: $why" } }
+    if def.shape is .Structure(fields) {
+        for f in fields { visit(schema, f.type_name, mut seen, mut out)? }
+    }
+    out.push(name.clone())
+}
+
+priv fn banner(source: str, notice: str) -> str {
+    let out = "// GENERATED by codegen from $source (UA-Nodeset UA-1.05.07-2026-07-30). Do not edit:\n// change codegen/ and run `just gen`.\n"
+    if !notice.is_empty() {
+        out.push("//\n")
+        for line in notice.trim().lines() {
+            let text = line.trim()
+            let body = if text.starts_with("*") { text[1..].trim() } else { text }
+            out.push(if body.is_empty() { "//\n" } else { "// $body\n" })
+        }
+    }
+    out
+}
+
+priv fn doc_comment(doc: str) -> str {
+    let text = doc.trim()
+    if text.is_empty() { "" } else { "/// $text\n" }
+}
+
+/// `balaur/ua/types.blood`: the structures and enumerations.
+pub fn emit_types(schema: Schema, node_ids: Map<str, u32>) -> str fails { Fault } {
+    let out = banner("Opc.Ua.Types.bsd and NodeIds.csv", schema.notice)
+    out.push("\nnamespace balaur.ua\n")
+    for name in closure(schema)? {
+        let def = schema.types.get(name) catch { _ => fail Fault { msg: "the schema has no type $name" } }
+        out.push("\n")
+        match def.shape {
+            .Enumeration(values) => emit_enum(def, values, mut out)?
+            .Structure(fields) => {
+                let encoding = "${name}_Encoding_DefaultBinary"
+                let id = node_ids.get(encoding) catch { _ => fail Fault { msg: "NodeIds.csv has no $encoding" } }
+                emit_structure(schema, def, fields, id, mut out)?
+            }
+        }
+    }
+    out
+}
+
+priv fn emit_enum(def: Definition, values: [EnumValue], mut out: str) fails { Fault } {
+    if values.len() == 0 { fail Fault { msg: "${def.name} has no values" } }
+    let name = def.name
+    out.push(doc_comment(def.doc))
+    out.push("@derive(Copy, Eq, Show)\npub enum $name {\n")
+    for v in values { out.push("    ${v.name}\n") }
+    out.push("    /// A value that the schema doesn't define, kept as it came.\n    Other(i32)\n}\n\n")
+    out.push("impl balaur.Codec for $name {\n")
+    out.push("    fn encode(x: $name, mut e: balaur.Encoder) fails { balaur.EncodeError } {\n")
+    out.push("        let value: i32 = match x {\n")
+    for v in values { out.push("            .${v.name} => ${v.value}\n") }
+    out.push("            .Other(n) => n\n        }\n        balaur.Codec.encode(value, mut e)?\n    }\n")
+    out.push("    fn decode(mut d: balaur.Decoder) -> $name fails { balaur.DecodeError } {\n")
+    out.push("        let value: i32 = balaur.Codec.decode(mut d)?\n        match value {\n")
+    for v in values { out.push("            ${v.value} => .${v.name}\n") }
+    out.push("            n => .Other(n)\n        }\n    }\n}\n")
+}
+
+/// True when a type owns no memory.
+priv fn is_copy(schema: Schema, type_name: str) -> bool fails { Fault } {
+    if builtin(type_name) is .Some(ty) {
+        return match ty {
+            "bool" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => true
+            "balaur.DateTime" | "balaur.Guid" | "balaur.StatusCode" => true
+            _ => false
+        }
+    }
+    let def = schema.types.get(type_name) catch { _ => fail Fault { msg: "the schema has no type $type_name" } }
+    if def.shape is .Structure(fields) {
+        // One without fields may gain an owning one in a later version.
+        if fields.len() == 0 { return false }
+        for f in fields { if f.is_array || !is_copy(schema, f.type_name)? { return false } }
+    }
+    true
+}
+
+/// The default of a field, which has to be a literal: the null value, or an enumeration's first.
+priv fn default_of(schema: Schema, type_name: str) -> str fails { Fault } {
+    if builtin(type_name) is .Some(ty) {
+        return match ty {
+            "bool" => "false"
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => "0"
+            "f32" | "f64" => "0.0"
+            "Option<str>" | "Option<Vec<u8>>" => ".None"
+            "balaur.DateTime" => "balaur.DATE_TIME_MIN"
+            "balaur.Variant" => ".Empty"
+            _ => "$ty {}"
+        }
+    }
+    let def = schema.types.get(type_name) catch { _ => fail Fault { msg: "the schema has no type $type_name" } }
+    if def.shape is .Enumeration(values) { return ".${values[0].name}" }
+    "$type_name {}"
+}
+
+priv fn emit_structure(schema: Schema, def: Definition, fields: [Field], id: u32, mut out: str) fails { Fault } {
+    let name = def.name
+    let is_secret = false
+    for f in fields { if is_hidden(f.name) { is_secret = true } }
+    out.push(doc_comment(def.doc))
+    if is_secret {
+        if !def.doc.trim().is_empty() { out.push("///\n") }
+        out.push("/// `Show` hides the secret fields.\n")
+    }
+    let traits = if is_copy(schema, name)? { "Copy, Eq" } else { "Eq" }
+    out.push(if is_secret { "@derive($traits)\n" } else { "@derive($traits, Show)\n" })
+    out.push("pub struct $name {\n")
+    for f in fields {
+        let base = builtin(f.type_name) ?? f.type_name
+        let ty = if f.is_array { "Option<Vec<$base>>" } else { base }
+        let initial = if f.is_array { ".None" } else { default_of(schema, f.type_name)? }
+        out.push("    pub ${snake(f.name)}: $ty = $initial\n")
+    }
+    out.push("}\n\n")
+    if is_secret { emit_redacted_show(name, fields, mut out) }
+    out.push("impl balaur.Codec for $name {\n")
+    let source = if fields.len() == 0 { "_x" } else { "x" }
+    let sink = if fields.len() == 0 { "_e" } else { "e" }
+    out.push("    fn encode($source: $name, mut $sink: balaur.Encoder) fails { balaur.EncodeError } {\n")
+    for f in fields {
+        out.push(if f.is_array { "        e.array(x.${snake(f.name)})?\n" } else {
+            "        balaur.Codec.encode(x.${snake(f.name)}, mut e)?\n"
+        })
+    }
+    let from = if fields.len() == 0 { "_d" } else { "d" }
+    out.push("    }\n    fn decode(mut $from: balaur.Decoder) -> $name fails { balaur.DecodeError } {\n")
+    out.push("        let out = $name {}\n")
+    for f in fields {
+        out.push(if f.is_array { "        out.${snake(f.name)} = d.array()?\n" } else {
+            "        out.${snake(f.name)} = balaur.Codec.decode(mut d)?\n"
+        })
+    }
+    out.push("        out\n    }\n}\n\n")
+    out.push("impl balaur.Structure for $name {\n    fn binary_id() -> u32 { $id }\n}\n")
+    if fields.len() == 0 { return }
+    if fields[0].type_name == "RequestHeader" {
+        out.push("\nimpl balaur.Request for $name {\n    fn set_header(mut x: $name, move h: RequestHeader) { x.request_header = h }\n}\n")
+    }
+    if fields[0].type_name == "ResponseHeader" {
+        out.push("\nimpl balaur.Response for $name {\n    fn header(x: $name) -> ResponseHeader { x.response_header.clone() }\n}\n")
+    }
+}
+
+priv fn emit_redacted_show(name: str, fields: [Field], mut out: str) {
+    out.push("impl std.Show for $name {\n    fn show(x: $name, mut s: str) {\n        s.push(\"$name { \")\n")
+    let sep = ""
+    for f in fields {
+        let field = snake(f.name)
+        if is_hidden(f.name) {
+            out.push("        s.push(\"$sep$field: <redacted>\")\n")
+        } else {
+            out.push("        s.push(\"$sep$field: $${x.$field}\")\n")
+        }
+        sep = ", "
+    }
+    out.push("        s.push(\" }\")\n    }\n}\n\n")
+}
+
+/// `balaur/ua/ids.blood`: the well-known nodes and the attributes.
+pub fn emit_ids(node_ids: Map<str, u32>, attributes: Vec<Vec<str>>) -> str fails { Fault } {
+    let out = banner("NodeIds.csv and AttributeIds.csv", "")
+    out.push("\n/// Numeric ids of well-known nodes in namespace 0, and the ids of attributes.\nnamespace balaur.ids\n\n")
+    for name in NODES {
+        let id = node_ids.get(name) catch { _ => fail Fault { msg: "NodeIds.csv has no $name" } }
+        out.push("pub const ${screaming(name)}: u32 = $id\n")
+    }
+    out.push("\n")
+    for row in attributes { out.push("pub const ATTRIBUTE_${screaming(row[0])}: u32 = ${number(row[1])?}\n") }
+    out
+}
+
+/// `balaur/ua/status.blood`: every StatusCode.
+pub fn emit_status(rows: Vec<Vec<str>>) -> str fails { Fault } {
+    let out = banner("StatusCode.csv", "")
+    out.push("\n/// The StatusCodes that the specification defines.\nnamespace balaur.status\n")
+    for row in rows {
+        check_code(row[1])?
+        // A description with commas and no quotes comes apart into fields.
+        let doc = std.text.join(row.view_of()[2..].to_vec(), ",")
+        out.push("\n${doc_comment(doc)}pub const ${screaming(row[0])}: balaur.StatusCode = balaur.StatusCode { code: ${row[1]} }\n")
+    }
+    out.push("\n/// The specification's name for a code, without regard to its flag bits.\n")
+    out.push("pub fn name(s: balaur.StatusCode) -> Option<str> {\n    let found = match s.base().code {\n")
+    for row in rows { out.push("        ${row[1]} => \"${row[0]}\"\n") }
+    out.push("        _ => return .None\n    }\n    .Some(found)\n}\n")
+    out
+}
+
+/// The code goes into the source as it is, so make sure of its form.
+priv fn check_code(text: str) fails { Fault } {
+    let is_code = text.len() == 10 && text.starts_with("0x")
+    let raw = std.bytes.of_str(text)
+    for i in 2..raw.len() { if std.enc.hex_nibble(raw[i]) is .None { is_code = false } }
+    if !is_code { fail Fault { msg: "bad status code $text" } }
+}
+
+priv fn number(text: str) -> u32 fails { Fault } {
+    let n = std.num.parse_u64(text) catch { _ => fail Fault { msg: "bad number $text" } }
+    if n > 0xffff_ffff { fail Fault { msg: "number too large: $text" } }
+    n.to_u32()
+}
+
+/// Name to numeric id from NodeIds.csv.
+pub fn index_ids(rows: Vec<Vec<str>>) -> Map<str, u32> fails { Fault } {
+    let out: Map<str, u32> = Map.new()
+    for row in rows { out.insert(row[0].clone(), number(row[1])?) }
+    out
+}

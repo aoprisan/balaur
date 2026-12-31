@@ -1,0 +1,637 @@
+/// The channel against a server made of helper functions, with time as a plain number.
+namespace balaur
+
+priv const T_URL: str = "opc.tcp://localhost:4840"
+priv const T_MS: u64 = 1_000_000
+priv const T_CHANNEL: u32 = 7
+priv const T_TOKEN: u32 = 100
+
+/// The channel and what the server would keep about it.
+priv struct Bench {
+    priv c: Channel
+    priv ns: u64
+    /// The server's last sequence number.
+    priv number: u32
+    /// Request id of the last frame that the client sent.
+    priv last_id: u32
+    priv token: u32
+    /// The client's certificate.
+    priv client: Vec<u8>
+    priv nonce: Vec<u8> = []
+    /// The server's side of the keys.
+    priv keys: Vec<TokenKeys> = []
+    /// The last request that the server could read.
+    priv heard: Vec<u8> = []
+}
+
+priv fn t_config() -> ChannelConfig { ChannelConfig { lifetime_ms: 1000, open_timeout_ms: 100 } }
+
+priv fn t_step(mut b: Bench, move e: Event) -> Vec<Action> {
+    let out = provide { ToyCrypto(b.client.clone()) } { b.c.step(Now { ns: b.ns }, move e) }
+    for a in out {
+        if a is .Transmit(bytes) { note_ids(mut b, bytes) }
+    }
+    out
+}
+
+/// Remembers the request id of the last OPN or MSG frame in `bytes`.
+priv fn note_ids(mut b: Bench, bytes: Vec<u8>) {
+    for f in frames_of(bytes) {
+        if f.kind == .Open {
+            let chunk = t_read_open(b, f) ?? { continue }
+            b.last_id = chunk.sequence.request_id
+            let q: balaur.ua.OpenSecureChannelRequest = decode_message(chunk.body, Limits {}) ?? { continue }
+            b.nonce = q.client_nonce ?? []
+        }
+        if f.kind == .Message {
+            let (sequence, body) = t_read_chunk(b, f) ?? { continue }
+            b.last_id = sequence.request_id
+            b.heard = body.clone()
+        }
+    }
+}
+
+priv fn t_peers(b: Bench) -> Peers {
+    let c = b.c.config
+    Peers {
+        own: c.server_certificate.clone(), own_bytes: toy_key_bytes(c.server_certificate),
+        other: b.client.clone(), other_bytes: toy_key_bytes(b.client),
+    }
+}
+
+/// An OPN message as the server reads it.
+priv fn t_read_open(b: Bench, f: Frame) -> Option<OpenChunk> {
+    let c = b.c.config
+    if c.policy == .None { return .Some(read_open(f.rest) ?? { return .None }) }
+    provide { ToyCrypto(c.server_certificate.clone()) } { .Some(open_open(c.policy, t_peers(b), f.rest) ?? { return .None }) }
+}
+
+/// A chunk of a request as the server reads it.
+priv fn t_read_chunk(b: Bench, f: Frame) -> Option<(Sequence, Vec<u8>)> {
+    let c = b.c.config
+    let head = read_symmetric(f.rest) ?? { return .None }
+    if c.policy == .None { return .Some((head.sequence, f.rest[16..f.rest.len()].to_vec())) }
+    let i = b.keys.find_index({ k => k.token == head.token_id }) ?? { return .None }
+    provide { ToyCrypto(c.server_certificate.clone()) } {
+        .Some(open_symmetric(c.policy, c.mode, b.keys[i].receive, f) ?? { return .None })
+    }
+}
+
+priv fn frames_of(bytes: Vec<u8>) -> Vec<Frame> {
+    let r = FrameReader { held: bytes.clone() }
+    let out: Vec<Frame> = []
+    while true {
+        let next = next_frame(mut r, MAX_BUFFER) ?? { break }
+        out.push(next ?? { break })
+    }
+    out
+}
+
+priv fn sizes_frame(receive: u32, send: u32, max_message: u32, max_chunks: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_header(mut out, .Acknowledge, FINAL, 28)
+    put_sizes(mut out, BufferSizes {
+        protocol_version: 0, receive_buffer: receive, send_buffer: send, max_message, max_chunks,
+    })
+    out.into_vec()
+}
+
+priv fn t_ack() -> Vec<u8> { sizes_frame(65_536, 65_536, 0, 0) }
+
+priv fn error_body(code: u32, reason: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(code)
+    out.push_u32_le(reason.len().to_u32())
+    out.push_bytes(std.bytes.of_str(reason))
+    out.into_vec()
+}
+
+priv fn error_frame(code: u32, reason: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let body = error_body(code, reason)
+    put_header(mut out, .Error, FINAL, 8 + body.len())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn t_number(mut b: Bench) -> u32 {
+    b.number = next_sequence(b.number)
+    b.number
+}
+
+/// The answer to an OPN request.
+priv fn t_open(mut b: Bench, id: u32, token: u32, lifetime_ms: u32) -> Vec<u8> {
+    let c = b.c.config.clone()
+    let nonce = toy_stretch([token.to_u8()], NONCE_LEN)
+    if c.policy != .None {
+        b.keys.push(TokenKeys {
+            token, send: derive_keys(c.policy, b.nonce, nonce), receive: derive_keys(c.policy, nonce, b.nonce),
+        })
+    }
+    let body = encode_message(balaur.ua.OpenSecureChannelResponse {
+        security_token: balaur.ua.ChannelSecurityToken { channel_id: T_CHANNEL, token_id: token, revised_lifetime: lifetime_ms },
+        server_nonce: if c.policy == .None { .None } else { .Some(nonce) },
+    }, Limits {}) ?? []
+    t_open_with(mut b, id, body)
+}
+
+priv fn t_open_with(mut b: Bench, id: u32, body: [u8]) -> Vec<u8> {
+    let c = b.c.config.clone()
+    let sequence = Sequence { number: t_number(mut b), request_id: id }
+    if c.policy == .None { return open_frame(T_CHANNEL, SecurityPolicy.None.uri(), sequence, body) }
+    provide { ToyCrypto(c.server_certificate.clone()) } { seal_open(c.policy, t_peers(b), T_CHANNEL, sequence, body) ?? [] }
+}
+
+priv fn t_chunk(mut b: Bench, flag: u8, id: u32, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let c = b.c.config.clone()
+    let sequence = Sequence { number: t_number(mut b), request_id: id }
+    let head = SymmetricHeader { channel_id: T_CHANNEL, token_id: b.token, sequence }
+    if c.policy != .None {
+        // A token that the server never gave makes a chunk without security.
+        if b.keys.find_index({ k => k.token == b.token }) is .Some(i) {
+            return provide { ToyCrypto(c.server_certificate.clone()) } {
+                seal_symmetric(c.policy, c.mode, b.keys[i].send, .Message, flag, head, body) ?? []
+            }
+        }
+    }
+    put_symmetric(mut out, .Message, flag, head, body)
+    out.into_vec()
+}
+
+priv fn t_idle(config: ChannelConfig, client: Vec<u8> = toy_client()) -> Bench fails { ChannelError } {
+    let c = provide { ToyCrypto(client.clone()) } { Channel.new(T_URL, config)? }
+    Bench { c, ns: 0, number: 50, last_id: 0, token: T_TOKEN, client: client.clone() }
+}
+
+/// A channel that is open, with a token of 1000 ms.
+priv fn t_ready(config: ChannelConfig, ack: Vec<u8>, client: Vec<u8> = toy_client()) -> Bench fails { ChannelError } {
+    let b = t_idle(config, client)?
+    t_step(mut b, .Connected)
+    t_step(mut b, .Received(ack.clone()))
+    let answer = t_open(mut b, b.last_id, T_TOKEN, 1000)
+    t_step(mut b, .Received(answer))
+    b
+}
+
+/// Sends a small request and gives its request id.
+priv fn t_request(mut b: Bench, tag: u64, timeout_ms: u64) -> u32 {
+    t_step(mut b, .Request { tag, body: [1, 2, 3], timeout_ns: timeout_ms * T_MS })
+    b.last_id
+}
+
+priv fn closed_with(out: Vec<Action>) -> Option<ChannelError> {
+    if out.len() > 0 && out[out.len() - 1] is .Closed(e) { .Some(e.clone()) } else { .None }
+}
+
+test "hello has the bytes of Part 6, table 74" {
+    let b = t_idle(ChannelConfig { receive_buffer: 0x10000, send_buffer: 0x2000, max_chunks: 5 })?
+    let expected: Vec<u8> = [
+        0x48, 0x45, 0x4c, 0x46, 56, 0, 0, 0,  0, 0, 0, 0,  0, 0, 1, 0,  0, 0x20, 0, 0,  0, 0, 0, 1,  5, 0, 0, 0,
+        24, 0, 0, 0,
+    ]
+    expected.append_copy(std.bytes.of_str(T_URL))
+    assert t_step(mut b, .Connected) == [.Transmit(expected)]
+    assert b.c.phase() == .Greeting
+}
+
+test "a channel opens" {
+    let b = t_idle(t_config())?
+    t_step(mut b, .Connected)
+    let out = t_step(mut b, .Received(t_ack()))
+    assert out.len() == 1
+    let sent = if out[0] is .Transmit(bytes) { bytes.clone() } else { [] }
+    let frames = frames_of(sent)
+    assert frames.len() == 1 && frames[0].kind == .Open && frames[0].flag == FINAL
+    let chunk = read_open(frames[0].rest)?
+    assert chunk.channel_id == 0
+    assert chunk.sequence == Sequence { number: 1, request_id: 1 }
+    let request = decode_message<balaur.ua.OpenSecureChannelRequest>(chunk.body, Limits {})?
+    assert request.request_type == .Issue && request.security_mode == .None
+    assert request.requested_lifetime == 1000 && request.client_nonce == .None
+    assert request.request_header.authentication_token.is_null()
+    assert b.c.phase() == .Opening
+    let answer = t_open(mut b, 1, T_TOKEN, 1000)
+    assert t_step(mut b, .Received(answer)) == [.Opened]
+    assert b.c.phase() == .Open
+}
+
+priv fn t_new(url: str, config: ChannelConfig) -> Channel fails { ChannelError } {
+    provide { UaCrypto.Unsupported } { Channel.new(url, config)? }
+}
+
+test "configurations out of range are refused" {
+    assert (try t_new("", ChannelConfig {})) is .Err(.BadUrl)
+    for config in [
+        ChannelConfig { receive_buffer: 8191 }, ChannelConfig { send_buffer: 8191 },
+        ChannelConfig { receive_buffer: 16_777_217 }, ChannelConfig { max_chunks: 0 },
+        ChannelConfig { lifetime_ms: 0 }, ChannelConfig { open_timeout_ms: 0 }, ChannelConfig { max_in_flight: 0 },
+        ChannelConfig { limits: Limits { max_message: 0 } }, ChannelConfig { limits: Limits { max_message: 0x1_0000_0000 } },
+    ] {
+        assert (try t_new(T_URL, config)) is .Err(.BadConfig)
+    }
+}
+
+test "without cryptography, every secured policy is refused, not opened without security" {
+    for policy in [SecurityPolicy.Basic256Sha256, SecurityPolicy.Aes128Sha256RsaOaep, SecurityPolicy.Aes256Sha256RsaPss] {
+        assert (try t_new(T_URL, ChannelConfig { policy })) is .Err(.Unsupported)
+    }
+}
+
+test "requests are split to fit the buffer that the server offers" {
+    let b = t_ready(t_config(), sizes_frame(8192, 65_536, 0, 0))?
+    let body: Vec<u8> = Vec.filled(20_000, 9)
+    let out = t_step(mut b, .Request { tag: 1, body: body.clone(), timeout_ns: T_MS })
+    let sent = if out[0] is .Transmit(bytes) { bytes.clone() } else { [] }
+    let whole: Vec<u8> = []
+    let frames = frames_of(sent)
+    assert frames.len() == 3
+    for i in 0..3 {
+        let h = read_symmetric(frames[i].rest)?
+        assert h == SymmetricHeader { channel_id: T_CHANNEL, token_id: T_TOKEN, sequence: Sequence { number: 2 + i.to_u32(), request_id: 2 } }
+        assert frames[i].flag == (if i == 2 { FINAL } else { INTERMEDIATE })
+        assert frames[i].rest.len() + 8 <= 8192
+        whole.append_copy(frames[i].rest[16..frames[i].rest.len()].to_vec())
+    }
+    assert whole == body
+}
+
+test "requests over the server's limits are not sent" {
+    let b = t_ready(t_config(), sizes_frame(8192, 8192, 20_000, 2))?
+    // 2 * (8192 - 24) bytes fit in two chunks.
+    let fits: Vec<u8> = Vec.filled(16_336, 0)
+    assert t_step(mut b, .Request { tag: 1, body: fits, timeout_ns: T_MS })[0] is .Transmit(_)
+    let over: Vec<u8> = Vec.filled(16_337, 0)
+    assert t_step(mut b, .Request { tag: 2, body: over, timeout_ns: T_MS }) == [.Failed { tag: 2, error: .RequestTooLarge }]
+    let b = t_ready(t_config(), sizes_frame(65_536, 8192, 20_000, 0))?
+    let over: Vec<u8> = Vec.filled(20_001, 0)
+    assert t_step(mut b, .Request { tag: 3, body: over, timeout_ns: T_MS }) == [.Failed { tag: 3, error: .RequestTooLarge }]
+    assert b.c.phase() == .Open && b.c.in_flight() == 0
+}
+
+test "responses arrive in any order and in chunks" {
+    let b = t_ready(t_config(), t_ack())?
+    let first = t_request(mut b, 11, 100)
+    let second = t_request(mut b, 12, 100)
+    let m = t_chunk(mut b, INTERMEDIATE, second, [1, 2])
+    m.append_move(t_chunk(mut b, INTERMEDIATE, second, []))
+    m.append_move(t_chunk(mut b, FINAL, second, [3]))
+    m.append_move(t_chunk(mut b, FINAL, first, [4]))
+    assert t_step(mut b, .Received(m)) == [.Response { tag: 12, body: [1, 2, 3] }, .Response { tag: 11, body: [4] }]
+    assert b.c.in_flight() == 0
+}
+
+test "the stream can be cut anywhere" {
+    let b = t_idle(t_config())?
+    t_step(mut b, .Connected)
+    let seen: Vec<Action> = []
+    for byte in t_ack() { seen.append_move(t_step(mut b, .Received([byte]))) }
+    for byte in t_open(mut b, 1, T_TOKEN, 1000) { seen.append_move(t_step(mut b, .Received([byte]))) }
+    let id = t_request(mut b, 5, 100)
+    for byte in t_chunk(mut b, FINAL, id, [8, 9]) { seen.append_move(t_step(mut b, .Received([byte]))) }
+    assert seen.len() == 3 && seen[1] == .Opened && seen[2] == .Response { tag: 5, body: [8, 9] }
+}
+
+test "chunk count and message size are enforced while the chunks arrive" {
+    let config = t_config()
+    config.max_chunks = 3
+    let b = t_ready(config, t_ack())?
+    let id = t_request(mut b, 1, 100)
+    for _ in 0..3 {
+        let m = t_chunk(mut b, INTERMEDIATE, id, [0])
+        assert t_step(mut b, .Received(m)).len() == 0
+    }
+    let m = t_chunk(mut b, INTERMEDIATE, id, [0])
+    assert closed_with(t_step(mut b, .Received(m))) == .Some(.ResponseTooLarge)
+
+    let config = t_config()
+    config.limits.max_message = 8192
+    let b = t_ready(config, t_ack())?
+    let id = t_request(mut b, 1, 100)
+    let most: Vec<u8> = Vec.filled(8192, 0)
+    let m = t_chunk(mut b, INTERMEDIATE, id, most)
+    assert t_step(mut b, .Received(m)).len() == 0
+    let m = t_chunk(mut b, INTERMEDIATE, id, [0])
+    assert closed_with(t_step(mut b, .Received(m))) == .Some(.ResponseTooLarge)
+}
+
+test "a chunk over the buffer size is refused by its header alone" {
+    let b = t_idle(t_config())?
+    t_step(mut b, .Connected)
+    assert closed_with(t_step(mut b, .Received([0x41, 0x43, 0x4b, 0x46, 1, 0, 1, 0]))) == .Some(.ChunkTooLarge)
+    let b = t_idle(t_config())?
+    t_step(mut b, .Connected)
+    assert closed_with(t_step(mut b, .Received([0x41, 0x43, 0x4b, 0x46, 7, 0, 0, 0]))) == .Some(.BadMessage)
+    let b = t_idle(t_config())?
+    t_step(mut b, .Connected)
+    assert closed_with(t_step(mut b, .Received(b"HTTP/1.1".to_vec()))) == .Some(.BadMessage)
+}
+
+test "sequence numbers wrap as Part 6 allows" {
+    assert next_sequence(0xffff_ffff) == 0 && next_sequence(0) == 1
+    assert follows(5, 6) && !follows(5, 7) && !follows(5, 5) && !follows(5, 4) && !follows(5, 0)
+    assert follows(0xffff_ffff, 0) && follows(0xffff_ffff, 1023) && !follows(0xffff_ffff, 1024)
+    // 4 294 966 271 is still too early.
+    assert !follows(4_294_966_271, 0) && follows(4_294_966_271, 4_294_966_272) && follows(4_294_966_272, 0)
+}
+
+test "a channel goes on over the wrap, both ways" {
+    let b = t_ready(t_config(), t_ack())?
+    b.c.last_sent = 0xffff_fffe
+    b.c.last_received = .Some(0xffff_fffe)
+    b.number = 0xffff_fffe
+    for i in 0..4 {
+        let out = t_step(mut b, .Request { tag: i, body: [1], timeout_ns: T_MS })
+        let sent = if out[0] is .Transmit(bytes) { bytes.clone() } else { [] }
+        assert read_symmetric(frames_of(sent)[0].rest)?.sequence.number == [0xffff_ffffu32, 0, 1, 2][i]
+        let m = t_chunk(mut b, FINAL, b.last_id, [1])
+        assert t_step(mut b, .Received(m)) == [.Response { tag: i, body: [1] }]
+    }
+    assert b.number == 2
+}
+
+test "request ids skip zero and the ones in use" {
+    let b = t_ready(t_config(), t_ack())?
+    let first = t_request(mut b, 1, 100)
+    b.c.last_request_id = 0xffff_ffff
+    assert first == 2 && t_request(mut b, 2, 100) == 1 && t_request(mut b, 3, 100) == 3
+}
+
+test "every failed check looks the same and closes the channel" {
+    // Each case damages one field of a good response.
+    for (at, value) in [(8u64, 8u8), (12, 1), (16, 0), (16, 200), (20, 77)] {
+        let b = t_ready(t_config(), t_ack())?
+        let id = t_request(mut b, 1, 100)
+        let m = t_chunk(mut b, FINAL, id, [1])
+        m[at] = value
+        let out = t_step(mut b, .Received(m))
+        assert out.len() == 3
+        assert out[0] is .Transmit(_) && out[1] == .Failed { tag: 1, error: .SecurityFailed }
+        assert out[2] == .Closed(.SecurityFailed)
+        assert b.c.phase() == .Closed && b.c.next_deadline() == .None
+        assert t_step(mut b, .Request { tag: 2, body: [], timeout_ns: 1 }) == [.Failed { tag: 2, error: .Closed }]
+    }
+}
+
+test "messages can't be interleaved" {
+    let b = t_ready(t_config(), t_ack())?
+    let first = t_request(mut b, 1, 100)
+    let second = t_request(mut b, 2, 100)
+    let m = t_chunk(mut b, INTERMEDIATE, first, [1])
+    m.append_move(t_chunk(mut b, FINAL, second, [1]))
+    assert closed_with(t_step(mut b, .Received(m))) == .Some(.SecurityFailed)
+}
+
+test "an aborted response fails its request only" {
+    let b = t_ready(t_config(), t_ack())?
+    let first = t_request(mut b, 1, 100)
+    let second = t_request(mut b, 2, 100)
+    let m = t_chunk(mut b, INTERMEDIATE, first, [1, 2])
+    m.append_move(t_chunk(mut b, ABORT, first, error_body(0x80B9_0000, "too big")))
+    m.append_move(t_chunk(mut b, FINAL, second, [3]))
+    let why = PeerError { status: balaur.status.BAD_RESPONSE_TOO_LARGE, reason: .Some("too big") }
+    assert t_step(mut b, .Received(m)) == [.Failed { tag: 1, error: .Aborted(why) }, .Response { tag: 2, body: [3] }]
+}
+
+test "error messages end the channel, with or without a usable reason" {
+    let b = t_idle(t_config())?
+    t_step(mut b, .Connected)
+    let out = t_step(mut b, .Received(error_frame(0x8083_0000, "no such endpoint")))
+    let status = balaur.status.BAD_TCP_ENDPOINT_URL_INVALID
+    assert out == [.Closed(.Server(PeerError { status, reason: .Some("no such endpoint") }))]
+    let long: str = ""
+    for _ in 0..4097 { long.push("x") }
+    let b = t_ready(t_config(), t_ack())?
+    let out = t_step(mut b, .Received(error_frame(0x8083_0000, long)))
+    assert out == [.Closed(.Server(PeerError { status, reason: .None }))]
+}
+
+test "a server can refuse to open the channel" {
+    let b = t_idle(t_config())?
+    t_step(mut b, .Connected)
+    t_step(mut b, .Received(t_ack()))
+    let fault = balaur.ua.ServiceFault {
+        response_header: balaur.ua.ResponseHeader { service_result: balaur.status.BAD_SECURITY_POLICY_REJECTED },
+    }
+    let sequence = Sequence { number: 1, request_id: 1 }
+    let m = open_frame(0, SecurityPolicy.None.uri(), sequence, encode_message(fault, Limits {})?)
+    let out = t_step(mut b, .Received(m))
+    assert out == [.Closed(.Refused { status: balaur.status.BAD_SECURITY_POLICY_REJECTED })]
+}
+
+test "bad answers to the opening are refused" {
+    let small = t_idle(t_config())?
+    t_step(mut small, .Connected)
+    assert closed_with(t_step(mut small, .Received(sizes_frame(8191, 8192, 0, 0)))) == .Some(.BadNegotiation)
+
+    let twice = t_ready(t_config(), t_ack())?
+    assert closed_with(t_step(mut twice, .Received(t_ack()))) == .Some(.Unexpected)
+
+    let no_time = t_idle(t_config())?
+    t_step(mut no_time, .Connected)
+    t_step(mut no_time, .Received(t_ack()))
+    let m = t_open(mut no_time, 1, T_TOKEN, 0)
+    assert closed_with(t_step(mut no_time, .Received(m))) == .Some(.BadNegotiation)
+
+    let policy = t_idle(t_config())?
+    t_step(mut policy, .Connected)
+    t_step(mut policy, .Received(t_ack()))
+    let sequence = Sequence { number: 1, request_id: 1 }
+    let m = open_frame(T_CHANNEL, SecurityPolicy.Basic256Sha256.uri(), sequence, [])
+    assert closed_with(t_step(mut policy, .Received(m))) == .Some(.SecurityFailed)
+
+    // An OPN that nobody asked for.
+    let extra = t_ready(t_config(), t_ack())?
+    let m = t_open(mut extra, 1, T_TOKEN + 1, 1000)
+    assert closed_with(t_step(mut extra, .Received(m))) == .Some(.Unexpected)
+}
+
+test "invalid lengths in the asymmetric header close the channel" {
+    // The first byte of the lengths of policy URI, certificate and thumbprint.
+    let uri = SecurityPolicy.None.uri().len()
+    for (at, value) in [(12u64, 0xfeu8), (16 + uri, 0xfe), (20 + uri, 0xfe), (20 + uri, 0)] {
+        let b = t_idle(t_config())?
+        t_step(mut b, .Connected)
+        t_step(mut b, .Received(t_ack()))
+        let m = t_open(mut b, 1, T_TOKEN, 1000)
+        m[at] = value
+        if value == 0 { m[at + 1] = 0 }
+        let why = closed_with(t_step(mut b, .Received(m)))
+        assert why == .Some(.SecurityFailed)
+    }
+}
+
+test "the token is renewed after 75 % of its lifetime" {
+    let b = t_ready(t_config(), t_ack())?
+    assert b.c.next_deadline() == .Some(750 * T_MS)
+    b.ns = 750 * T_MS - 1
+    assert t_step(mut b, .Tick).len() == 0
+    b.ns += 1
+    let out = t_step(mut b, .Tick)
+    let sent = if out[0] is .Transmit(bytes) { bytes.clone() } else { [] }
+    let chunk = read_open(frames_of(sent)[0].rest)?
+    assert chunk.channel_id == T_CHANNEL && chunk.sequence.number == 2
+    assert decode_message<balaur.ua.OpenSecureChannelRequest>(chunk.body, Limits {})?.request_type == .Renew
+    assert b.c.next_deadline() == .Some(850 * T_MS) && t_step(mut b, .Tick).len() == 0
+
+    let renewal = b.last_id
+    let id = t_request(mut b, 1, 5000)
+    let other = t_request(mut b, 2, 5000)
+    let m = t_open(mut b, renewal, T_TOKEN + 1, 1000)
+    assert t_step(mut b, .Received(m)) == [.Renewed]
+
+    // The client uses the new token at once.
+    let out = t_step(mut b, .Request { tag: 3, body: [], timeout_ns: 5000 * T_MS })
+    let sent = if out[0] is .Transmit(bytes) { bytes.clone() } else { [] }
+    assert read_symmetric(frames_of(sent)[0].rest)?.token_id == T_TOKEN + 1
+
+    // The server may still use the old one, until it has used the new one.
+    let m = t_chunk(mut b, FINAL, id, [1])
+    assert t_step(mut b, .Received(m)) == [.Response { tag: 1, body: [1] }]
+    b.token = T_TOKEN + 1
+    let m = t_chunk(mut b, FINAL, other, [2])
+    assert t_step(mut b, .Received(m)) == [.Response { tag: 2, body: [2] }]
+    b.token = T_TOKEN
+    let m = t_chunk(mut b, FINAL, b.last_id, [3])
+    assert closed_with(t_step(mut b, .Received(m))) == .Some(.SecurityFailed)
+}
+
+test "the old token is accepted for 25 % longer than its lifetime and no more" {
+    for (ns, good) in [(1250 * T_MS - 1, true), (1250 * T_MS, false)] {
+        let b = t_ready(t_config(), t_ack())?
+        let id = t_request(mut b, 1, 5000)
+        b.ns = 750 * T_MS
+        t_step(mut b, .Tick)
+        let m = t_open(mut b, b.last_id, T_TOKEN + 1, 1000)
+        t_step(mut b, .Received(m))
+        b.ns = ns
+        let m = t_chunk(mut b, FINAL, id, [1])
+        let out = t_step(mut b, .Received(m))
+        assert good == (out == [.Response { tag: 1, body: [1] }])
+        assert good == (closed_with(out) == .None)
+    }
+}
+
+test "a renewal without an answer closes the channel before the token runs out" {
+    let b = t_ready(t_config(), t_ack())?
+    b.ns = 750 * T_MS
+    t_step(mut b, .Tick)
+    b.ns = 850 * T_MS
+    assert closed_with(t_step(mut b, .Tick)) == .Some(.TimedOut)
+    // Asked for late: the wait ends with the token.
+    let b = t_ready(t_config(), t_ack())?
+    b.ns = 950 * T_MS
+    t_step(mut b, .Tick)
+    assert b.c.next_deadline() == .Some(1000 * T_MS)
+    // Not asked for at all.
+    let b = t_ready(t_config(), t_ack())?
+    b.ns = 1000 * T_MS
+    let out = t_step(mut b, .Request { tag: 1, body: [], timeout_ns: T_MS })
+    assert out[out.len() - 1] == .Failed { tag: 1, error: .Closed } && b.c.phase() == .Closed
+}
+
+test "a renewal can't repeat a token id or change the channel" {
+    for (token, channel) in [(T_TOKEN, T_CHANNEL), (T_TOKEN + 1, T_CHANNEL + 1)] {
+        let b = t_ready(t_config(), t_ack())?
+        b.ns = 750 * T_MS
+        t_step(mut b, .Tick)
+        let m = t_open(mut b, b.last_id, token, 1000)
+        m[8] = channel.to_u8()
+        assert closed_with(t_step(mut b, .Received(m))) == .Some(.SecurityFailed)
+    }
+}
+
+test "opening doesn't wait for ever" {
+    let b = t_idle(t_config())?
+    t_step(mut b, .Connected)
+    b.ns = 100 * T_MS
+    assert t_step(mut b, .Tick) == [.Closed(.TimedOut)]
+    let b = t_idle(t_config())?
+    t_step(mut b, .Connected)
+    b.ns = 60 * T_MS
+    t_step(mut b, .Received(t_ack()))
+    assert b.c.next_deadline() == .Some(160 * T_MS)
+    b.ns = 160 * T_MS
+    assert t_step(mut b, .Tick) == [.Closed(.TimedOut)]
+}
+
+test "a late response is still handed over" {
+    let b = t_ready(t_config(), t_ack())?
+    let id = t_request(mut b, 9, 10)
+    assert b.c.next_deadline() == .Some(10 * T_MS)
+    b.ns = 10 * T_MS
+    assert t_step(mut b, .Tick) == [.Failed { tag: 9, error: .TimedOut }]
+    assert b.c.in_flight() == 1 && b.c.next_deadline() == .Some(750 * T_MS)
+    let m = t_chunk(mut b, FINAL, id, [7])
+    assert t_step(mut b, .Received(m)) == [.Late { tag: 9, body: [7] }]
+    // Its id is unknown from now on.
+    let m = t_chunk(mut b, FINAL, id, [7])
+    assert closed_with(t_step(mut b, .Received(m))) == .Some(.SecurityFailed)
+}
+
+test "requests in flight are limited" {
+    let config = t_config()
+    config.max_in_flight = 2
+    let b = t_ready(config, t_ack())?
+    t_request(mut b, 1, 100)
+    t_request(mut b, 2, 100)
+    assert t_step(mut b, .Request { tag: 3, body: [], timeout_ns: T_MS }) == [.Failed { tag: 3, error: .TooManyRequests }]
+}
+
+test "closing says goodbye once" {
+    let b = t_ready(t_config(), t_ack())?
+    t_request(mut b, 4, 100)
+    let out = t_step(mut b, .Close)
+    assert out.len() == 3 && out[1] == .Failed { tag: 4, error: .Closed } && out[2] == .Closed(.Closed)
+    let sent = if out[0] is .Transmit(bytes) { bytes.clone() } else { [] }
+    let frames = frames_of(sent)
+    assert frames.len() == 1 && frames[0].kind == .Close && frames[0].flag == FINAL
+    decode_message<balaur.ua.CloseSecureChannelRequest>(frames[0].rest[16..frames[0].rest.len()].to_vec(), Limits {})?
+    assert t_step(mut b, .Close).len() == 0
+    // Nobody is left to say goodbye to.
+    let b = t_ready(t_config(), t_ack())?
+    assert t_step(mut b, .Lost(.Ended)) == [.Closed(.Link(.Ended))]
+}
+
+test "actions don't show message bytes" {
+    assert "${Action.Transmit([1, 2])}" == "Transmit(2 bytes)"
+    assert "${Action.Response { tag: 3, body: [250] }}" == "Response { tag: 3, body: 1 bytes }"
+}
+
+test "damaged streams never trap" {
+    verify.property(seed: 2, trials: 3000) { mut t =>
+        let b = t_ready(t_config(), t_ack()) ?? { return false }
+        let id = t_request(mut b, 1, 100)
+        b.ns = 750 * T_MS
+        t_step(mut b, .Tick)
+        let m = t_open(mut b, b.last_id, T_TOKEN + 1, 1000)
+        m.append_move(t_chunk(mut b, INTERMEDIATE, id, [1, 2, 3]))
+        m.append_move(t_chunk(mut b, ABORT, id, error_body(1, "abc")))
+        m.append_move(error_frame(5, "def"))
+        for _ in 0..t.uint_span(1, 4) { m[t.uint_span(0, m.len() - 1)] = t.draw<u8>() }
+        m.truncate(t.uint_span(0, m.len()))
+        while m.len() > 0 {
+            let n = t.uint_span(1, m.len())
+            t_step(mut b, .Received(m[0..n].to_vec()))
+            m.drop_front(n)
+        }
+        // Held bytes are bounded by one chunk.
+        b.c.reader.held.len() <= 65_536
+    }
+}
+
+test "random bytes never trap" {
+    verify.property(seed: 3, trials: 3000) { mut t =>
+        let b = t_idle(t_config()) ?? { return false }
+        t_step(mut b, .Connected)
+        if t.draw<bool>() { t_step(mut b, .Received(t_ack())) }
+        let kinds = ["ACK", "ERR", "OPN", "MSG", "CLO", "HEL"]
+        let m = std.bytes.of_str(kinds[t.uint_span(0, 5)])
+        m.push(FINAL)
+        let n = t.uint_span(0, 80)
+        m.append_copy([(n + 8).to_u8(), 0, 0, 0])
+        for _ in 0..n { m.push(if t.draw<bool>() { 0 } else { t.draw<u8>() }) }
+        t_step(mut b, .Received(m))
+        true
+    }
+}

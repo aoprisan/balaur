@@ -1,0 +1,576 @@
+/// A small server behind `Link`, for tests: it answers real bytes with real bytes, enforces the
+/// limits it announces, counts its continuation points, and can misbehave on request.
+///
+/// Node n of namespace 1 has `references[n]` references, to nodes of namespace 2. Reading a node
+/// gives its number, and nodes of namespace 9 don't exist. Nodes with an odd number can't be written.
+namespace balaur
+
+@derive(Copy, Eq, Show)
+priv enum Mischief {
+    Fault(u32)
+    /// The usual response with a bad result in its header.
+    BadHeader(u32)
+    Silence
+    /// The right answer after this many ms.
+    Late(u64)
+    /// The right answer without its last result.
+    OneShort
+    /// A message of another type.
+    WrongType
+    HangUp
+}
+
+priv struct ToyConfig {
+    priv limits: OperationLimits = OperationLimits {}
+    /// Continuation points it really has, whatever it announces.
+    priv points: u64 = 1000
+    /// References in one response for one node, unless the client asks for fewer.
+    priv page: u64 = 1000
+    priv references: Vec<u64> = []
+    /// Never gives a reference, and always promises more.
+    priv endless: bool = false
+    /// Applies to one request of a session, counted from 0 for CreateSession.
+    priv mischief: Option<(u64, Mischief)> = .None
+    priv logins: Vec<balaur.ua.UserTokenPolicy> = [balaur.ua.UserTokenPolicy { policy_id: .Some("anon") }]
+    priv session_timeout: f64 = 60_000.0
+    priv max_request: u32 = 0
+    /// How often the watched values change; 0 for never.
+    priv change_ms: u64 = 0
+    /// Most messages kept for Republish; 0 for a server without that.
+    priv keep: u64 = 100
+    /// For the first, second... response with notifications. Later ones are sent.
+    priv fates: Vec<ToyFate> = []
+    priv publish_max: u64 = 100
+    priv subscriptions: u64 = 100
+    priv transfer: bool = true
+    /// The publishing interval that it claims to use.
+    priv revised: Option<f64> = .None
+    /// The first Republish requests that get no answer.
+    priv mute_republish: u64 = 0
+    priv token_ms: u32 = 3_600_000
+    /// A second endpoint, besides the one without security.
+    priv secured: Option<(SecurityPolicy, SecurityMode)> = .None
+    priv certificate: Vec<u8> = toy_server()
+    priv secured_logins: Vec<balaur.ua.UserTokenPolicy> = [balaur.ua.UserTokenPolicy { policy_id: .Some("anon") }]
+    priv lie: ToyLie = .Nothing
+}
+
+/// What a dishonest server, or somebody in between, does.
+@derive(Copy, Eq, Show)
+priv enum ToyLie {
+    Nothing
+    /// The first answer about endpoints, which nobody signs, says less than the one of CreateSession.
+    HidesLogin
+    HidesEndpoint
+    ChangesLevel
+    /// In CreateSession.
+    BadSignature
+    NoSignature
+    OtherCertificate
+    /// No certificate in the CreateSession response, only in the endpoints.
+    NoCertificate
+    ShortNonce
+    LongNonce
+    /// In ActivateSession.
+    NoNextNonce
+}
+
+@derive(Copy)
+priv struct ToyPoint { priv id: u32, priv node: u64, priv from: u64, priv page: u64 }
+
+priv struct Toy {
+    priv config: ToyConfig
+    priv reader: FrameReader
+    /// Chunks of the request that isn't complete yet.
+    priv partial: Vec<u8>
+    priv number: u32
+    /// Answers with the time to send them and their request id.
+    priv due: Vec<(u64, u32, Vec<u8>)>
+    /// Bytes that can go out now.
+    priv out: Vec<u8>
+    /// Bodies of all requests except those for the channel.
+    priv requests: Vec<Vec<u8>>
+    priv open: Vec<ToyPoint>
+    priv last_point: u32
+    /// The most points that were open at once.
+    priv peak: u64
+    /// The connection is broken.
+    priv gone: bool
+    /// Counts connections. Only the newest one works.
+    priv connection: u64
+    priv refuse: u64
+    /// Token of the channel.
+    priv token: u32
+    /// Tokens of the sessions, and how many there have been.
+    priv sessions: Vec<NodeId>
+    priv last_session: u32
+    priv feed: ToyFeed
+    /// The client's certificate, if the channel is secured.
+    priv client: Vec<u8>
+    priv keys: Vec<TokenKeys>
+    /// Counts nonces. The last one is made from it.
+    priv nonces: u32
+    /// The last one that the session got.
+    priv session_nonce: Vec<u8>
+}
+
+/// The security of the connection in use, `.None` if it has none.
+priv fn toy_security(t: Toy) -> Option<(SecurityPolicy, SecurityMode)> {
+    if t.client.len() == 0 { .None } else { t.config.secured }
+}
+
+priv fn toy_nonce(t: Toy) -> Vec<u8> { toy_stretch([0x6e, t.nonces.to_u8()], NONCE_LEN) }
+
+priv fn toy_peers(t: Toy) -> Peers {
+    Peers {
+        own: t.config.certificate.clone(), own_bytes: toy_key_bytes(t.config.certificate),
+        other: t.client.clone(), other_bytes: toy_key_bytes(t.client),
+    }
+}
+
+/// Reads an OPN message. The policy in it decides whether the connection is secured.
+priv fn toy_read_open(mut t: Toy, f: Frame) -> Option<OpenChunk> {
+    let h = read_open_header(f.rest) ?? { return .None }
+    if f.rest[h.uri.0..h.uri.1] == std.bytes.of_str(SecurityPolicy.None.uri()) { return .Some(read_open(f.rest) ?? { return .None }) }
+    let (policy, _) = t.config.secured ?? { return .None }
+    t.client = f.rest[h.certificate.0..h.certificate.1].to_vec()
+    let peers = toy_peers(t)
+    provide { ToyCrypto(t.config.certificate.clone()) } { .Some(open_open(policy, peers, f.rest) ?? { return .None }) }
+}
+
+priv fn toy_seal_open(t: Toy, s: Sequence, body: [u8]) -> Vec<u8> {
+    let (policy, _) = toy_security(t) ?? { return open_frame(T_CHANNEL, SecurityPolicy.None.uri(), s, body) }
+    let peers = toy_peers(t)
+    provide { ToyCrypto(t.config.certificate.clone()) } { seal_open(policy, peers, T_CHANNEL, s, body) ?? [] }
+}
+
+priv fn toy_read_chunk(t: Toy, f: Frame) -> Option<(Sequence, Vec<u8>)> {
+    let head = read_symmetric(f.rest) ?? { return .None }
+    let (policy, mode) = toy_security(t) ?? { return .Some((head.sequence, f.rest[16..f.rest.len()].to_vec())) }
+    let i = t.keys.find_index({ k => k.token == head.token_id }) ?? { return .None }
+    provide { ToyCrypto(t.config.certificate.clone()) } {
+        .Some(open_symmetric(policy, mode, t.keys[i].receive, f) ?? { return .None })
+    }
+}
+
+priv fn toy_seal_chunk(t: Toy, flag: u8, h: SymmetricHeader, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let (policy, mode) = toy_security(t) ?? {
+        put_symmetric(mut out, .Message, flag, h, body)
+        return out.into_vec()
+    }
+    let i = t.keys.find_index({ k => k.token == h.token_id }) ?? { return [] }
+    provide { ToyCrypto(t.config.certificate.clone()) } {
+        seal_symmetric(policy, mode, t.keys[i].send, .Message, flag, h, body) ?? []
+    }
+}
+
+priv shareable service ToyLog {
+    fn requests() -> Vec<Vec<u8>>
+    fn open_points() -> u64
+    fn peak_points() -> u64
+    fn act(op: ToyOp) -> u64
+}
+
+priv const TOY_TOKEN: u32 = 4242
+
+priv layer ToyLink(move config: ToyConfig): Link, ToyLog needs { std.sys.Clock, std.sys.Net } {
+    let state: std.sync.Shared<std.sync.Mutex<Toy>> = new_toy(config)
+
+    fn requests() -> Vec<Vec<u8>> { state.with_mutex { mut t => t.requests.clone() } }
+    fn open_points() -> u64 { state.with_mutex { mut t => t.open.len() } }
+    fn peak_points() -> u64 { state.with_mutex { mut t => t.peak } }
+
+    fn act(op: ToyOp) -> u64 {
+        let now = std.sys.Clock.now()
+        state.with_mutex { mut t => toy_act(mut t, now, op) }
+    }
+
+    fn connect(_host: str, _port: u16, _deadline_ns: u64) -> Wire fails { LinkError } {
+        let now = std.sys.Clock.now()
+        let made = state.with_mutex { mut t => toy_connect(mut t, now) }
+        if made == 0 { fail .Ended }
+        .Handle(made)
+    }
+
+    fn turn(wire: Wire, out: [u8], mut into: std.bytes.Bytes, max: u64, deadline_ns: u64) -> Turn fails { LinkError } {
+        let now = std.sys.Clock.now()
+        let mine: u64 = match wire { .Handle(n) => n, .Socket(_) => 0 }
+        if state.with_mutex({ mut t => t.connection != mine }) { return Turn { sent: 0, received: 0, ended: true } }
+        if out.len() > 0 {
+            state.with_mutex { mut t => toy_take(mut t, now, out) }
+            return Turn { sent: out.len(), received: 0, ended: false }
+        }
+        let got: Vec<u8> = []
+        let next = state.with_mutex { mut t => toy_give(mut t, now, max, mut got) }
+        if got.len() > 0 {
+            into.push_bytes(got)
+            return Turn { sent: 0, received: got.len(), ended: false }
+        }
+        if state.with_mutex({ mut t => t.gone }) { return Turn { sent: 0, received: 0, ended: true } }
+        // Far enough to be past every timeout.
+        let until = std.num.min<u64>(std.num.min<u64>(next, deadline_ns), now + 3_600_000_000_000)
+        if until > now { std.sys.Clock.sleep(std.time.nanos(until - now)) }
+        Turn { sent: 0, received: 0, ended: false }
+    }
+
+    fn close(move wire: Wire) {
+        match move wire {
+            .Handle(_) => ()
+            .Socket(fd) => std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn new_toy(config: ToyConfig) -> std.sync.Shared<std.sync.Mutex<Toy>> {
+    std.sync.Shared.new_mutex(Toy {
+        config: config.clone(), reader: FrameReader { held: [] }, partial: [], number: 50, due: [], out: [], requests: [], open: [],
+        last_point: 0, peak: 0, gone: false, connection: 0, refuse: 0, token: T_TOKEN, sessions: [], last_session: 0, feed: ToyFeed {},
+        client: [], keys: [], nonces: 0, session_nonce: [],
+    })
+}
+
+/// The number of the new connection, or 0 if it's refused.
+priv fn toy_connect(mut t: Toy, now: u64) -> u64 {
+    toy_advance(mut t, now)
+    if t.refuse > 0 { t.refuse -= 1; return 0 }
+    t.reader = FrameReader { held: [] }
+    t.partial = []
+    t.due = []
+    t.out = []
+    t.gone = false
+    t.token = T_TOKEN
+    t.client = []
+    t.keys = []
+    t.connection += 1
+    t.connection
+}
+
+/// Gives what is due, and when the next bytes will be.
+priv fn toy_give(mut t: Toy, now: u64, max: u64, mut got: Vec<u8>) -> u64 {
+    toy_advance(mut t, now)
+    let next = toy_next(t)
+    if t.gone { return next }
+    let waiting: Vec<(u64, u32, Vec<u8>)> = []
+    for (due, id, answer) in t.due.clone() {
+        if due <= now { toy_frames(mut t, id, answer) } else {
+            next = std.num.min<u64>(next, due)
+            waiting.push((due, id, answer.clone()))
+        }
+    }
+    t.due = waiting
+    let n = std.num.min<u64>(t.out.len(), max)
+    got.append_copy(t.out[0..n].to_vec())
+    t.out.drop_front(n)
+    next
+}
+
+/// Sends an answer in small chunks, to have several. Sequence numbers follow the order of sending.
+priv fn toy_frames(mut t: Toy, id: u32, answer: [u8]) {
+    let at: u64 = 0
+    while true {
+        let end = std.num.min<u64>(answer.len(), at + 8000)
+        let flag = if end == answer.len() { FINAL } else { INTERMEDIATE }
+        let sequence = Sequence { number: toy_number(mut t), request_id: id }
+        let head = SymmetricHeader { channel_id: T_CHANNEL, token_id: t.token - 1, sequence }
+        t.out.append_move(toy_seal_chunk(t, flag, head, answer[at..end]))
+        at = end
+        if flag == FINAL { return }
+    }
+}
+
+priv fn toy_take(mut t: Toy, now: u64, bytes: [u8]) {
+    toy_advance(mut t, now)
+    if t.gone { return }
+    feed_frames(mut t.reader, bytes.to_vec())
+    while true {
+        let found = next_frame(mut t.reader, MAX_BUFFER) ?? { return }
+        let f = found ?? { return }
+        match f.kind {
+            .Hello => t.out.append_move(t_ack())
+            .Open => {
+                let opened = toy_read_open(mut t, f) ?? { return }
+                let id = opened.sequence.request_id
+                let token = t.token
+                t.token += 1
+                let nonce: Option<Vec<u8>> = .None
+                if toy_security(t) is .Some((policy, _)) {
+                    let q = t_decoded<balaur.ua.OpenSecureChannelRequest>(opened.body) ?? { return }
+                    let theirs = q.client_nonce ?? []
+                    t.nonces += 1
+                    let own = toy_nonce(t)
+                    t.keys.push(TokenKeys {
+                        token, send: derive_keys(policy, theirs, own), receive: derive_keys(policy, own, theirs),
+                    })
+                    nonce = .Some(own)
+                }
+                let body = encode_message(balaur.ua.OpenSecureChannelResponse {
+                    security_token: balaur.ua.ChannelSecurityToken {
+                        channel_id: T_CHANNEL, token_id: token, revised_lifetime: t.config.token_ms,
+                    },
+                    server_nonce: nonce,
+                }, Limits {}) ?? []
+                let sequence = Sequence { number: toy_number(mut t), request_id: id }
+                t.out.append_move(toy_seal_open(t, sequence, body))
+            }
+            .Message => {
+                let (sequence, part) = toy_read_chunk(t, f) ?? { return }
+                let id = sequence.request_id
+                t.partial.append_copy(part)
+                if f.flag == FINAL {
+                    let body = t.partial.clone()
+                    t.partial = []
+                    toy_request(mut t, now, id, body)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn toy_number(mut t: Toy) -> u32 {
+    t.number = next_sequence(t.number)
+    t.number
+}
+
+priv fn toy_request(mut t: Toy, now: u64, id: u32, body: Vec<u8>) {
+    let n = t.requests.len()
+    t.requests.push(body.clone())
+    let mischief: Option<Mischief> = if t.config.mischief is .Some((at, m)) && at == n { .Some(m) } else { .None }
+    let due = now
+    match mischief {
+        .Some(.HangUp) => { t.gone = true; return }
+        .Some(.Silence) => return
+        .Some(.Late(ms)) => due = now + ms * T_MS
+        _ => ()
+    }
+    if !(mischief is .Some(.Fault(_))) && !(mischief is .Some(.WrongType)) {
+        if t_decoded<balaur.ua.PublishRequest>(body) is .Some(q) { toy_publish(mut t, now, id, q); return }
+    }
+    if t.feed.republished < t.config.mute_republish && t_decoded<balaur.ua.RepublishRequest>(body) is .Some(_) {
+        t.feed.republished += 1
+        return
+    }
+    let answer = match mischief {
+        .Some(.Fault(code)) => t_fault(code)
+        .Some(.WrongType) => t_encoded(balaur.ua.CloseSecureChannelRequest {})
+        _ => toy_answer(mut t, now, body, mischief)
+    }
+    t.due.push((due, id, answer))
+}
+
+priv fn t_encoded<T: Codec + Structure>(x: T) -> Vec<u8> { encode_message(x, Limits {}) ?? [] }
+
+priv fn t_fault(code: u32) -> Vec<u8> { t_encoded(balaur.ua.ServiceFault { response_header: t_result(code) }) }
+
+priv fn t_result(code: u32) -> balaur.ua.ResponseHeader {
+    balaur.ua.ResponseHeader { service_result: StatusCode { code } }
+}
+
+/// Decodes a request if it is a `T`.
+priv fn t_decoded<T: Codec + Structure>(body: [u8]) -> Option<T> {
+    match move (try decode_message<T>(body.to_vec(), Limits {})) { .Ok(x) => .Some(x), .Err(_) => .None }
+}
+
+priv fn too_many(limit: u32, n: u64) -> bool { limit != 0 && n > limit.to_u64() }
+
+/// Takes the last one away for `OneShort`.
+priv fn shorten<T>(mut xs: Vec<T>, m: Option<Mischief>) { if m == .Some(.OneShort) { let _ = try xs.pop() } }
+
+priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec<u8> {
+    let header = if m is .Some(.BadHeader(code)) { t_result(code) } else { balaur.ua.ResponseHeader {} }
+    let refused = t_fault(balaur.status.BAD_TOO_MANY_OPERATIONS.code)
+    if t_decoded<balaur.ua.GetEndpointsRequest>(body) is .Some(_) {
+        return t_encoded(balaur.ua.GetEndpointsResponse { response_header: header, endpoints: .Some(toy_endpoints(t, true)) })
+    }
+    if toy_subscription_answer(mut t, now, body, header.clone(), m) is .Some(answer) { return answer }
+    if t_decoded<balaur.ua.CreateSessionRequest>(body) is .Some(q) {
+        t.nonces += 1
+        t.session_nonce = toy_nonce(t)
+        let nonce = t.session_nonce.clone()
+        if t.config.lie == .ShortNonce { nonce.truncate(31) }
+        if t.config.lie == .LongNonce { nonce = Vec.filled(129, 1) }
+        let signature = balaur.ua.SignatureData {}
+        if toy_security(t) is .Some((policy, _)) {
+            let proof = proof_data(q.client_certificate ?? [], q.client_nonce ?? [])
+            signature.signature = .Some(toy_signature(policy, t.config.certificate, proof))
+            if t.config.lie == .BadSignature { signature.signature = .Some(toy_signature(policy, t.config.certificate, [])) }
+            if t.config.lie == .NoSignature { signature = balaur.ua.SignatureData {} }
+        }
+        let token = NodeId.numeric(0, TOY_TOKEN + t.last_session)
+        t.last_session += 1
+        t.sessions.push(token.clone())
+        return t_encoded(balaur.ua.CreateSessionResponse {
+            response_header: header,
+            session_id: NodeId.numeric(1, 77),
+            authentication_token: token,
+            revised_session_timeout: t.config.session_timeout,
+            server_endpoints: .Some(toy_endpoints(t, false)),
+            server_nonce: .Some(nonce),
+            server_certificate: match t.config.lie {
+                .OtherCertificate => .Some(toy_certificate("other", 256))
+                .NoCertificate => .None
+                _ => .Some(t.config.certificate.clone())
+            },
+            server_signature: signature,
+            max_request_message_size: t.config.max_request,
+        })
+    }
+    if t_decoded<balaur.ua.ActivateSessionRequest>(body) is .Some(q) {
+        let token = q.request_header.authentication_token
+        if !toy_logged_in(t, token) { return t_fault(balaur.status.BAD_SESSION_ID_INVALID.code) }
+        if toy_security(t) is .Some((policy, _)) {
+            let expected = toy_signature(policy, t.client, proof_data(t.config.certificate, t.session_nonce))
+            if q.client_signature.signature != .Some(expected) {
+                return t_fault(balaur.status.BAD_APPLICATION_SIGNATURE_INVALID.code)
+            }
+        }
+        let kept: Vec<ToyAsk> = []
+        for a in t.feed.asks { if a.connection == t.connection { kept.push(a.clone()) } }
+        t.feed.asks = kept
+        t.nonces += 1
+        t.session_nonce = toy_nonce(t)
+        let next: Option<Vec<u8>> = if t.config.lie == .NoNextNonce { .None } else { .Some(t.session_nonce.clone()) }
+        return t_encoded(balaur.ua.ActivateSessionResponse { response_header: header, server_nonce: next })
+    }
+    if t_decoded<balaur.ua.CloseSessionRequest>(body) is .Some(_) {
+        t.open = []
+        return t_encoded(balaur.ua.CloseSessionResponse { response_header: header })
+    }
+    if t_decoded<balaur.ua.ReadRequest>(body) is .Some(q) {
+        let items = q.nodes_to_read ?? []
+        if too_many(t.config.limits.read, items.len()) { return refused }
+        let results: Vec<DataValue> = []
+        for i in items { results.push(toy_read(t, i.node_id)) }
+        shorten(mut results, m)
+        return t_encoded(balaur.ua.ReadResponse { response_header: header, results: .Some(results) })
+    }
+    if t_decoded<balaur.ua.WriteRequest>(body) is .Some(q) {
+        let items = q.nodes_to_write ?? []
+        if too_many(t.config.limits.write, items.len()) { return refused }
+        let results: Vec<StatusCode> = []
+        for i in items { results.push(if t_num(i.node_id) % 2 == 1 { balaur.status.BAD_NOT_WRITABLE } else { StatusCode {} }) }
+        shorten(mut results, m)
+        return t_encoded(balaur.ua.WriteResponse { response_header: header, results: .Some(results) })
+    }
+    if t_decoded<balaur.ua.TranslateBrowsePathsToNodeIdsRequest>(body) is .Some(q) {
+        let items = q.browse_paths ?? []
+        if too_many(t.config.limits.translate, items.len()) { return refused }
+        let results: Vec<balaur.ua.BrowsePathResult> = []
+        for i in items {
+            let target = NodeId.numeric(3, t_num(i.starting_node).to_u32())
+            results.push(balaur.ua.BrowsePathResult { targets: .Some([
+                balaur.ua.BrowsePathTarget { target_id: ExpandedNodeId { node: target }, remaining_path_index: PATH_COMPLETE },
+            ]) })
+        }
+        shorten(mut results, m)
+        return t_encoded(balaur.ua.TranslateBrowsePathsToNodeIdsResponse { response_header: header, results: .Some(results) })
+    }
+    if t_decoded<balaur.ua.BrowseRequest>(body) is .Some(q) {
+        let items = q.nodes_to_browse ?? []
+        if too_many(t.config.limits.browse, items.len()) { return refused }
+        let asked = q.requested_max_references_per_node.to_u64()
+        let page = if asked == 0 { t.config.page } else { std.num.min<u64>(asked, t.config.page) }
+        let results: Vec<balaur.ua.BrowseResult> = []
+        for i in items { results.push(toy_page(mut t, t_num(i.node_id), 0, page)) }
+        shorten(mut results, m)
+        return t_encoded(balaur.ua.BrowseResponse { response_header: header, results: .Some(results) })
+    }
+    if t_decoded<balaur.ua.BrowseNextRequest>(body) is .Some(q) {
+        let points = q.continuation_points ?? []
+        if too_many(t.config.limits.browse, points.len()) { return refused }
+        let results: Vec<balaur.ua.BrowseResult> = []
+        for p in points {
+            let i = t.open.find_index({ o => p is .Some(raw) && o.id == t_u32(raw) }) ?? {
+                results.push(balaur.ua.BrowseResult { status_code: balaur.status.BAD_CONTINUATION_POINT_INVALID })
+                continue
+            }
+            let o = t.open.remove(i) ?? { continue }
+            if !q.release_continuation_points { results.push(toy_page(mut t, o.node, o.from, o.page)) }
+        }
+        shorten(mut results, m)
+        return t_encoded(balaur.ua.BrowseNextResponse { response_header: header, results: .Some(results) })
+    }
+    t_fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code)
+}
+
+priv fn toy_endpoint(t: Toy) -> balaur.ua.EndpointDescription {
+    balaur.ua.EndpointDescription {
+        endpoint_url: .Some(T_URL.clone()),
+        server_certificate: if t.config.lie == .NoCertificate { .Some(t.config.certificate.clone()) } else { .None },
+        security_mode: .None,
+        security_policy_uri: .Some(SecurityPolicy.None.uri()),
+        user_identity_tokens: .Some(t.config.logins.clone()),
+        transport_profile_uri: .Some(TCP_BINARY.clone()),
+    }
+}
+
+/// `first` for GetEndpoints, which anybody can change on the way.
+priv fn toy_endpoints(t: Toy, first: bool) -> Vec<balaur.ua.EndpointDescription> {
+    let out = [toy_endpoint(t)].to_vec()
+    let (policy, mode) = t.config.secured ?? { return out }
+    let lie: ToyLie = if first { t.config.lie } else { .Nothing }
+    let e = balaur.ua.EndpointDescription {
+        server: balaur.ua.ApplicationDescription { application_uri: .Some("urn:toy") },
+        server_certificate: .Some(t.config.certificate.clone()),
+        security_mode: mode_on_wire(policy, mode),
+        security_policy_uri: .Some(policy.uri()),
+        security_level: if lie == .ChangesLevel { 1 } else { 9 },
+        user_identity_tokens: .Some(if lie == .HidesLogin { [] } else { t.config.secured_logins.clone() }),
+        transport_profile_uri: .Some(TCP_BINARY.clone()),
+    }
+    out.push(e.clone())
+    if lie != .HidesEndpoint {
+        e.security_policy_uri = .Some("urn:a-better-one")
+        out.push(e)
+    }
+    out
+}
+
+priv fn t_num(n: NodeId) -> u64 { if n.id is .Numeric(i) { i.to_u64() } else { 0 } }
+
+priv fn t_u32(raw: [u8]) -> u32 {
+    if raw.len() != 4 { return 0 }
+    raw[0].to_u32() | raw[1].to_u32() << 8 | raw[2].to_u32() << 16 | raw[3].to_u32() << 24
+}
+
+priv fn toy_read(t: Toy, node: NodeId) -> DataValue {
+    if node.namespace_index == 9 { return DataValue { status: balaur.status.BAD_NODE_ID_UNKNOWN } }
+    let l = t.config.limits
+    let limit: Option<u32> = if node.namespace_index != 0 { .None } else {
+        match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), 11714 => .Some(l.monitored_items), _ => .None }
+    }
+    if limit is .Some(n) {
+        // An optional node that isn't there.
+        return if n == 0 { DataValue { status: balaur.status.BAD_NODE_ID_UNKNOWN } } else { DataValue { value: .UInt32(n) } }
+    }
+    if node == NodeId.numeric(0, 2735) { return DataValue { value: .UInt16(l.continuation_points.to_u16()) } }
+    DataValue {
+        value: .UInt32(t_num(node).to_u32()), source_timestamp: DateTime.from_ticks(1), server_timestamp: DateTime.from_ticks(2),
+    }
+}
+
+priv fn toy_page(mut t: Toy, node: u64, from: u64, page: u64) -> balaur.ua.BrowseResult {
+    if node >= t.config.references.len() { return balaur.ua.BrowseResult { status_code: balaur.status.BAD_NODE_ID_UNKNOWN } }
+    let end = std.num.min<u64>(t.config.references[node], from + page)
+    let paused = t.config.endless || end < t.config.references[node]
+    if paused && t.open.len() >= t.config.points {
+        return balaur.ua.BrowseResult { status_code: balaur.status.BAD_NO_CONTINUATION_POINTS }
+    }
+    let references: Vec<balaur.ua.ReferenceDescription> = []
+    if !t.config.endless { for k in from..end { references.push(toy_reference(node, k)) } }
+    let r = balaur.ua.BrowseResult { references: .Some(references) }
+    if paused {
+        t.last_point += 1
+        let id = std.bytes.Bytes.new()
+        id.push_u32_le(t.last_point)
+        r.continuation_point = .Some(id.into_vec())
+        t.open.push(ToyPoint { id: t.last_point, node, from: end, page })
+        t.peak = std.num.max<u64>(t.peak, t.open.len())
+    }
+    r
+}
+
+priv fn toy_reference(node: u64, k: u64) -> balaur.ua.ReferenceDescription {
+    balaur.ua.ReferenceDescription { node_id: ExpandedNodeId { node: NodeId.numeric(2, (node * 1000 + k).to_u32()) } }
+}

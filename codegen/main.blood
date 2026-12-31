@@ -1,0 +1,77 @@
+/// Generates the OPC UA types of `balaur/ua/` from the official schemas in `codegen/schemas/`.
+///
+/// Run it from the repository's root. With `--check` it writes nothing, and fails if a generated
+/// file isn't what it would write.
+namespace codegen
+
+@derive(Eq, Show)
+pub struct Output { pub path: str, pub text: str }
+
+priv fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    let path = "codegen/schemas/$name"
+    std.sys.Fs.read(path) catch { e => fail Fault { msg: "reading $path: ${e.kind.message()}" } }
+}
+
+pub fn generate() -> Vec<Output> needs { std.sys.Fs } fails { Fault } {
+    let schema = parse_schema(load("Opc.Ua.Types.bsd")?)?
+    let ids = index_ids(parse_csv(load("NodeIds.csv")?, 3)?)?
+    let attributes = parse_csv(load("AttributeIds.csv")?, 2)?
+    let codes = parse_csv(load("StatusCode.csv")?, 3)?
+    [
+        Output { path: "balaur/ua/types.blood", text: emit_types(schema, ids)? }
+        Output { path: "balaur/ua/ids.blood", text: emit_ids(ids, attributes)? }
+        Output { path: "balaur/ua/status.blood", text: emit_status(codes)? }
+    ]
+}
+
+/// The generated files that differ from what the schemas give.
+pub fn stale() -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<str> = []
+    for file in generate()? {
+        let path = file.path
+        let old = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => []
+            e => fail Fault { msg: "reading $path: ${e.kind.message()}" }
+        }
+        if old != std.bytes.of_str(file.text) { out.push(file.path.clone()) }
+    }
+    out
+}
+
+priv fn write_all() -> str needs { std.sys.Fs } fails { Fault } {
+    let report = ""
+    for file in generate()? {
+        let path = file.path
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(file.text)) catch {
+            e => fail Fault { msg: "writing $path: ${e.kind.message()}" }
+        }
+        report.push("wrote $path\n")
+    }
+    report
+}
+
+priv fn run(args: [str]) -> str needs { std.sys.Fs } fails { Fault } {
+    if args.len() == 0 { return write_all()? }
+    if args.len() > 1 || args[0] != "--check" { fail Fault { msg: "usage: codegen [--check]" } }
+    let old = stale()?
+    if old.len() > 0 { fail Fault { msg: "out of date, run `just gen`: ${std.text.join(old, ", ")}" } }
+    "the generated files are up to date\n"
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out(text) catch { _ => fail Fault { msg: "can't write to standard output" } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        try {
+            print(run(std.os.args())?)?
+            0
+        } catch {
+            Fault { msg } => {
+                std.sys.Stdio.eprintln("codegen: $msg")
+                1
+            }
+        }
+    }
+}

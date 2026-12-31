@@ -1,0 +1,159 @@
+/// `balaur.UaCrypto` in pure Blood.
+///
+/// EXPERIMENTAL AND UNAUDITED. Don't protect anything real with it: use `balaur_awslc`. It exists to see
+/// whether Blood can do without a C library here, and to compare the two. docs/phase6.md says what was
+/// checked, and what can't be.
+namespace balaur_experimental_crypto
+
+/// More than any message can have.
+priv const MAX_DATA: u64 = 1 << 30
+
+/// Who the client is: its certificate and the key for it.
+pub struct Identity {
+    priv certificate: Vec<u8>
+    priv key: PrivateKey
+}
+
+impl std.Show for Identity {
+    fn show(_x: Identity, mut s: str) { s.push("<redacted>") }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadIdentity {
+    BadCertificate
+    /// The certificate is for another key.
+    OtherKey
+}
+
+/// `certificate` is DER or PEM.
+pub fn Identity.new(certificate: [u8], move key: PrivateKey) -> Identity fails { BadIdentity } {
+    let der = if certificate.len() > 0 && certificate[0] == 0x30 { certificate.to_vec() } else {
+        balaur_certs.from_pem("CERTIFICATE", certificate) ?? { fail .BadCertificate }
+    }
+    let c = balaur_certs.Certificate.parse(der) catch { _ => fail .BadCertificate }
+    if c.public_key() != key.public { fail .OtherKey }
+    Identity { certificate: der, key }
+}
+
+pub fn Identity.certificate(i: Identity) -> Vec<u8> { i.certificate.clone() }
+
+pub fn Identity.wipe(mut i: Identity) { i.key.wipe() }
+
+/// All three RSA policies, with `own` as the client. EXPERIMENTAL AND UNAUDITED: use `balaur_awslc.AwsLc`.
+pub layer Pure(move own: Identity): balaur.UaCrypto needs { std.sys.Random } {
+    fn check_policy(policy: balaur.SecurityPolicy) fails { balaur.CryptoError } {
+        if policy == .None { fail .Unsupported }
+    }
+    fn random(n: u64) -> Vec<u8> fails { balaur.CryptoError } {
+        if n > MAX_DATA { fail .Failed }
+        random_bytes(n)?
+    }
+    fn certificate() -> Vec<u8> fails { balaur.CryptoError } { own.certificate.clone() }
+    fn key_bytes(certificate: [u8]) -> u64 fails { balaur.CryptoError } { parsed(certificate)?.modulus.len() }
+    fn asymmetric_sign(policy: balaur.SecurityPolicy, data: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        rsa_sign(policy, own.key, data)?
+    }
+    fn asymmetric_verify(policy: balaur.SecurityPolicy, certificate: [u8], data: [u8], signature: [u8]) fails { balaur.CryptoError } {
+        let c = parsed(certificate)?
+        rsa_verify(policy, c.modulus, c.exponent, data, signature)?
+    }
+    fn asymmetric_encrypt(policy: balaur.SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        let c = parsed(certificate)?
+        oaep_encrypt(policy, c.modulus, c.exponent, plain)?
+    }
+    fn asymmetric_decrypt(policy: balaur.SecurityPolicy, cipher: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        oaep_decrypt(policy, own.key, cipher)?
+    }
+    fn symmetric_encrypt(policy: balaur.SecurityPolicy, key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        cbc(true, policy, key, iv, plain)?
+    }
+    fn symmetric_decrypt(policy: balaur.SecurityPolicy, key: [u8], iv: [u8], cipher: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        cbc(false, policy, key, iv, cipher)?
+    }
+}
+
+priv fn parsed(certificate: [u8]) -> balaur_certs.Certificate fails { balaur.CryptoError } {
+    balaur_certs.Certificate.parse(certificate) catch { _ => fail .Failed }
+}
+
+/// The hash is SHA-256, and PSS has a salt as long as that.
+priv fn rsa_sign(policy: balaur.SecurityPolicy, key: PrivateKey, data: [u8]) -> Vec<u8>
+    needs { std.sys.Random } fails { balaur.CryptoError } {
+    if policy == .None { fail .Unsupported }
+    if key.size == 0 { fail .Failed }
+    let hash = std.crypto.sha256(data)
+    let block = if policy == .Aes256Sha256RsaPss { pss_pad(key.size, hash, random_bytes(32)?) } else { pkcs1_pad(key.size, hash) }
+    private_power(key, block)?
+}
+
+/// Everything here is public, so this is what `tls` does for certificates.
+priv fn rsa_verify(policy: balaur.SecurityPolicy, modulus: [u8], exponent: [u8], data: [u8], signature: [u8]) fails { balaur.CryptoError } {
+    if policy == .None { fail .Unsupported }
+    new_public(modulus, exponent)?
+    let hash = std.crypto.sha256(data)
+    if policy == .Aes256Sha256RsaPss {
+        tls.rsa_pss_verify(modulus, exponent, .Sha256, hash, signature) catch { _ => fail .Failed }
+    } else {
+        tls.rsa_pkcs1_verify(modulus, exponent, .Sha256, hash, signature) catch { _ => fail .Failed }
+    }
+}
+
+/// OAEP over as many blocks as `plain` needs. The hash is also the one in MGF1.
+priv fn oaep_encrypt(policy: balaur.SecurityPolicy, modulus: [u8], exponent: [u8], plain: [u8]) -> Vec<u8>
+    needs { std.sys.Random } fails { balaur.CryptoError } {
+    if policy == .None { fail .Unsupported }
+    if plain.is_empty() || plain.len() > MAX_DATA { fail .Failed }
+    let key = new_public(modulus, exponent)?
+    let sha256 = policy == .Aes256Sha256RsaPss
+    let room = key.size - oaep_overhead(sha256)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < plain.len() {
+        let end = std.num.min<u64>(i + room, plain.len())
+        let seed = random_bytes(digest_len(sha256))?
+        let block = oaep_pad(sha256, key.size, plain[i..end], seed)
+        out.append_move(public_power(key, block))
+        std.mem.volatile_zero(mut seed)
+        std.mem.volatile_zero(mut block)
+        i = end
+    }
+    out
+}
+
+/// Every failure is the same one. Which block it was can show in the time, but not why.
+priv fn oaep_decrypt(policy: balaur.SecurityPolicy, key: PrivateKey, cipher: [u8]) -> Vec<u8>
+    needs { std.sys.Random } fails { balaur.CryptoError } {
+    if policy == .None { fail .Unsupported }
+    if key.size == 0 || cipher.is_empty() || cipher.len() > MAX_DATA || cipher.len() % key.size != 0 { fail .Failed }
+    let sha256 = policy == .Aes256Sha256RsaPss
+    let out: Vec<u8> = []
+    // Room for all of it, so that no plaintext stays behind when it grows.
+    out.reserve(cipher.len())
+    let i: u64 = 0
+    while i < cipher.len() {
+        let block: Vec<u8> = match move (try private_power(key, cipher[i..i + key.size])) {
+            .Ok(b) => b
+            .Err(e) => {
+                std.mem.volatile_zero(mut out)
+                fail e
+            }
+        }
+        let (good, start) = oaep_open(sha256, mut block)
+        if good == 1 { for j in start..key.size { out.push(block[j]) } }
+        std.mem.volatile_zero(mut block)
+        if good != 1 {
+            std.mem.volatile_zero(mut out)
+            fail .Failed
+        }
+        i += key.size
+    }
+    out
+}
+
+/// AES-CBC without padding.
+priv fn cbc(encrypt: bool, policy: balaur.SecurityPolicy, key: [u8], iv: [u8], src: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+    let key_len: u64 = match policy { .None => fail .Unsupported, .Aes128Sha256RsaOaep => 16, _ => 32 }
+    if key.len() != key_len || iv.len() != 16 { fail .Failed }
+    if src.len() == 0 || src.len() % 16 != 0 || src.len() > MAX_DATA { fail .Failed }
+    cbc_blocks(encrypt, key, iv, src)
+}

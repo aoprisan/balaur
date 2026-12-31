@@ -1,0 +1,128 @@
+/// The order of notification messages.
+namespace balaur
+
+priv fn numbered(n: u32) -> balaur.ua.NotificationMessage {
+    balaur.ua.NotificationMessage { sequence_number: n, notification_data: .Some([ExtensionObject {}]) }
+}
+
+/// What came out: numbers as they are, late ones with a minus, and lost ones as (first, count).
+priv fn outcome(mut q: Sequencer) -> Vec<str> {
+    let all: Vec<str> = []
+    for p in q.out.clone() {
+        all.push(match p {
+            .Message { message, late } => if late { "-${message.sequence_number}" } else { "${message.sequence_number}" }
+            .Lost { first, count } => "lost $first x$count"
+        })
+    }
+    q.out = []
+    all
+}
+
+test "messages in order pass straight through" {
+    let q = Sequencer {}
+    for n in [1u32, 2, 3] { arrive(mut q, numbered(n)) }
+    note_sent(mut q, 4)
+    assert outcome(mut q) == ["1", "2", "3"] && missing(q) == .None
+}
+
+test "a gap holds back what follows until it's closed" {
+    let q = Sequencer {}
+    arrive(mut q, numbered(1))
+    arrive(mut q, numbered(4))
+    arrive(mut q, numbered(3))
+    arrive(mut q, numbered(3))
+    assert outcome(mut q) == ["1"] && missing(q) == .Some(2)
+    repeat(mut q, numbered(2))
+    assert outcome(mut q) == ["2", "3", "4"] && missing(q) == .None
+    // The first copy of 2 was only slow.
+    arrive(mut q, numbered(2))
+    assert outcome(mut q) == []
+}
+
+test "a keep-alive shows a gap at the end" {
+    let q = Sequencer {}
+    note_sent(mut q, 1)
+    assert missing(q) == .None
+    note_sent(mut q, 3)
+    assert missing(q) == .Some(1)
+    skip_to(mut q, 2)
+    skip_to(mut q, 3)
+    assert outcome(mut q) == ["lost 1 x2"] && missing(q) == .None
+}
+
+test "a message that was given up still comes out" {
+    let q = Sequencer {}
+    arrive(mut q, numbered(2))
+    skip_to(mut q, 2)
+    arrive(mut q, numbered(1))
+    assert outcome(mut q) == ["lost 1 x1", "2", "-1"]
+}
+
+test "numbers go from the highest to 1" {
+    let q = Sequencer { expected: std.u32.MAX, sent: std.u32.MAX }
+    arrive(mut q, numbered(std.u32.MAX))
+    arrive(mut q, numbered(2))
+    assert missing(q) == .Some(1)
+    repeat(mut q, numbered(1))
+    assert outcome(mut q) == ["${std.u32.MAX}", "1", "2"]
+    let q = Sequencer { expected: std.u32.MAX - 1, sent: std.u32.MAX - 1 }
+    skip_to(mut q, 3)
+    assert outcome(mut q) == ["lost ${std.u32.MAX - 1} x4"] && q.expected == 3
+}
+
+test "a server that jumps far ahead costs a bounded number of requests" {
+    let q = Sequencer {}
+    arrive(mut q, numbered(2_000_000_000))
+    let asked: u64 = 0
+    while missing(q) is .Some(n) { skip_to(mut q, after(n)); asked += 1 }
+    assert asked <= MAX_REPAIR + 1
+    assert outcome(mut q) == ["lost 1 x1999999999", "2000000000"]
+}
+
+test "any order, any losses: every number comes out once" {
+    verify.property(seed: 41, trials: 500) { mut t =>
+        let start: u32 = if t.uint_span(0, 1) == 0 { 1 } else { std.u32.MAX - 10 }
+        let q = Sequencer { expected: start, sent: start }
+        let next = start
+        let travelling: Vec<u32> = []
+        // Numbers in the order in which they came out, and how often each was a message or lost.
+        let out: Vec<(u32, bool)> = []
+        let late: Vec<u32> = []
+        let delivered: Vec<u32> = []
+        for _ in 0..t.uint_span(1, 60) {
+            match t.uint_span(0, 4) {
+                0 | 1 => { travelling.push(next); next = after(next) }
+                2 => if travelling.len() > 0 {
+                    let n = travelling.remove(t.uint_span(0, travelling.len() - 1)) ?? 0
+                    delivered.push(n)
+                    arrive(mut q, numbered(n))
+                }
+                3 => if missing(q) is .Some(n) {
+                    if t.uint_span(0, 1) == 0 { delivered.push(n); repeat(mut q, numbered(n)) } else { skip_to(mut q, after(n)) }
+                }
+                _ => note_sent(mut q, next)
+            }
+            for p in q.out.clone() {
+                match p {
+                    .Message { message, late: true } => late.push(message.sequence_number)
+                    .Message { message, .. } => out.push((message.sequence_number, true))
+                    .Lost { first, count } => {
+                        let n = first
+                        for _ in 0..count { out.push((n, false)); n = after(n) }
+                    }
+                }
+            }
+            q.out = []
+        }
+        let n = start
+        for (got, arrived) in out {
+            if got != n { return false }
+            // What was delivered in time isn't called lost.
+            if !arrived && delivered.any({ d => d == got }) && !late.any({ l => l == got }) { return false }
+            if arrived && !delivered.any({ d => d == got }) { return false }
+            n = after(n)
+        }
+        for l in late { if out.any({ o => o.0 == l && o.1 }) { return false } }
+        n == q.expected
+    }
+}

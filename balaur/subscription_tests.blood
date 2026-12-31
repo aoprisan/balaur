@@ -1,0 +1,595 @@
+/// Subscriptions and reconnecting against the server in `toy_subscriptions_tests.blood`, in virtual
+/// time. All nodes there count up together, so missing values show.
+namespace balaur
+
+priv const FAST: SubscriptionSettings = SubscriptionSettings { interval_ms: 100.0, keep_alive_count: 5, lifetime_count: 1000 }
+
+/// Checks a stream of values: each is one more than the last, except where the library says so.
+priv struct Ledger {
+    /// The last value of each handle.
+    priv last: Map<u32, u32> = Map.new()
+    /// Handles that may skip values once.
+    priv excused: Map<u32, bool> = Map.new()
+    priv values: u64 = 0
+    priv lost: u64 = 0
+    priv overflows: u64 = 0
+    priv late: u64 = 0
+    priv recreated: u64 = 0
+    priv ended: u64 = 0
+    priv wrong: Vec<str> = []
+}
+
+priv fn record(mut l: Ledger, handles: [u32], n: Notice) {
+    match n {
+        .Data(d) => for v in d.values {
+            let got: u32 = if v.value.value is .UInt32(x) { x } else { 0 }
+            l.values += 1
+            if v.overflow { l.overflows += 1 }
+            if d.late { l.late += 1; continue }
+            if (try l.last.get(v.handle)) is .Ok(before) {
+                let excused = v.overflow || (l.excused.get(v.handle) ?? false)
+                if got != before + 1 && !(excused && got >= before) { l.wrong.push("handle ${v.handle}: $got after $before") }
+            }
+            l.last.insert(v.handle, got)
+            l.excused.insert(v.handle, false)
+        }
+        .Lost { count, .. } => {
+            l.lost += count.to_u64()
+            for h in handles { l.excused.insert(h, true) }
+        }
+        .Recreated { .. } => {
+            l.recreated += 1
+            for h in handles { l.excused.insert(h, true) }
+        }
+        .Ended { .. } => l.ended += 1
+        _ => ()
+    }
+}
+
+/// Listens for `ms`, and stops at an error.
+priv fn listen_for(mut s: Session, mut l: Ledger, handles: [u32], ms: u64) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let until = std.sys.Clock.now() + ms * T_MS
+    while std.sys.Clock.now() < until {
+        let left = ((until - std.sys.Clock.now() + T_MS - 1) / T_MS).to_u32()
+        if s.next_notice(left)? is .Some(n) { record(mut l, handles, n) }
+    }
+}
+
+/// Always the same bytes, which depend on the seed.
+priv layer ToyRandom(seed: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> { std.rand.stream_bytes(seed, n) }
+}
+
+priv fn n_items(n: u32) -> Vec<MonitorItem> {
+    let out: Vec<MonitorItem> = []
+    for i in 0..n { out.push(watch(NodeId.numeric(1, i))) }
+    out
+}
+
+priv fn handles_of(all: [Monitored]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for m in all { out.push(m.handle) }
+    out
+}
+
+/// A subscription with its items.
+priv struct Watched { priv key: Subscription, priv handles: Vec<u32> }
+
+priv fn start(mut s: Session, settings: SubscriptionSettings, items: u32) -> Watched needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let key = s.subscribe(settings)?
+    let all = s.monitor(key, n_items(items)) catch { MonitorError { error, .. } => fail error }
+    Watched { key, handles: handles_of(all) }
+}
+
+/// Listens to three items for `ms`.
+priv fn run_plain(ms: u64, config: SessionConfig, settings: SubscriptionSettings) -> Ledger
+    needs { Link, UaCrypto, Trust, std.sys.Clock } fails { ClientError } {
+    let s = Session.open(T_URL, .Anonymous, config)?
+    let l = Ledger {}
+    let done: Result<(), ClientError> = try {
+        let b = start(mut s, settings, 3)?
+        listen_for(mut s, mut l, b.handles, ms)?
+    }
+    let _ = s.close()
+    done?
+    l
+}
+
+test "values come in order, several requests wait, and messages are acknowledged" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let l = Ledger {}
+        let done: Result<(), ClientError> = try {
+            let b = start(mut s, FAST, 3)?
+            listen_for(mut s, mut l, b.handles, 10_000)?
+        }
+        let stored = ToyLog.act(.Stored)
+        let most = ToyLog.act(.MostQueued)
+        let _ = s.close()
+        assert done == .Ok(())
+        assert l.wrong == [] && l.lost == 0 && l.overflows == 0 && l.values >= 3 * 245
+        assert most == 3 && stored <= 3
+    }
+}
+
+test "a quiet subscription stays alive for an hour without a notice" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig {}) } {
+        let l = run_plain(3_600_000, SessionConfig {}, SubscriptionSettings { lifetime_count: 30 })?
+        // Only the first values.
+        assert l.values == 3 && l.wrong == [] && l.ended == 0 && l.lost == 0
+    }
+}
+
+test "a lost response is fetched again" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, fates: [.Send, .Drop, .Send, .Drop, .Drop] }) } {
+        let l = run_plain(5000, SessionConfig {}, FAST)?
+        assert l.wrong == [] && l.lost == 0 && l.overflows == 0 && l.values >= 300
+    }
+}
+
+test "a lost response is noticed at the next keep-alive if nothing else changes" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { fates: [.Drop] }) } {
+        let l = run_plain(2000, SessionConfig {}, FAST)?
+        assert l.values == 3 && l.lost == 0
+    }
+}
+
+test "a late response is neither lost nor reported twice" {
+    for ms in [10u64, 150, 250, 1000, 9000] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, fates: [.Send, .Late(ms), .Send, .Late(ms)] }) } {
+            let l = run_plain(12_000, SessionConfig {}, FAST)?
+            assert l.wrong == [] && l.lost == 0 && l.late == 0
+        }
+    }
+}
+
+test "a gap that can't be closed is reported, and the message counts if it still comes" {
+    // The last one comes after its Publish request has timed out.
+    for (fate, late) in [(ToyFate.Drop, 0u64), (.Late(500), 1), (.Late(20_000), 1)] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, keep: 0, fates: [.Send, fate] }) } {
+            let l = run_plain(25_000, SessionConfig {}, FAST)?
+            assert l.wrong == [] && l.lost == 1 && (l.late > 0) == (late > 0)
+        }
+    }
+}
+
+test "the server's queue overflow is reported" {
+    for oldest in [true, false] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 10 }) } {
+            let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+            let l = Ledger {}
+            let done: Result<(), ClientError> = try {
+                let key = s.subscribe(FAST)?
+                let item = watch(NodeId.numeric(1, 1))
+                item.queue_size = 4
+                item.discard_oldest = oldest
+                let all = s.monitor(key, [item]) catch { MonitorError { error, .. } => fail error }
+                listen_for(mut s, mut l, handles_of(all), 2000)?
+            }
+            let _ = s.close()
+            assert done == .Ok(()) && l.wrong == [] && l.overflows >= 15
+        }
+    }
+}
+
+test "a caller who is away for a while misses nothing that the server could keep" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 1000 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let l = Ledger {}
+        let done: Result<(), ClientError> = try {
+            let b = start(mut s, FAST, 2)?
+            for _ in 0..5 {
+                listen_for(mut s, mut l, b.handles, 2000)?
+                // Longer than the time after which a listener would call it silent.
+                std.sys.Clock.sleep(std.time.seconds(25))
+            }
+            listen_for(mut s, mut l, b.handles, 2000)?
+        }
+        let _ = s.close()
+        assert done == .Ok(()) && l.lost == 0
+        for w in l.wrong { assert w == "" }
+    }
+}
+
+test "notices wait while the caller only polls, and no more are asked for than agreed" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 100 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig { max_notices: 5 })?
+        let l = Ledger {}
+        let done: Result<(), ClientError> = try {
+            let b = start(mut s, FAST, 1)?
+            s.poll(5000)?
+            assert s.feed.out.len() >= 5 && s.feed.out.len() <= 8
+            listen_for(mut s, mut l, b.handles, 2000)?
+        }
+        let _ = s.close()
+        assert done == .Ok(()) && l.wrong == [] && l.overflows > 0
+    }
+}
+
+test "the channel's token is renewed while Publish requests wait" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 700, token_ms: 2000 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let l = Ledger {}
+        let done: Result<(), ClientError> = try {
+            let b = start(mut s, FAST, 2)?
+            listen_for(mut s, mut l, b.handles, 60_000)?
+        }
+        let renewals = s.connection.renewals()
+        let _ = s.close()
+        assert done == .Ok(()) && renewals >= 30
+        assert l.wrong == [] && l.lost == 0 && l.overflows == 0 && l.values >= 2 * 84
+        assert ToyLog.act(.Connections) == 1
+    }
+}
+
+test "a server that takes few Publish requests gets fewer" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, publish_max: 2 }) } {
+        let l = run_plain(20_000, SessionConfig { publish_requests: 8 }, FAST)?
+        assert l.wrong == [] && l.lost == 0
+        // Once refused, it stays below the limit.
+        assert ToyLog.requests().len() < 700
+    }
+}
+
+test "a subscription that falls silent is an error" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let l = Ledger {}
+        let done: Result<Subscription, ClientError> = try {
+            let b = start(mut s, FAST, 1)?
+            listen_for(mut s, mut l, b.handles, 1000)?
+            ToyLog.act(.Freeze)
+            b.key
+        }
+        let started = std.sys.Clock.now()
+        let after = try listen_for(mut s, mut l, [], 60_000)
+        let took = (std.sys.Clock.now() - started) / T_MS
+        let _ = s.close()
+        let key = done?
+        assert after == .Err(.SubscriptionSilent(key)) && took <= 11_100
+    }
+}
+
+test "status changes and the end of a subscription are reported" {
+    let gone = balaur.status.BAD_TIMEOUT
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig {}) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let done: Result<Vec<Notice>, ClientError> = try {
+            let b = start(mut s, FAST, 1)?
+            let all: Vec<Notice> = []
+            for op in [ToyOp.Status(0x0040_0000), .Status(gone.code)] {
+                s.poll(1000)?
+                ToyLog.act(op)
+                s.poll(1000)?
+            }
+            while s.next_notice(0)? is .Some(n) { all.push(n) }
+            assert (try s.terms(b.key)) == .Err(.NoSuchSubscription)
+            assert all.len() == 3 && all[1] == .Status { subscription: b.key, status: StatusCode { code: 0x0040_0000 } }
+            assert all[2] == .Ended { subscription: b.key, status: gone }
+            // The next one works.
+            let _next = start(mut s, FAST, 1)?
+            assert s.next_notice(1000)? is .Some(.Data(_))
+            all
+        }
+        let _ = s.close()
+        assert done is .Ok(_)
+    }
+}
+
+test "the server says that it has no subscription" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, publish_max: 3 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let done: Result<bool, ClientError> = try {
+            let b = start(mut s, FAST, 1)?
+            // The server forgets it before the first Publish request comes.
+            ToyLog.act(.Forget)
+            let ended = s.next_notice(5000)? == .Some(.Ended { subscription: b.key, status: balaur.status.BAD_NO_SUBSCRIPTION })
+            ended && s.next_notice(5000)? is .None
+        }
+        let _ = s.close()
+        assert done == .Ok(true)
+    }
+}
+
+test "items are created, changed and deleted in parts" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, limits: OperationLimits { monitored_items: 4 } }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let done: Result<(), ClientError> = try {
+            let key = s.subscribe(FAST)?
+            let items = n_items(10)
+            items[6] = watch(NodeId.numeric(9, 1))
+            let before = ToyLog.requests().len()
+            let all = s.monitor(key, items) catch { MonitorError { error, .. } => fail error }
+            assert ToyLog.requests().len() == before + 3 && all.len() == 10 && ToyLog.act(.Items) == 9
+            for i in 0..10 { assert all[i].status.is_bad() == (i == 6) && all[i].handle == i.to_u32() + 1 }
+            assert all[0].queue_size == 10 && all[0].sampling_ms == 100.0
+            let changes: Vec<ItemChange> = []
+            for h in handles_of(all) { changes.push(ItemChange { handle: h, queue_size: 20 }) }
+            let changed = s.modify_items(key, changes)?
+            for i in 0..10 { assert changed[i].status.is_bad() == (i == 6) && (i == 6 || changed[i].queue_size == 20) }
+            let gone = s.unmonitor(key, handles_of(all))?
+            for i in 0..10 { assert gone[i].is_bad() == (i == 6) }
+            assert ToyLog.act(.Items) == 0
+            assert (try s.monitor(key, [])) == .Ok([])
+        }
+        let _ = s.close()
+        assert done == .Ok(())
+    }
+}
+
+test "settings change, publishing stops and goes on, and a subscription ends" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 500 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let done: Result<(), ClientError> = try {
+            let b = start(mut s, FAST, 1)?
+            let other = s.subscribe(FAST)?
+            let terms = s.modify_subscription(b.key, SubscriptionSettings { interval_ms: 200.0, keep_alive_count: 7, lifetime_count: 70 })?
+            assert terms.interval_ms == 200.0 && terms.keep_alive_count == 7 && terms.lifetime_count == 70 && s.terms(b.key)? == terms
+            assert s.set_publishing([b.key, other], false)? == [StatusCode {}, StatusCode {}]
+            while s.next_notice(0)? is .Some(_) {}
+            assert s.next_notice(3000)? == .None
+            assert s.set_publishing([b.key], true)? == [StatusCode {}]
+            assert s.next_notice(3000)? is .Some(.Data(_))
+            assert s.unsubscribe([b.key, other])? == [StatusCode {}, StatusCode {}] && ToyLog.act(.Subscriptions) == 0
+            while s.next_notice(0)? is .Some(_) {}
+            assert s.next_notice(20_000)? == .None
+            assert (try s.unsubscribe([b.key])) == .Err(.NoSuchSubscription)
+            assert (try s.modify_subscription(b.key, FAST)) == .Err(.NoSuchSubscription)
+        }
+        let _ = s.close()
+        assert done == .Ok(())
+    }
+}
+
+test "a subscription that is created too late is deleted" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { mischief: .Some((OPENING, .Late(11_000))) }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let made = try s.subscribe(FAST)
+        let before = ToyLog.act(.Subscriptions)
+        let polled = try s.poll(3000)
+        let after = ToyLog.act(.Subscriptions)
+        let _ = s.close()
+        assert made == .Err(.Channel(.TimedOut)) && before == 1 && polled == .Ok(()) && after == 0
+    }
+}
+
+test "answers that don't fit are errors" {
+    // Requests after opening: subscribe, monitor, set_publishing.
+    for (at, mischief) in [
+        (0u64, Mischief.WrongType), (1, .OneShort), (1, .WrongType), (1, .Fault(balaur.status.BAD_TIMEOUT.code)), (2, .OneShort), (2, .BadHeader(balaur.status.BAD_TIMEOUT.code)),
+    ] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { mischief: .Some((OPENING + at, mischief)) }) } {
+            let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+            let done: Result<(), ClientError> = try {
+                let b = start(mut s, FAST, 2)?
+                let _ = s.set_publishing([b.key], false)?
+            }
+            let _ = s.close()
+            assert done is .Err(_)
+        }
+    }
+    for interval in [-1.0f64, 0.0 / 0.0, 1.0 / 0.0] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { revised: .Some(interval) }) } {
+            let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+            let made = try s.subscribe(FAST)
+            let left = ToyLog.act(.Subscriptions)
+            let _ = s.close()
+            assert made == .Err(.BadResponse) && left == 0
+        }
+    }
+}
+
+/// Listens for a while, does `ops`, waits for the error, reconnects and listens again.
+priv fn over(ops: [ToyOp], mut l: Ledger, away_ms: u64, config: SessionConfig = SessionConfig {}) -> Result<Reconnected, ClientError>
+    needs { Link, UaCrypto, Trust, ToyLog, std.sys.Clock, std.sys.Random } {
+    let s = match move (try Session.open(T_URL, .Anonymous, config)) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let done: Result<Reconnected, ClientError> = try {
+        let b = start(mut s, FAST, 3)?
+        listen_for(mut s, mut l, b.handles, 1000)?
+        for op in ops { ToyLog.act(op) }
+        assert (try listen_for(mut s, mut l, b.handles, 5000)) is .Err(.Channel(_))
+        std.sys.Clock.sleep(std.time.millis(away_ms.to_i64()))
+        let report = s.reconnect(.Anonymous)?
+        listen_for(mut s, mut l, b.handles, 3000)?
+        assert report.subscriptions.len() == 1 && report.subscriptions[0].subscription == b.key
+        report
+    }
+    let _ = s.close()
+    done
+}
+
+test "after a broken connection the session goes on without a gap" {
+    for away in [0u64, 200, 350] {
+        provide { std.sys.Clock.Test, ToyRandom(3), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40 }) } {
+            let l = Ledger {}
+            let r = over([.Cut], mut l, away)?
+            assert r.same_session && r.attempts == 1 && r.dropped == [] && r.subscriptions[0].fate == .Kept
+            assert l.wrong == [] && l.lost == 0 && l.recreated == 0 && l.values > 250
+        }
+    }
+}
+
+test "a longer interruption overflows the server's queues, and that is reported" {
+    provide { std.sys.Clock.Test, ToyRandom(3), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40 }) } {
+        let l = Ledger {}
+        let r = over([.Cut], mut l, 5000)?
+        assert r.subscriptions[0].fate == .Kept && l.wrong == [] && l.overflows == 3
+    }
+}
+
+test "if the session is gone, the subscription moves to a new one" {
+    provide { std.sys.Clock.Test, ToyRandom(3), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40 }) } {
+        let l = Ledger {}
+        let r = over([.Cut, .DropSession], mut l, 0)?
+        assert !r.same_session && r.subscriptions[0].fate == .Transferred
+        assert l.wrong == [] && l.lost == 0 && l.recreated == 0
+    }
+}
+
+test "after a restart, or without a transfer, the subscription is created anew, and that is reported" {
+    for (ops, transfer) in [([ToyOp.Cut, .Restart], true), ([.Cut, .DropSession], false), ([.Cut, .Forget], true)] {
+        provide { std.sys.Clock.Test, ToyRandom(3), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, transfer }) } {
+            let l = Ledger {}
+            let r = over(ops, mut l, 0)?
+            assert r.subscriptions[0].fate == .Recreated && r.dropped == []
+            assert l.wrong == [] && l.recreated == 1 && l.ended == 0 && l.values > 250
+            // The server uses the same id again. What was received under it before says nothing about the
+            // new subscription's messages.
+            let created: u64 = 0
+            let acks: Option<u64> = .None
+            for body in ToyLog.requests() {
+                if t_decoded<balaur.ua.CreateSubscriptionRequest>(body) is .Some(_) { created += 1 }
+                if created == 2 && acks is .None && t_decoded<balaur.ua.PublishRequest>(body) is .Some(q) {
+                    acks = .Some((q.subscription_acknowledgements ?? []).len())
+                }
+            }
+            assert acks == .Some(0)
+        }
+    }
+}
+
+test "a server that comes back without room for the subscription" {
+    provide { std.sys.Clock.Test, ToyRandom(3), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, subscriptions: 1, transfer: false }) } {
+        let l = Ledger {}
+        // The old one is still there and takes the only place.
+        let r = over([.Cut, .DropSession], mut l, 0)?
+        let status = balaur.status.BAD_TOO_MANY_SUBSCRIPTIONS
+        assert r.subscriptions[0].fate == .Refused { status } && l.ended == 1 && l.wrong == []
+    }
+}
+
+test "reconnecting waits longer each time, and gives up when told" {
+    provide { std.sys.Clock.Test, ToyRandom(3), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let l = Ledger {}
+        let done: Result<Reconnected, ClientError> = try {
+            let b = start(mut s, FAST, 1)?
+            listen_for(mut s, mut l, b.handles, 1000)?
+            ToyLog.act(.Cut)
+            ToyLog.act(.Refuse(7))
+            assert (try listen_for(mut s, mut l, b.handles, 5000)) is .Err(_)
+            let started = std.sys.Clock.now()
+            let backoff = Backoff { first_ms: 100, max_ms: 1000, attempts: 6 }
+            assert (try s.reconnect(.Anonymous, backoff)) is .Err(.Channel(_))
+            // 100, 200, 400, 800 and 1000, of which up to half is left out.
+            let waited = (std.sys.Clock.now() - started) / T_MS
+            assert waited >= 1250 && waited <= 2500
+            // Still unusable, but nothing is forgotten.
+            assert (try s.next_notice(100)) is .Err(_)
+            let r = s.reconnect(.Anonymous, backoff)?
+            listen_for(mut s, mut l, b.handles, 1000)?
+            r
+        }
+        let _ = s.close()
+        let r = done?
+        assert r.attempts == 8 && r.subscriptions[0].fate == .Kept && l.wrong == [] && l.lost == 0
+    }
+}
+
+test "the wait before an attempt is random within its half" {
+    let low: u64 = 1000
+    let high: u64 = 0
+    for seed in 0..50 {
+        provide { ToyRandom(seed) } {
+            let ms = delay_ms(Backoff {}, 1)
+            low = std.num.min<u64>(low, ms)
+            high = std.num.max<u64>(high, ms)
+            assert delay_ms(Backoff { attempts: 0 }, std.u32.MAX) <= 30_000
+        }
+    }
+    assert low >= 250 && low < 300 && high <= 500 && high > 450
+}
+
+test "an item that the new server doesn't have is reported" {
+    provide { std.sys.Clock.Test, ToyRandom(3), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let done: Result<Reconnected, ClientError> = try {
+            let b = start(mut s, FAST, 2)?
+            s.feed.all[0].items[1].item.target.node_id = NodeId.numeric(9, 1)
+            ToyLog.act(.Restart)
+            let r = s.reconnect(.Anonymous)?
+            assert r.dropped == [DroppedItem { subscription: b.key, handle: b.handles[1], status: balaur.status.BAD_NODE_ID_UNKNOWN }]
+            r
+        }
+        let _ = s.close()
+        assert done is .Ok(_)
+    }
+}
+
+test "a Republish without an answer is tried again, then the message counts as lost" {
+    for (mute, lost) in [(1u64, 0u64), (2, 1)] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 1000, fates: [.Send, .Drop], mute_republish: mute }) } {
+            let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+            let l = Ledger {}
+            let errors: u64 = 0
+            let done: Result<(), ClientError> = try {
+                let b = start(mut s, FAST, 1)?
+                for _ in 0..3 { if (try listen_for(mut s, mut l, b.handles, 15_000)) is .Err(e) { assert e == .Channel(.TimedOut); errors += 1 } }
+            }
+            let _ = s.close()
+            assert done == .Ok(()) && errors == 1 && l.lost == lost && l.wrong == [] && l.values > 20
+        }
+    }
+}
+
+test "whatever goes wrong, no value is missing without a notice" {
+    let kept: u64 = 0
+    let transferred: u64 = 0
+    let recreated: u64 = 0
+    let lost: u64 = 0
+    let late: u64 = 0
+    for seed in 0..150 {
+        let r = std.rand.seeded(seed)
+        let fates: Vec<ToyFate> = []
+        for _ in 0..60 {
+            fates.push(match r.below(6) { 0 => .Drop, 1 => .Late(r.below(900)), _ => .Send })
+        }
+        let config = ToyConfig {
+            change_ms: 20 + r.below(200), keep: [0u64, 2, 100][r.below(3)], fates, publish_max: 2 + r.below(5), transfer: r.below(3) > 0,
+            token_ms: 1000 + r.below(5000).to_u32(),
+        }
+        provide { std.sys.Clock.Test, ToyRandom(seed), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config) } {
+            let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+            let l = Ledger {}
+            let done: Result<(), ClientError> = try {
+                let settings = FAST
+                settings.max_per_message = r.below(5).to_u32()
+                let b = start(mut s, settings, 3)?
+                for _ in 0..6 {
+                    if (try listen_for(mut s, mut l, b.handles, r.below(2000))) is .Err(_) {
+                        let report = s.reconnect(.Anonymous)?
+                        match report.subscriptions[0].fate {
+                            .Kept => kept += 1
+                            .Transferred => transferred += 1
+                            _ => recreated += 1
+                        }
+                    }
+                    match r.below(8) {
+                        0 | 1 => { ToyLog.act(.Cut) }
+                        2 => { ToyLog.act(.Cut); ToyLog.act(.DropSession) }
+                        3 => { ToyLog.act(.Restart) }
+                        4 => { ToyLog.act(.Cut); ToyLog.act(.Refuse(r.below(4))) }
+                        _ => 0
+                    }
+                }
+                // Up to date in the end: nothing is stuck. If too many answers were lost at once, it takes a
+                // `SubscriptionSilent` to see that.
+                let behind = true
+                for _ in 0..4 {
+                    if (try listen_for(mut s, mut l, b.handles, 13_000)) is .Err(_) { let _ = s.reconnect(.Anonymous)? }
+                    let counter = ToyLog.act(.Counter).to_u32()
+                    behind = false
+                    for h in b.handles { if (l.last.get(h) ?? 0) + 12 < counter { behind = true } }
+                    if !behind { break }
+                }
+                assert !behind
+            }
+            let _ = s.close()
+            assert done == .Ok(()) && l.wrong == [] && l.ended == 0
+            lost += l.lost
+            late += l.late
+        }
+    }
+    // The cases did occur.
+    assert kept > 20 && transferred > 20 && recreated > 20 && lost > 20 && late > 20
+}

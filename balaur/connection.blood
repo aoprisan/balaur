@@ -1,0 +1,174 @@
+/// Runs a `Channel` over a `Link`.
+///
+/// There is no background task: the channel is renewed, and responses arrive, only while one of
+/// these functions runs. A caller with nothing else to do has to call `poll`.
+namespace balaur
+
+/// Names a request until its result is taken.
+@derive(Copy, Eq, Hash, Show)
+pub struct Ticket { priv tag: u64 }
+
+priv struct Completion {
+    priv tag: u64
+    priv result: Result<Vec<u8>, ChannelError>
+}
+
+pub linear struct Connection {
+    priv wire: Wire
+    priv channel: Channel
+    /// Bytes to send, from `sent_to` on.
+    priv outbox: Vec<u8>
+    priv sent_to: u64
+    priv inbox: std.bytes.Bytes
+    priv done: Vec<Completion>
+    priv late: Vec<(Ticket, Vec<u8>)>
+    priv last_tag: u64
+    priv why_closed: Option<ChannelError>
+    priv renewals: u64
+}
+
+priv const READ_SIZE: u64 = 65_536
+/// How long `close` tries to send what is left.
+priv const CLOSE_NS: u64 = 1_000_000_000
+
+/// Connects to an endpoint and opens a secure channel.
+pub fn Connection.open(url: str, config: ChannelConfig) -> Connection needs { Link, UaCrypto, std.sys.Clock } fails { ChannelError } {
+    let endpoint = EndpointUrl.parse(url) catch { BadUrl {} => fail .BadUrl }
+    if config.policy != .None {
+        UaCrypto.check_policy(config.policy) catch { _ => fail .Unsupported }
+    }
+    let channel = Channel.new(endpoint.text, config)?
+    let deadline = after_ms(std.sys.Clock.now(), config.open_timeout_ms)
+    let wire = Link.connect(endpoint.host, endpoint.port, deadline) catch { e => fail .Link(e) }
+    let c = Connection {
+        wire: move wire,
+        channel,
+        outbox: [],
+        sent_to: 0,
+        inbox: std.bytes.Bytes.new(),
+        done: [],
+        late: [],
+        last_tag: 0,
+        why_closed: .None,
+        renewals: 0,
+    }
+    feed(mut c, .Connected)
+    while c.channel.phase() != .Open && c.why_closed is .None { turn(mut c, std.u64.MAX) }
+    if c.why_closed is .Some(why) {
+        let error = why.clone()
+        c.close()
+        fail error
+    }
+    c
+}
+
+/// Sends an encoded message and doesn't wait. Any number of requests can be open, up to
+/// `max_in_flight`; `wait` and `take` give their results in any order.
+pub fn Connection.request(mut c: Connection, move body: Vec<u8>, timeout_ms: u32) -> Ticket needs { Link, UaCrypto, std.sys.Clock } {
+    c.last_tag += 1
+    let tag = c.last_tag
+    feed(mut c, .Request { tag, body, timeout_ns: timeout_ms.to_u64() * 1_000_000 })
+    if c.why_closed is .None { turn(mut c, 0) }
+    Ticket { tag }
+}
+
+/// Waits for one response. Others that arrive meanwhile are kept.
+pub fn Connection.wait(mut c: Connection, ticket: Ticket) -> Vec<u8> needs { Link, UaCrypto, std.sys.Clock } fails { ChannelError } {
+    while true {
+        if c.take(ticket) is .Some(result) { return result? }
+        if c.why_closed is .Some(why) { fail why.clone() }
+        // Without this, waiting for a ticket that was already taken would never end.
+        if !c.channel.pending.any({ p => p.tag == ticket.tag && !p.late }) { fail .Closed }
+        turn(mut c, std.u64.MAX)
+    }
+    fail .Closed
+}
+
+/// The result of a request if it's there.
+pub fn Connection.take(mut c: Connection, ticket: Ticket) -> Option<Result<Vec<u8>, ChannelError>> {
+    let i = c.done.find_index({ d => d.tag == ticket.tag }) ?? { return .None }
+    let Completion { result, .. } = c.done.remove(i) ?? { return .None }
+    .Some(result)
+}
+
+/// The result that came first among those of `tickets`.
+priv fn take_first(mut c: Connection, tickets: [Ticket]) -> Option<(Ticket, Result<Vec<u8>, ChannelError>)> {
+    let i = c.done.find_index({ d => tickets.any({ t => t.tag == d.tag }) }) ?? { return .None }
+    let Completion { tag, result } = c.done.remove(i) ?? { return .None }
+    .Some((Ticket { tag }, result))
+}
+
+/// A response that came after its request had timed out, oldest first. It can hold data that the
+/// server won't send again.
+pub fn Connection.take_late(mut c: Connection) -> Option<(Ticket, Vec<u8>)> {
+    if c.late.len() == 0 { return .None }
+    .Some(c.late.remove(0) ?? { return .None })
+}
+
+/// Keeps the channel alive for `ms`, or until something arrives that `take` or `take_late` gives.
+pub fn Connection.poll(mut c: Connection, ms: u32) needs { Link, UaCrypto, std.sys.Clock } fails { ChannelError } {
+    let until = after_ms(std.sys.Clock.now(), ms)
+    while true {
+        if c.why_closed is .Some(why) { fail why.clone() }
+        if c.done.len() > 0 || c.late.len() > 0 { return }
+        turn(mut c, until)
+        if std.sys.Clock.now() >= until { return }
+    }
+}
+
+/// How often the token has been renewed.
+pub fn Connection.renewals(c: Connection) -> u64 { c.renewals }
+
+/// Closes the channel and the stream. Requests that are still open get no answer.
+pub fn Connection.close(move c: Connection) needs { Link, UaCrypto, std.sys.Clock } {
+    feed(mut c, .Close)
+    let until = std.u64.saturating_add(std.sys.Clock.now(), CLOSE_NS)
+    while c.sent_to < c.outbox.len() && std.sys.Clock.now() < until {
+        // Reading as well could block a server that is itself closing, so only send.
+        let done = try Link.turn(c.wire, c.outbox[c.sent_to..c.outbox.len()], mut c.inbox, 0, until)
+        match done {
+            .Ok(t) => {
+                c.sent_to += t.sent
+                if t.ended && t.sent == 0 { break }
+            }
+            .Err(_) => break
+        }
+    }
+    let Connection { wire, .. } = move c
+    Link.close(move wire)
+}
+
+/// Waits until bytes move, the channel needs the time, or `until`; then handles what happened.
+priv fn turn(mut c: Connection, until: u64) needs { Link, UaCrypto, std.sys.Clock } {
+    let deadline = std.num.min<u64>(until, c.channel.next_deadline() ?? until)
+    c.inbox.clear()
+    let result = try Link.turn(c.wire, c.outbox[c.sent_to..c.outbox.len()], mut c.inbox, READ_SIZE, deadline)
+    match result {
+        .Err(e) => feed(mut c, .Lost(e))
+        .Ok(t) => {
+            c.sent_to += t.sent
+            if c.sent_to == c.outbox.len() {
+                c.outbox.clear()
+                c.sent_to = 0
+            }
+            let bytes = c.inbox.view_of().to_vec()
+            feed(mut c, if bytes.len() > 0 { .Received(bytes) } else { .Tick })
+            if t.ended { feed(mut c, .Lost(.Ended)) }
+        }
+    }
+}
+
+priv fn feed(mut c: Connection, move event: Event) needs { UaCrypto, std.sys.Clock } {
+    let now = Now { ns: std.sys.Clock.now(), wall: DateTime.from_timestamp(std.sys.Clock.wall()) }
+    for action in c.channel.step(now, move event) {
+        match action.clone() {
+            .Transmit(bytes) => c.outbox.append_move(move bytes)
+            .Opened => {}
+            .Renewed => c.renewals += 1
+            .Response { tag, body } => c.done.push(Completion { tag, result: .Ok(body) })
+            .Failed { tag, error } => c.done.push(Completion { tag, result: .Err(error) })
+            .Late { tag, body } => c.late.push((Ticket { tag }, body))
+            .Closed(why) => c.why_closed = .Some(why)
+        }
+    }
+}

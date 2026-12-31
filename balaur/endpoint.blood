@@ -1,0 +1,65 @@
+/// `opc.tcp` endpoint URLs.
+namespace balaur
+
+/// The port registered for `opc.tcp`.
+pub const DEFAULT_PORT: u16 = 4840
+
+@derive(Eq, Show)
+pub struct EndpointUrl {
+    /// As given. This is what the server gets to see.
+    pub text: str
+    /// A host name or an IP address; an IPv6 address without its brackets.
+    pub host: str
+    pub port: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadUrl {}
+
+/// Accepts `opc.tcp://host[:port][/path]`. A user name or password in a URL is refused: it would be
+/// sent to the server unencrypted.
+pub fn EndpointUrl.parse(text: str) -> EndpointUrl fails { BadUrl } {
+    let prefix = "opc.tcp://"
+    if text.len() >= MAX_URL || text.len() < prefix.len() { fail BadUrl {} }
+    let bytes = std.bytes.of_str(text)
+    for b in bytes {
+        if b <= 0x20 || b == 0x7f { fail BadUrl {} }
+    }
+    // The scheme's case doesn't matter.
+    if std.text.lower(text[0..prefix.len()]) != prefix { fail BadUrl {} }
+    let end = prefix.len()
+    while end < bytes.len() && bytes[end] != 0x2f && bytes[end] != 0x3f && bytes[end] != 0x23 { end += 1 }
+    let place = text[prefix.len()..end]
+    if place.contains("@") { fail BadUrl {} }
+    let (host, rest) = split_host(place)?
+    if host.len() == 0 { fail BadUrl {} }
+    let port = DEFAULT_PORT
+    if rest.len() > 0 {
+        if !rest.starts_with(":") { fail BadUrl {} }
+        port = read_port(rest[1..rest.len()])?
+    }
+    EndpointUrl { text: text.clone(), host, port }
+}
+
+/// The host, and what follows it.
+priv fn split_host(place: str) -> (str, str) fails { BadUrl } {
+    let bytes = std.bytes.of_str(place)
+    let bracket = bytes.len() > 0 && bytes[0] == 0x5b
+    let at: u64 = 0
+    let until: u8 = if bracket { 0x5d } else { 0x3a }
+    while at < bytes.len() && bytes[at] != until { at += 1 }
+    if !bracket { return (place[0..at].clone(), place[at..place.len()].clone()) }
+    if at == bytes.len() { fail BadUrl {} }
+    (place[1..at].clone(), place[at + 1..place.len()].clone())
+}
+
+priv fn read_port(digits: str) -> u16 fails { BadUrl } {
+    if digits.len() == 0 || digits.len() > 5 { fail BadUrl {} }
+    let port: u32 = 0
+    for b in std.bytes.of_str(digits) {
+        if b < 0x30 || b > 0x39 { fail BadUrl {} }
+        port = port * 10 + (b - 0x30).to_u32()
+    }
+    if port == 0 || port > 65_535 { fail BadUrl {} }
+    port.to_u16()
+}

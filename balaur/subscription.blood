@@ -1,0 +1,768 @@
+/// Subscriptions and monitored items (Part 4, 5.13 and 5.14).
+///
+/// What the server reports comes from `Session.next_notice`, in the order in which it happened.
+/// Between calls nothing is received: the server queues changes then, as far as it can, and says so
+/// when it couldn't.
+namespace balaur
+
+/// Names a subscription for as long as the `Session` exists, also when it had to be created anew.
+@derive(Copy, Eq, Hash, Show)
+pub struct Subscription { priv key: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct SubscriptionSettings {
+    /// How often the server reports, in ms. Also the default for sampling.
+    pub interval_ms: f64 = 1000.0
+    /// After this many intervals without news, the server sends a sign of life.
+    pub keep_alive_count: u32 = 10
+    /// After this many intervals without a Publish request, the server ends the subscription. This is
+    /// the time there is to reconnect. It should be at least three times `keep_alive_count`.
+    pub lifetime_count: u32 = 300
+    /// Most values in one message; 0 for no limit. More come in several messages.
+    pub max_per_message: u32 = 1000
+    pub publishing: bool = true
+    pub priority: u8 = 0
+    /// Which times come with values.
+    pub timestamps: balaur.ua.TimestampsToReturn = .Both
+}
+
+/// What the server made of the settings.
+@derive(Copy, Eq, Show)
+pub struct SubscriptionTerms {
+    /// The server's id. It changes if the subscription has to be created anew.
+    pub id: u32
+    pub interval_ms: f64
+    pub keep_alive_count: u32
+    pub lifetime_count: u32
+}
+
+/// An attribute to watch.
+@derive(Eq, Show)
+pub struct MonitorItem {
+    pub target: balaur.ua.ReadValueId
+    pub mode: balaur.ua.MonitoringMode = .Reporting
+    /// -1 for the subscription's interval, 0 for as fast as the server can.
+    pub sampling_ms: f64 = -1.0
+    /// How many values the server keeps between two reports. With 0 or 1 it keeps the newest and drops
+    /// the others without saying so.
+    pub queue_size: u32 = 10
+    pub discard_oldest: bool = true
+    /// For example a `DataChangeFilter`; null for none.
+    pub filter: ExtensionObject = ExtensionObject {}
+}
+
+/// Watches the value of a node.
+pub fn watch(node: NodeId) -> MonitorItem { MonitorItem { target: value_of(node) } }
+
+/// The result for one item.
+@derive(Eq, Show)
+pub struct Monitored {
+    /// Names the item in notices and calls. Unique in the session, and it stays the same if the
+    /// subscription has to be created anew. Without use if `status` is bad.
+    pub handle: u32
+    pub status: StatusCode
+    /// What the server made of the request.
+    pub sampling_ms: f64
+    pub queue_size: u32
+    pub filter_result: ExtensionObject
+}
+
+/// A failure after some of the items had been created.
+@derive(Eq, Show)
+pub struct MonitorError {
+    /// Results of the first items. Those that are good are being watched.
+    pub done: Vec<Monitored>
+    pub error: ClientError
+}
+
+@derive(Eq, Show)
+pub struct ItemValue {
+    /// From `Monitored`.
+    pub handle: u32
+    pub value: DataValue
+    /// The server had to drop values of this item, because its queue was full: just before this value
+    /// with `discard_oldest`, else between this one and the one before.
+    pub overflow: bool
+}
+
+@derive(Eq, Show)
+pub struct DataChange {
+    pub subscription: Subscription
+    /// Number of the message.
+    pub sequence: u32
+    pub published: DateTime
+    /// True if newer values have already been reported. The message had been given up as lost.
+    pub late: bool
+    pub values: Vec<ItemValue>
+}
+
+@derive(Eq, Show)
+pub enum Notice {
+    Data(DataChange)
+    /// Messages from the server are gone for good: `count` of them, from number `first` on. To be up to
+    /// date again, read the values.
+    Lost { subscription: Subscription, first: u32, count: u32 }
+    /// The subscription goes on, with a new status.
+    Status { subscription: Subscription, status: StatusCode }
+    /// The server ended the subscription, or gave it to another session.
+    Ended { subscription: Subscription, status: StatusCode }
+    /// `Session.reconnect` had to create the subscription anew. Changes since the notice before this
+    /// one are missing. Current values follow.
+    Recreated { subscription: Subscription }
+    /// A notification that isn't a data change, or that can't be decoded.
+    Other { subscription: Subscription, data: ExtensionObject }
+}
+
+priv struct ItemState {
+    priv handle: u32
+    /// The server's id; none if the item has yet to be created.
+    priv id: Option<u32>
+    priv item: MonitorItem
+}
+
+priv struct SubscriptionState {
+    priv key: Subscription
+    /// False if the server's session isn't the one that this belongs to.
+    priv attached: bool
+    priv settings: SubscriptionSettings
+    priv terms: SubscriptionTerms
+    priv items: Vec<ItemState>
+    priv queue: Sequencer
+    /// When it last gave a sign of life, not counting time when nobody listened.
+    priv heard: u64
+    /// Whether Republish for `queue.expected` has timed out once.
+    priv retried: bool
+    /// What `Session.reconnect` did to it.
+    priv fate: Fate
+}
+
+/// A Publish request that is waiting at the server.
+priv struct Asked {
+    priv ticket: Ticket
+    priv acks: Vec<balaur.ua.SubscriptionAcknowledgement>
+    /// The newest subscription at that time.
+    priv newest: u32
+    /// A later request has been answered. Servers take them in order, so this one's answer is
+    /// probably lost, and another request has to take its place.
+    priv overtaken: bool
+}
+
+/// Everything a session knows about its subscriptions.
+priv struct Feed {
+    priv all: Vec<SubscriptionState> = []
+    priv last_key: u32 = 0
+    priv last_handle: u32 = 0
+    priv asked: Vec<Asked> = []
+    priv acks: Vec<balaur.ua.SubscriptionAcknowledgement> = []
+    /// Notices for the caller.
+    priv out: Vec<Notice> = []
+    /// Most Publish requests that the server takes.
+    priv most: u64 = 0xffff_ffff
+    /// Ask for nothing before this time.
+    priv pause_until: u64 = 0
+    /// An error to report once `out` is empty.
+    priv problem: Option<ClientError> = .None
+    /// When the last call that listens ended.
+    priv left_at: u64 = 0
+    /// What `Session.reconnect` has done so far, over several calls if some failed.
+    priv report: Reconnected = Reconnected {}
+}
+
+priv const SECOND_NS: u64 = 1_000_000_000
+/// Most acknowledgements to keep. The server drops old messages by itself.
+priv const MAX_ACKS: u64 = 1000
+
+priv fn state_of(s: Session, key: Subscription) -> u64 fails { ClientError } {
+    s.feed.all.find_index({ x => x.key == key }) ?? { fail .NoSuchSubscription }
+}
+
+/// Creates a subscription, which watches nothing yet.
+pub fn Session.subscribe(mut s: Session, settings: SubscriptionSettings = SubscriptionSettings {}) -> Subscription
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let terms = create_remote(mut s, settings)?
+    s.feed.last_key += 1
+    let key = Subscription { key: s.feed.last_key }
+    s.feed.all.push(SubscriptionState {
+        key, attached: true, settings, terms, items: [], queue: Sequencer {}, heard: std.sys.Clock.now(), retried: false,
+        fate: .Kept,
+    })
+    key
+}
+
+priv fn create_remote(mut s: Session, settings: SubscriptionSettings) -> SubscriptionTerms
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let a: balaur.ua.CreateSubscriptionResponse = exchange(mut s, balaur.ua.CreateSubscriptionRequest {
+        requested_publishing_interval: settings.interval_ms,
+        requested_lifetime_count: settings.lifetime_count,
+        requested_max_keep_alive_count: settings.keep_alive_count,
+        max_notifications_per_publish: settings.max_per_message,
+        publishing_enabled: settings.publishing,
+        priority: settings.priority,
+    })?
+    if a.subscription_id == 0 { fail .BadResponse }
+    if !is_interval(a.revised_publishing_interval) {
+        send_loose(mut s, balaur.ua.DeleteSubscriptionsRequest { subscription_ids: .Some([a.subscription_id]) })
+        fail .BadResponse
+    }
+    SubscriptionTerms {
+        id: a.subscription_id, interval_ms: a.revised_publishing_interval, keep_alive_count: a.revised_max_keep_alive_count,
+        lifetime_count: a.revised_lifetime_count,
+    }
+}
+
+priv fn is_interval(ms: f64) -> bool { ms.is_finite() && ms >= 0.0 }
+
+pub fn Session.terms(s: Session, subscription: Subscription) -> SubscriptionTerms fails { ClientError } {
+    s.feed.all[state_of(s, subscription)?].terms
+}
+
+/// Changes the settings, except for `publishing` and `timestamps`: for the first there is
+/// `set_publishing`, and the second applies to items created or changed from now on.
+pub fn Session.modify_subscription(mut s: Session, subscription: Subscription, settings: SubscriptionSettings) -> SubscriptionTerms
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let i = state_of(s, subscription)?
+    let id = s.feed.all[i].terms.id
+    let a: balaur.ua.ModifySubscriptionResponse = exchange(mut s, balaur.ua.ModifySubscriptionRequest {
+        subscription_id: id,
+        requested_publishing_interval: settings.interval_ms,
+        requested_lifetime_count: settings.lifetime_count,
+        requested_max_keep_alive_count: settings.keep_alive_count,
+        max_notifications_per_publish: settings.max_per_message,
+        priority: settings.priority,
+    })?
+    if !is_interval(a.revised_publishing_interval) { fail .BadResponse }
+    // A late message handled during the exchange may have ended a subscription.
+    let i = state_of(s, subscription)?
+    let publishing = s.feed.all[i].settings.publishing
+    s.feed.all[i].settings = settings
+    s.feed.all[i].settings.publishing = publishing
+    s.feed.all[i].terms = SubscriptionTerms {
+        id, interval_ms: a.revised_publishing_interval, keep_alive_count: a.revised_max_keep_alive_count,
+        lifetime_count: a.revised_lifetime_count,
+    }
+    s.feed.all[i].terms
+}
+
+/// Turns reporting on or off. While it's off, the server goes on filling the queues of the items.
+pub fn Session.set_publishing(mut s: Session, subscriptions: [Subscription], publishing: bool) -> Vec<StatusCode>
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    if subscriptions.len() == 0 { return [] }
+    let ids: Vec<u32> = []
+    for k in subscriptions { ids.push(s.feed.all[state_of(s, k)?].terms.id) }
+    let a: balaur.ua.SetPublishingModeResponse =
+        exchange(mut s, balaur.ua.SetPublishingModeRequest { publishing_enabled: publishing, subscription_ids: .Some(ids) })?
+    let results = a.results ?? []
+    if results.len() != subscriptions.len() { fail .BadResponse }
+    for n in 0..results.len() {
+        if results[n].is_bad() { continue }
+        if (try state_of(s, subscriptions[n])) is .Ok(i) { s.feed.all[i].settings.publishing = publishing }
+    }
+    results
+}
+
+/// Ends subscriptions. Notices that are already here can still be taken.
+pub fn Session.unsubscribe(mut s: Session, subscriptions: [Subscription]) -> Vec<StatusCode>
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    if subscriptions.len() == 0 { return [] }
+    let ids: Vec<u32> = []
+    for k in subscriptions { ids.push(s.feed.all[state_of(s, k)?].terms.id) }
+    let a: balaur.ua.DeleteSubscriptionsResponse =
+        exchange(mut s, balaur.ua.DeleteSubscriptionsRequest { subscription_ids: .Some(ids) })?
+    let results = a.results ?? []
+    if results.len() != subscriptions.len() { fail .BadResponse }
+    for n in 0..results.len() {
+        if !results[n].is_bad() || results[n].base() == balaur.status.BAD_SUBSCRIPTION_ID_INVALID { forget(mut s.feed, subscriptions[n]) }
+    }
+    results
+}
+
+priv fn forget(mut f: Feed, key: Subscription) {
+    let i = f.all.find_index({ x => x.key == key }) ?? { return }
+    drop_acks(mut f, f.all[i].terms.id)
+    let _gone = f.all.remove(i) ?? { return }
+}
+
+/// A server that restarted may use the same id again, so nothing old may be acknowledged under it.
+priv fn drop_acks(mut f: Feed, id: u32) {
+    let kept: Vec<balaur.ua.SubscriptionAcknowledgement> = []
+    for a in f.acks { if a.subscription_id != id { kept.push(a) } }
+    f.acks = kept
+}
+
+/// Watches attributes, in as many requests as the server's limits need. Each has a result of its own.
+///
+/// If a request times out, the server may still have created its items: values can come with handles that
+/// aren't in any result.
+pub fn Session.monitor(mut s: Session, subscription: Subscription, items: [MonitorItem]) -> Vec<Monitored>
+    needs { Link, UaCrypto, std.sys.Clock } fails { MonitorError } {
+    let handles: Vec<u32> = []
+    for _ in items {
+        s.feed.last_handle += 1
+        handles.push(s.feed.last_handle)
+    }
+    monitor_as(mut s, subscription, items, handles)?
+}
+
+/// Creates items with the given handles, and keeps those that the server takes.
+priv fn monitor_as(mut s: Session, key: Subscription, items: [MonitorItem], handles: [u32]) -> Vec<Monitored>
+    needs { Link, UaCrypto, std.sys.Clock } fails { MonitorError } {
+    let size = batch_size(s, s.limits.monitored_items)
+    let done: Vec<Monitored> = []
+    while done.len() < items.len() {
+        let from = done.len()
+        let end = std.num.min<u64>(items.len(), from + size)
+        let i = state_of(s, key) catch { e => fail MonitorError { done, error: e } }
+        let requests: Vec<balaur.ua.MonitoredItemCreateRequest> = []
+        for n in from..end {
+            requests.push(balaur.ua.MonitoredItemCreateRequest {
+                item_to_monitor: items[n].target.clone(), monitoring_mode: items[n].mode, requested_parameters: parameters(items[n], handles[n]),
+            })
+        }
+        let request = balaur.ua.CreateMonitoredItemsRequest {
+            subscription_id: s.feed.all[i].terms.id, timestamps_to_return: s.feed.all[i].settings.timestamps, items_to_create: .Some(requests),
+        }
+        let a: balaur.ua.CreateMonitoredItemsResponse = exchange(mut s, request) catch { e => fail MonitorError { done, error: e } }
+        let results = a.results ?? []
+        if results.len() != end - from { fail MonitorError { done, error: .BadResponse } }
+        let i = state_of(s, key) catch { e => fail MonitorError { done, error: e } }
+        for k in 0..results.len() {
+            let r = results[k].clone()
+            let n = from + k
+            if !r.status_code.is_bad() {
+                s.feed.all[i].items.push(ItemState { handle: handles[n], id: .Some(r.monitored_item_id), item: items[n].clone() })
+            }
+            done.push(Monitored {
+                handle: handles[n], status: r.status_code, sampling_ms: r.revised_sampling_interval, queue_size: r.revised_queue_size,
+                filter_result: r.filter_result.clone(),
+            })
+        }
+    }
+    done
+}
+
+priv fn parameters(item: MonitorItem, handle: u32) -> balaur.ua.MonitoringParameters {
+    balaur.ua.MonitoringParameters {
+        client_handle: handle, sampling_interval: item.sampling_ms, filter: item.filter.clone(), queue_size: item.queue_size,
+        discard_oldest: item.discard_oldest,
+    }
+}
+
+/// New sampling and queue for an item.
+@derive(Eq, Show)
+pub struct ItemChange {
+    pub handle: u32
+    pub sampling_ms: f64 = -1.0
+    pub queue_size: u32 = 10
+    pub discard_oldest: bool = true
+    pub filter: ExtensionObject = ExtensionObject {}
+}
+
+/// Changes how items are watched, one result for each. If one request fails, the call fails, but
+/// changes from requests before it hold.
+pub fn Session.modify_items(mut s: Session, subscription: Subscription, changes: [ItemChange]) -> Vec<Monitored>
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let size = batch_size(s, s.limits.monitored_items)
+    let out: Vec<Monitored> = []
+    while out.len() < changes.len() {
+        let from = out.len()
+        let end = std.num.min<u64>(changes.len(), from + size)
+        let i = state_of(s, subscription)?
+        let requests: Vec<balaur.ua.MonitoredItemModifyRequest> = []
+        for c in changes[from..end] {
+            requests.push(balaur.ua.MonitoredItemModifyRequest {
+                // 0 is never an id, so the server refuses an unknown handle.
+                monitored_item_id: remote_id(s.feed.all[i], c.handle),
+                requested_parameters: balaur.ua.MonitoringParameters {
+                    client_handle: c.handle, sampling_interval: c.sampling_ms, filter: c.filter.clone(), queue_size: c.queue_size,
+                    discard_oldest: c.discard_oldest,
+                },
+            })
+        }
+        let a: balaur.ua.ModifyMonitoredItemsResponse = exchange(mut s, balaur.ua.ModifyMonitoredItemsRequest {
+            subscription_id: s.feed.all[i].terms.id, timestamps_to_return: s.feed.all[i].settings.timestamps, items_to_modify: .Some(requests),
+        })?
+        let results = a.results ?? []
+        if results.len() != end - from { fail .BadResponse }
+        let i = state_of(s, subscription)?
+        for k in 0..results.len() {
+            let c = changes[from + k]
+            let r = results[k].clone()
+            if !r.status_code.is_bad() {
+                if s.feed.all[i].items.find_index({ x => x.handle == c.handle }) is .Some(at) {
+                    s.feed.all[i].items[at].item.sampling_ms = c.sampling_ms
+                    s.feed.all[i].items[at].item.queue_size = c.queue_size
+                    s.feed.all[i].items[at].item.discard_oldest = c.discard_oldest
+                    s.feed.all[i].items[at].item.filter = c.filter.clone()
+                }
+            }
+            out.push(Monitored {
+                handle: c.handle, status: r.status_code, sampling_ms: r.revised_sampling_interval, queue_size: r.revised_queue_size,
+                filter_result: r.filter_result.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn remote_id(x: SubscriptionState, handle: u32) -> u32 {
+    let at = x.items.find_index({ i => i.handle == handle }) ?? { return 0 }
+    x.items[at].id ?? 0
+}
+
+/// Stops watching items, one result for each. Values that the server has already sent can still come.
+pub fn Session.unmonitor(mut s: Session, subscription: Subscription, handles: [u32]) -> Vec<StatusCode>
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let size = batch_size(s, s.limits.monitored_items)
+    let out: Vec<StatusCode> = []
+    while out.len() < handles.len() {
+        let from = out.len()
+        let end = std.num.min<u64>(handles.len(), from + size)
+        let i = state_of(s, subscription)?
+        let ids: Vec<u32> = []
+        for h in handles[from..end] { ids.push(remote_id(s.feed.all[i], h)) }
+        let a: balaur.ua.DeleteMonitoredItemsResponse = exchange(mut s, balaur.ua.DeleteMonitoredItemsRequest {
+            subscription_id: s.feed.all[i].terms.id, monitored_item_ids: .Some(ids),
+        })?
+        let results = a.results ?? []
+        if results.len() != end - from { fail .BadResponse }
+        let i = state_of(s, subscription)?
+        for k in 0..results.len() {
+            if results[k].is_bad() { continue }
+            if s.feed.all[i].items.find_index({ x => x.handle == handles[from + k] }) is .Some(at) {
+                s.feed.all[i].items.remove(at) ?? { continue }
+            }
+        }
+        out.append_move(results)
+    }
+    out
+}
+
+/// The next thing that a subscription reports, or `.None` after `ms` without any. It keeps the
+/// channel, the session and the subscriptions alive meanwhile, and asks again for lost messages, which
+/// can take longer than `ms`.
+///
+/// After an error nothing is lost yet: `Session.reconnect` gets what the server still has.
+pub fn Session.next_notice(mut s: Session, ms: u32) -> Option<Notice> needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    if s.feed.out.len() == 0 {
+        listen(mut s, ms, true) catch {
+            e => {
+                // What came before the problem goes first.
+                if s.feed.out.len() == 0 { fail e }
+                s.feed.problem = .Some(e)
+            }
+        }
+    }
+    if s.feed.out.len() == 0 { return .None }
+    .Some(s.feed.out.remove(0) ?? { return .None })
+}
+
+/// Keeps the channel, the session and the subscriptions alive for `ms`. Notices wait for
+/// `next_notice`.
+pub fn Session.poll(mut s: Session, ms: u32) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    listen(mut s, ms, false)?
+}
+
+priv fn listen(mut s: Session, ms: u32, for_notice: bool) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    // Only time spent listening counts as silence.
+    let started = std.sys.Clock.now()
+    for i in 0..s.feed.all.len() {
+        let since = std.num.max<u64>(s.feed.left_at, s.feed.all[i].heard)
+        if started > since { s.feed.all[i].heard += started - since }
+    }
+    let result = try listen_until(mut s, after_ms(started, ms), for_notice)
+    s.feed.left_at = std.sys.Clock.now()
+    match result {
+        .Ok(_) => ()
+        .Err(e) => fail e.clone()
+    }
+}
+
+priv fn listen_until(mut s: Session, until: u64, for_notice: bool) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    if s.feed.problem is .Some(e) {
+        let error = e.clone()
+        s.feed.problem = .None
+        fail error
+    }
+    let looked = false
+    while true {
+        tidy(mut s)
+        take_answers(mut s)?
+        repair(mut s)?
+        if for_notice && s.feed.out.len() > 0 { return }
+        ask(mut s)?
+        let now = std.sys.Clock.now()
+        let idle = std.u64.saturating_add(s.last_request, keep_alive_ns(s.timeout_ms))
+        if now >= idle {
+            let state = value_of(NodeId.numeric(0, balaur.ids.SERVER_SERVER_STATUS_STATE))
+            let _answer: balaur.ua.ReadResponse =
+                exchange(mut s, balaur.ua.ReadRequest { timestamps_to_return: .Neither, nodes_to_read: .Some([state]) })?
+            continue
+        }
+        let wake = std.num.min<u64>(until, idle)
+        if s.feed.asked.len() > 0 {
+            for x in s.feed.all {
+                let silent = std.u64.saturating_add(x.heard, 2 * period_ns(x.terms) + s.config.request_timeout_ms.to_u64() * 1_000_000)
+                if now >= silent { fail .SubscriptionSilent(x.key) }
+                wake = std.num.min<u64>(wake, silent)
+            }
+        }
+        if s.feed.pause_until > now { wake = std.num.min<u64>(wake, s.feed.pause_until) }
+        // With `ms` 0 too, take what is there.
+        if now >= until && looked { return }
+        looked = true
+        // Rounded up, so that a rest below 1 ms can't make this spin.
+        s.connection.poll(((std.u64.saturating_sub(wake, now) + 999_999) / 1_000_000).to_u32()) catch { e => fail .Channel(e) }
+    }
+}
+
+/// How long the server may stay silent about a subscription: between 1 ms and a day.
+priv fn period_ns(t: SubscriptionTerms) -> u64 {
+    let ms = t.interval_ms * t.keep_alive_count.to_f64()
+    let whole: u64 = if ms < 1.0 { 1 } else if ms > 86_400_000.0 { 86_400_000 } else { ms.to_u64() }
+    whole * 1_000_000
+}
+
+/// Sends Publish requests until enough of them are waiting at the server.
+priv fn ask(mut s: Session) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let now = std.sys.Clock.now()
+    if s.feed.all.len() == 0 || now < s.feed.pause_until || s.feed.out.len() >= s.config.max_notices.to_u64() { return }
+    let wanted = std.num.max<u64>(s.config.publish_requests.to_u64(), s.feed.all.len() + 1)
+    let target = std.num.min<u64>(wanted, s.feed.most)
+    if s.feed.asked.len() == 0 {
+        // Without a request the server had to be silent.
+        for i in 0..s.feed.all.len() { s.feed.all[i].heard = now }
+    }
+    let longest: u64 = 0
+    for x in s.feed.all { longest = std.num.max<u64>(longest, period_ns(x.terms) / 1_000_000) }
+    // The last request in the row waits this long if nothing happens. After that its answer is lost.
+    let timeout = std.num.min<u64>(longest * (target + 1) + s.config.request_timeout_ms.to_u64(), 0x7fff_ffff).to_u32()
+    // The second limit is for a server that answers in another order.
+    while waiting(s.feed) < target && s.feed.asked.len() < 2 * target {
+        let acks = s.feed.acks.clone()
+        let ticket = send_for(mut s, balaur.ua.PublishRequest { subscription_acknowledgements: .Some(acks.clone()) }, timeout)?
+        s.feed.acks = []
+        s.feed.asked.push(Asked { ticket, acks, newest: s.feed.last_key, overtaken: false })
+    }
+}
+
+/// Publish requests that the server probably still has.
+priv fn waiting(f: Feed) -> u64 {
+    let n: u64 = 0
+    for a in f.asked { if !a.overtaken { n += 1 } }
+    n
+}
+
+priv fn confirm(mut f: Feed, move acks: Vec<balaur.ua.SubscriptionAcknowledgement>) {
+    f.acks.append_move(acks)
+    if f.acks.len() > MAX_ACKS { f.acks.drop_front(f.acks.len() - MAX_ACKS) }
+}
+
+/// Handles the answers to Publish that are here, in the order in which they came.
+priv fn take_answers(mut s: Session) needs { std.sys.Clock } fails { ClientError } {
+    while true {
+        let tickets: Vec<Ticket> = []
+        for a in s.feed.asked { tickets.push(a.ticket) }
+        let (ticket, result) = take_first(mut s.connection, tickets) ?? { return }
+        let i = s.feed.asked.find_index({ a => a.ticket == ticket }) ?? { return }
+        let Asked { acks, newest, .. } = s.feed.asked.remove(i) ?? { return }
+        let body: Vec<u8> = match move result {
+            .Ok(b) => b
+            .Err(_) => {
+                // Whether the server saw the acknowledgements is unknown. Twice does no harm. If the
+                // channel has closed, `Connection.poll` says so.
+                confirm(mut s.feed, acks)
+                continue
+            }
+        }
+        match move (try decode_response<balaur.ua.PublishResponse>(body, s.config.channel.limits)) {
+            .Ok(a) => {
+                for k in 0..i { s.feed.asked[k].overtaken = true }
+                take_published(mut s, a)
+            }
+            // The next message will show the gap.
+            .Err(.Decode(e)) => fail .Decode(e)
+            .Err(.Fault(h)) => {
+                let code = h.service_result.base()
+                s.feed.pause_until = std.sys.Clock.now() + SECOND_NS
+                if code == balaur.status.BAD_NO_SUBSCRIPTION {
+                    end_all(mut s.feed, newest, h.service_result)
+                    continue
+                }
+                confirm(mut s.feed, acks)
+                if code == balaur.status.BAD_TOO_MANY_PUBLISH_REQUESTS {
+                    s.feed.most = std.num.max<u64>(waiting(s.feed), 1)
+                } else if code != balaur.status.BAD_TIMEOUT {
+                    fail .Fault(h)
+                }
+            }
+        }
+    }
+}
+
+/// The server knows none of the subscriptions up to `newest`.
+priv fn end_all(mut f: Feed, newest: u32, status: StatusCode) {
+    let keys: Vec<Subscription> = []
+    for x in f.all { if x.key.key <= newest { keys.push(x.key) } }
+    for k in keys {
+        if f.all.find_index({ x => x.key == k }) is .Some(i) { flush_rest(mut f, i) }
+        f.out.push(.Ended { subscription: k, status })
+        forget(mut f, k)
+    }
+}
+
+/// Files a message or a keep-alive.
+priv fn take_published(mut s: Session, a: balaur.ua.PublishResponse) needs { std.sys.Clock } {
+    let i = s.feed.all.find_index({ x => x.terms.id == a.subscription_id }) ?? {
+        // One that has ended, or one that isn't known yet: then the numbers show the gap.
+        return
+    }
+    s.feed.all[i].heard = std.sys.Clock.now()
+    let m = a.notification_message
+    if (m.notification_data ?? []).len() == 0 {
+        note_sent(mut s.feed.all[i].queue, m.sequence_number)
+    } else {
+        // An empty list means that the server keeps nothing to acknowledge.
+        if (a.available_sequence_numbers ?? []).len() > 0 {
+            confirm(mut s.feed, [balaur.ua.SubscriptionAcknowledgement {
+                subscription_id: a.subscription_id, sequence_number: m.sequence_number,
+            }])
+        }
+        arrive(mut s.feed.all[i].queue, m.clone())
+    }
+    flush(mut s.feed, i)
+}
+
+/// Turns what the subscription at `i` has in order into notices. It may end the subscription.
+priv fn flush(mut f: Feed, i: u64) {
+    let key = f.all[i].key
+    let passed = f.all[i].queue.out.clone()
+    f.all[i].queue.out = []
+    let end: Option<StatusCode> = .None
+    for p in passed {
+        match p {
+            .Lost { first, count } => f.out.push(.Lost { subscription: key, first, count })
+            .Message { message, late } => for data in message.notification_data ?? [] {
+                if read_status(data) is .Some(status) {
+                    if status.is_bad() || status.base() == balaur.status.GOOD_SUBSCRIPTION_TRANSFERRED { end = .Some(status) } else {
+                        f.out.push(.Status { subscription: key, status })
+                    }
+                    continue
+                }
+                f.out.push(read_change(key, message, late, data) ?? .Other { subscription: key, data: data.clone() })
+            }
+        }
+    }
+    if end is .Some(status) {
+        flush_rest(mut f, i)
+        f.out.push(.Ended { subscription: key, status })
+        forget(mut f, key)
+    }
+}
+
+/// Gives out what is held behind a gap, and the gap as lost, because it can't be closed any more.
+priv fn flush_rest(mut f: Feed, i: u64) {
+    if missing(f.all[i].queue) is .None { return }
+    let sent = f.all[i].queue.sent
+    skip_to(mut f.all[i].queue, sent)
+    let key = f.all[i].key
+    for p in f.all[i].queue.out.clone() {
+        match p {
+            .Lost { first, count } => f.out.push(.Lost { subscription: key, first, count })
+            .Message { message, late } => for data in message.notification_data ?? [] {
+                f.out.push(read_change(key, message, late, data) ?? .Other { subscription: key, data: data.clone() })
+            }
+        }
+    }
+    f.all[i].queue.out = []
+}
+
+priv fn read_status(data: ExtensionObject) -> Option<StatusCode> {
+    if !data.holds<balaur.ua.StatusChangeNotification>() { return .None }
+    let n = data.decode_as<balaur.ua.StatusChangeNotification>(Limits {}) ?? { return .None }
+    .Some(n.status)
+}
+
+priv fn read_change(key: Subscription, m: balaur.ua.NotificationMessage, late: bool, data: ExtensionObject) -> Option<Notice> {
+    if !data.holds<balaur.ua.DataChangeNotification>() { return .None }
+    let n = data.decode_as<balaur.ua.DataChangeNotification>(Limits {}) ?? { return .None }
+    let values: Vec<ItemValue> = []
+    for x in n.monitored_items ?? [] {
+        values.push(ItemValue { handle: x.client_handle, value: x.value.clone(), overflow: x.value.status.has_overflow() })
+    }
+    .Some(.Data(DataChange { subscription: key, sequence: m.sequence_number, published: m.publish_time, late, values }))
+}
+
+/// What Republish gave.
+priv enum Repeated {
+    Message(balaur.ua.NotificationMessage)
+    NotAvailable
+    NoSubscription(StatusCode)
+}
+
+/// Asks for the next message of the subscription at `i` again.
+priv fn republish(mut s: Session, i: u64) -> Repeated needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let number = s.feed.all[i].queue.expected
+    let id = s.feed.all[i].terms.id
+    let key = s.feed.all[i].key
+    let answer: Result<balaur.ua.RepublishResponse, ClientError> =
+        try exchange(mut s, balaur.ua.RepublishRequest { subscription_id: id, retransmit_sequence_number: number })
+    // The exchange may have taken late messages.
+    let at = s.feed.all.find_index({ x => x.key == key }) ?? { return .NotAvailable }
+    match move answer {
+        .Ok(a) => {
+            s.feed.all[at].retried = false
+            s.feed.all[at].heard = std.sys.Clock.now()
+            if a.notification_message.sequence_number != number { return .NotAvailable }
+            confirm(mut s.feed, [balaur.ua.SubscriptionAcknowledgement { subscription_id: id, sequence_number: number }])
+            .Message(a.notification_message)
+        }
+        .Err(.Fault(h)) => {
+            s.feed.all[at].retried = false
+            if ends_session(h.service_result) { fail .Fault(h.clone()) }
+            if h.service_result.base() == balaur.status.BAD_SUBSCRIPTION_ID_INVALID { return .NoSubscription(h.service_result) }
+            // Also from servers without this service.
+            .NotAvailable
+        }
+        // The message is there but can't be used.
+        .Err(.Decode(_)) => .NotAvailable
+        .Err(.Channel(.TimedOut)) => {
+            if !s.feed.all[at].retried {
+                s.feed.all[at].retried = true
+                fail .Channel(.TimedOut)
+            }
+            s.feed.all[at].retried = false
+            .NotAvailable
+        }
+        .Err(e) => fail e
+    }
+}
+
+priv fn ends_session(status: StatusCode) -> bool {
+    let code = status.base()
+    code == balaur.status.BAD_SESSION_ID_INVALID || code == balaur.status.BAD_SESSION_CLOSED
+        || code == balaur.status.BAD_SESSION_NOT_ACTIVATED || code == balaur.status.BAD_SECURE_CHANNEL_ID_INVALID
+}
+
+/// Closes the gaps: each missing message comes by Republish, or counts as lost. No Publish request goes
+/// out meanwhile, since new messages could push the old ones out of the server's queue.
+priv fn repair(mut s: Session) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    while s.feed.all.find_index({ x => missing(x.queue) is .Some(_) }) is .Some(i) {
+        let key = s.feed.all[i].key
+        let number = s.feed.all[i].queue.expected
+        let got = republish(mut s, i)?
+        let i = s.feed.all.find_index({ x => x.key == key }) ?? { continue }
+        // Closed meanwhile by a late message.
+        if s.feed.all[i].queue.expected != number { continue }
+        match move got {
+            .Message(m) => repeat(mut s.feed.all[i].queue, m)
+            .NotAvailable => { let next = after(number); skip_to(mut s.feed.all[i].queue, next) }
+            .NoSubscription(status) => {
+                flush_rest(mut s.feed, i)
+                s.feed.out.push(.Ended { subscription: key, status })
+                forget(mut s.feed, key)
+                continue
+            }
+        }
+        flush(mut s.feed, i)
+    }
+}

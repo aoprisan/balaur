@@ -1,0 +1,10 @@
+Package {
+    name: "spike_app"
+    src: "."
+    entry: "spike_app.main"
+    deps: [
+        Dep { name: "spike_ffi", allow_ffi: true },
+        Dep { name: "crypto", source: .Blood },
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true },
+    ]
+}

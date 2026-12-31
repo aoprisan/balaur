@@ -1,0 +1,115 @@
+/// The client's RSA key. It has to come from elsewhere, such as `balaur_awslc` or `openssl`: nothing here
+/// generates one.
+///
+/// EXPERIMENTAL AND UNAUDITED.
+namespace balaur_experimental_crypto
+
+/// Longest encoded private key that is looked at. One of 4096 bits has about 2,350 bytes.
+priv const MAX_KEY_DER: u64 = 8192
+
+/// A private key. Printing it shows nothing. `wipe` it when it's no longer needed.
+pub struct PrivateKey {
+    /// Size in bytes.
+    priv size: u64
+    priv n: Modulus
+    priv p: Modulus
+    priv q: Modulus
+    priv e: Vec<u64>
+    /// d modulo p - 1, d modulo q - 1, and 1 / q modulo p in Montgomery form.
+    priv dp: Vec<u64>
+    priv dq: Vec<u64>
+    priv q_inverse: Vec<u64>
+    /// The modulus, big-endian.
+    priv modulus: Vec<u8>
+    /// PKCS#1 RSAPublicKey.
+    priv public: Vec<u8>
+}
+
+impl std.Show for PrivateKey {
+    fn show(_x: PrivateKey, mut s: str) { s.push("<redacted>") }
+}
+
+/// Not a key that can be used: another kind, another size, damaged, or protected by a password.
+@derive(Copy, Eq, Show)
+pub struct BadKey {}
+
+/// Reads PKCS#1 or unencrypted PKCS#8, as DER or PEM. The two primes must have the same length, half of
+/// the modulus. `tls` checks that they are primes and that all numbers belong together.
+pub fn PrivateKey.parse(text: [u8]) -> PrivateKey fails { BadKey } {
+    if text.len() == 0 || text.len() > 2 * MAX_KEY_DER { fail BadKey {} }
+    let der: Vec<u8> = []
+    defer std.mem.volatile_zero(mut der)
+    if text[0] == 0x30 { der = text.to_vec() } else {
+        der = balaur_certs.from_pem("PRIVATE KEY", text)
+            ?? balaur_certs.from_pem("RSA PRIVATE KEY", text)
+            ?? { fail BadKey {} }
+    }
+    if balaur_certs.pkcs8_content(der) is .Some(inner) {
+        std.mem.volatile_zero(mut der)
+        der = inner
+    }
+    let parts = key_parts(der) catch { _ => fail BadKey {} }
+    defer for i in 0..parts.len() { std.mem.volatile_zero(mut parts[i]) }
+    if parts.len() != 8 { fail BadKey {} }
+    let size = parts[0].len()
+    if size < 256 || size > 512 || size % 2 != 0 || parts[0][0] < 0x80 { fail BadKey {} }
+    if parts[3].len() != size / 2 || parts[4].len() != size / 2 { fail BadKey {} }
+    if !tls.rsa_private_valid(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7]) { fail BadKey {} }
+    new_key(parts)
+}
+
+/// `parts` as in `key_parts`, already checked.
+priv fn new_key(parts: Vec<Vec<u8>>) -> PrivateKey {
+    let size = parts[0].len()
+    let half = (size / 2 + 7) / 8
+    let p = new_modulus(parts[3])
+    let q_inverse = from_bytes(parts[7], half)
+    let inside = multiply(q_inverse, p.r2, p)
+    replace(mut q_inverse, move inside)
+    PrivateKey {
+        size, p: move p, q_inverse: move q_inverse
+        n: new_modulus(parts[0])
+        q: new_modulus(parts[4])
+        e: from_bytes(parts[1], 1)
+        dp: from_bytes(parts[5], half)
+        dq: from_bytes(parts[6], half)
+        modulus: parts[0].clone()
+        public: balaur_certs.rsa_public_der(parts[0], parts[1])
+    }
+}
+
+/// n, e, d, p, q, d mod p-1, d mod q-1 and q^-1 mod p (RFC 8017, A.1.2).
+priv fn key_parts(der: [u8]) -> Vec<Vec<u8>> fails { tls.BadDer } {
+    if der.len() > MAX_KEY_DER { fail tls.BadDer { at: 0 } }
+    let top = tls.DerReader.new(der)
+    let whole = top.expect(der, 0x30)?
+    top.finish()?
+    let r = top.enter(whole)?
+    let version = r.expect(der, 0x02)?
+    if tls.der_u64(der, version)? != 0 { fail tls.BadDer { at: 0 } }
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..8 {
+        let item = r.expect(der, 0x02)?
+        let s = tls.der_uint(der, item)?
+        out.push(bytes_at(der, s))
+    }
+    r.finish()?
+    out
+}
+
+priv fn bytes_at(der: [u8], s: std.bytes.Span) -> Vec<u8> {
+    der[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()].to_vec()
+}
+
+/// PKCS#1 RSAPublicKey.
+pub fn PrivateKey.public(k: PrivateKey) -> Vec<u8> { k.public.clone() }
+
+pub fn PrivateKey.wipe(mut k: PrivateKey) {
+    wipe_modulus(mut k.p)
+    wipe_modulus(mut k.q)
+    std.mem.volatile_zero_slice(mut k.dp)
+    std.mem.volatile_zero_slice(mut k.dq)
+    std.mem.volatile_zero_slice(mut k.q_inverse)
+    // `private_power` refuses a key without a size.
+    k.size = 0
+}

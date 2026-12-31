@@ -1,0 +1,164 @@
+/// Reads the official schemas: the binary schema (`.bsd`) and the CSV id tables.
+namespace codegen
+
+/// Why generation stopped: a message ready to print.
+@derive(Eq, Show)
+pub struct Fault { pub msg: str }
+
+@derive(Eq, Show)
+pub struct Field {
+    /// Name in the schema, such as `NodesToRead`.
+    pub name: str
+    /// Type name without its prefix, such as `Int32` or `ReadValueId`.
+    pub type_name: str
+    /// True for a pair of a `NoOf…` field and the repeated field it counts.
+    pub is_array: bool
+}
+
+@derive(Eq, Show)
+pub struct EnumValue { pub name: str, pub value: i64 }
+
+@derive(Eq, Show)
+pub enum Shape {
+    Structure(Vec<Field>)
+    Enumeration(Vec<EnumValue>)
+}
+
+@derive(Eq, Show)
+pub struct Definition {
+    pub name: str
+    pub doc: str
+    pub shape: Shape
+    /// Set when the schema uses something the generator doesn't implement, such as optional
+    /// fields. Asking for such a type is an error.
+    pub unsupported: Option<str> = .None
+}
+
+pub struct Schema {
+    /// The text of the first comment: the copyright and license notice.
+    pub notice: str
+    pub types: Map<str, Definition>
+}
+
+priv fn attribute(tag: xml.Token, buf: [u8], name: str) -> Option<str> {
+    let found = tag.attr(buf, name) ?? { return .None }
+    .Some(found.value(buf))
+}
+
+priv fn required(tag: xml.Token, buf: [u8], name: str) -> str fails { Fault } {
+    attribute(tag, buf, name) ?? { fail Fault { msg: "a tag has no $name attribute" } }
+}
+
+priv fn text_of(bytes: [u8]) -> str fails { Fault } {
+    std.text.from_utf8_slice(bytes) catch { _ => fail Fault { msg: "the schema isn't UTF-8" } }
+}
+
+/// The part after the prefix of `ua:NodeId`.
+priv fn local_type(name: str) -> str {
+    let at = name.find(":") ?? { return name.clone() }
+    name[at + 1..].clone()
+}
+
+/// Joins each count with the field it counts, and refuses what isn't understood.
+priv fn collapse(raw: [RawField], mut why: Option<str>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let count: Option<str> = .None
+    for f in raw {
+        if f.length_field is .Some(counter) {
+            if (count ?? "") != counter { why = .Some("${f.name} doesn't follow its count") }
+            count = .None
+            out.push(Field { name: f.name.clone(), type_name: f.type_name.clone(), is_array: true })
+        } else if f.name.starts_with("NoOf") && f.type_name == "Int32" {
+            if count is .Some(other) { why = .Some("nothing uses the count $other") }
+            count = .Some(f.name.clone())
+        } else {
+            if count is .Some(other) { why = .Some("nothing uses the count $other") }
+            count = .None
+            out.push(Field { name: f.name.clone(), type_name: f.type_name.clone(), is_array: false })
+        }
+    }
+    if count is .Some(other) { why = .Some("nothing uses the count $other") }
+    out
+}
+
+priv struct RawField { name: str, type_name: str, length_field: Option<str> }
+
+pub fn parse_schema(src: [u8]) -> Schema fails { Fault } {
+    let scan = xml.Scanner.new()
+    scan.push(src)
+    scan.finish()
+    let notice: Option<str> = .None
+    let types: Map<str, Definition> = Map.new()
+    let name = ""
+    let doc = ""
+    let in_doc = false
+    let is_enum = false
+    let unsupported: Option<str> = .None
+    let fields: Vec<RawField> = []
+    let values: Vec<EnumValue> = []
+    loop {
+        let step = scan.next() catch { e => fail Fault { msg: "bad XML: $e" } }
+        let tag = match step {
+            .Token { token } => token
+            _ => break
+        }
+        let buf = scan.buffer()
+        let what = text_of(tag.local(buf))?
+        if tag.kind is .Comment {
+            if notice is .None { notice = .Some(text_of(tag.content(buf))?) }
+        } else if tag.kind is .Text {
+            if in_doc { doc.push(text_of(tag.content(buf))?) }
+        } else if tag.kind is .StartTag | .EmptyTag {
+            let is_open = tag.kind is .StartTag
+            if what == "StructuredType" || what == "EnumeratedType" {
+                name = required(tag, buf, "Name")?
+                doc = ""
+                is_enum = what == "EnumeratedType"
+                unsupported = .None
+                fields = []
+                values = []
+                if is_enum && attribute(tag, buf, "LengthInBits") != .Some("32") {
+                    unsupported = .Some("it isn't 32 bits wide")
+                }
+                if attribute(tag, buf, "IsOptionSet") is .Some(_) { unsupported = .Some("it is an option set") }
+            } else if what == "Documentation" {
+                in_doc = is_open
+            } else if what == "Field" {
+                for bad in ["Length", "SwitchField", "SwitchValue", "SwitchOperand", "Terminator", "IsLengthInBytes"] {
+                    if attribute(tag, buf, bad) is .Some(_) { unsupported = .Some("a field uses $bad") }
+                }
+                let type_name = local_type(required(tag, buf, "TypeName")?)
+                let length_field = attribute(tag, buf, "LengthField")
+                fields.push(RawField { name: required(tag, buf, "Name")?, type_name, length_field })
+            } else if what == "EnumeratedValue" {
+                let text = required(tag, buf, "Value")?
+                let value = std.num.parse_i64(text) catch { _ => fail Fault { msg: "bad value $text in $name" } }
+                values.push(EnumValue { name: required(tag, buf, "Name")?, value })
+            }
+        } else if tag.kind is .EndTag {
+            if what == "Documentation" { in_doc = false }
+            if what == "StructuredType" || what == "EnumeratedType" {
+                let shape: Shape = if is_enum { .Enumeration(values.clone()) } else {
+                    .Structure(collapse(fields, mut unsupported))
+                }
+                types.insert(name.clone(), Definition { name: name.clone(), doc: doc.clone(), shape, unsupported: unsupported.clone() })
+            }
+        }
+    }
+    Schema { notice: notice ?? { fail Fault { msg: "the schema has no license notice" } }, types }
+}
+
+/// The rows of a CSV file without a header, each with at least `width` fields.
+pub fn parse_csv(src: [u8], width: u64) -> Vec<Vec<str>> fails { Fault } {
+    let options = csv.Options.rfc4180()
+    let cursor = csv.Cursor.new(csv.bom_len(src), 1)
+    let record = csv.OwnedRecord.new()
+    let out: Vec<Vec<str>> = []
+    while (cursor.next_record(src, options, mut record) catch { e => fail Fault { msg: "bad CSV: $e" } }) is .Some(row) {
+        if record.len() < width { fail Fault { msg: "CSV line ${row.line} has ${record.len()} fields" } }
+        let fields: Vec<str> = []
+        for i in 0..record.len() { fields.push(text_of(record.field(i))?) }
+        out.push(fields)
+    }
+    out
+}

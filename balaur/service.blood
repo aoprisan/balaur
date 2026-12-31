@@ -1,0 +1,42 @@
+/// Telling the answer to a request apart from a ServiceFault (Part 4, 7.34).
+namespace balaur
+
+/// A message that starts with a RequestHeader.
+pub trait Request {
+    fn set_header(mut x: Self, move h: balaur.ua.RequestHeader)
+}
+
+/// A message that starts with a ResponseHeader.
+pub trait Response {
+    fn header(x: Self) -> balaur.ua.ResponseHeader
+}
+
+@derive(Eq, Show)
+pub enum ResponseError {
+    /// The server refused the whole request: with a ServiceFault, or with a bad result in the header
+    /// of the usual response. A bad StatusCode for one item isn't this.
+    Fault(balaur.ua.ResponseHeader)
+    Decode(DecodeError)
+}
+
+/// Decodes a message body that holds a `T` or a ServiceFault.
+pub fn decode_response<T: Codec + Structure + Response>(body: [u8], limits: Limits) -> T fails { ResponseError } {
+    if is_fault(body, limits) {
+        let fault = decode_message<balaur.ua.ServiceFault>(body.to_vec(), limits) catch { e => fail .Decode(e) }
+        fail .Fault(fault.response_header)
+    }
+    let answer = decode_message<T>(body.to_vec(), limits) catch { e => fail .Decode(e) }
+    let header = Response.header(answer)
+    if header.service_result.is_bad() { fail .Fault(header) }
+    answer
+}
+
+priv fn is_fault(body: [u8], limits: Limits) -> bool {
+    // Longer than any numeric NodeId.
+    let n = std.num.min<u64>(body.len(), 16)
+    let id: Option<NodeId> = try {
+        let d = Decoder.new(body[0..n].to_vec(), limits)?
+        .Some(Codec.decode<NodeId>(mut d)?)
+    } catch { DecodeError { .. } => .None }
+    id == .Some(NodeId.numeric(0, Structure.binary_id<balaur.ua.ServiceFault>()))
+}

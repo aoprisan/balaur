@@ -1,0 +1,116 @@
+/// Puts a real server through what the library can do. Needs a running server; see `interop/run.sh`.
+namespace interop_client
+
+/// Prints what went wrong at which step.
+@derive(Eq, Show)
+priv struct Broken { priv step: str, priv why: str }
+
+/// open62541 refuses requests without a timestamp.
+priv fn header() -> balaur.ua.RequestHeader needs { std.sys.Clock } {
+    balaur.ua.RequestHeader { timestamp: balaur.DateTime.from_timestamp(std.sys.Clock.wall()) }
+}
+
+priv fn get_endpoints(url: str) -> Vec<u8> needs { std.sys.Clock } {
+    let request = balaur.ua.GetEndpointsRequest { request_header: header(), endpoint_url: .Some(url.clone()) }
+    balaur.encode_message(request, balaur.Limits {}) ?? []
+}
+
+priv fn endpoints_in(body: Vec<u8>, step: str) -> Vec<balaur.ua.EndpointDescription> fails { Broken } {
+    let answer = balaur.decode_response<balaur.ua.GetEndpointsResponse>(body, balaur.Limits {}) catch {
+        e => fail Broken { step: step.clone(), why: "$e" }
+    }
+    answer.endpoints ?? []
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("  $line\n") ?? () }
+
+priv fn wait(mut c: balaur.Connection, ticket: balaur.Ticket, step: str) -> Vec<u8> needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
+    c.wait(ticket) catch { e => fail Broken { step: step.clone(), why: "$e" } }
+}
+
+priv fn exercise(mut c: balaur.Connection, url: str, seconds: u64) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    // Two requests at once, waited for in reverse.
+    let first = c.request(get_endpoints(url), 5000)
+    let second = c.request(get_endpoints(url), 5000)
+    let endpoints = endpoints_in(wait(mut c, second, "second request")?, "second response")?
+    endpoints_in(wait(mut c, first, "first request")?, "first response")?
+    if endpoints.len() == 0 { fail Broken { step: "endpoints", why: "none" } }
+    say("two requests at once: ok, ${endpoints.len()} endpoints of ${endpoints[0].server.application_name.text ?? "?"}")
+
+    // With 8192-byte buffers this takes several chunks out. Some servers repeat the URL in every
+    // endpoint, so it takes several back too.
+    let long = url.clone()
+    for _ in 0..30_000 { long.push("x") }
+    let ticket = c.request(get_endpoints(long), 5000)
+    let body = wait(mut c, ticket, "request in chunks")?
+    endpoints_in(body, "response to a request in chunks")?
+    say("request in chunks: ok, response of ${body.len()} bytes")
+
+    // Read needs a session, so the server has to refuse it.
+    let read = balaur.encode_message(balaur.ua.ReadRequest { request_header: header() }, balaur.Limits {}) ?? []
+    let ticket = c.request(read, 5000)
+    let body = wait(mut c, ticket, "read without a session")?
+    match (try balaur.decode_response<balaur.ua.ServiceFault>(body, balaur.Limits {})) {
+        .Err(.Fault(header)) => say("service fault: ok, ${header.service_result}")
+        _ => fail Broken { step: "read without a session", why: "no service fault" }
+    }
+
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    let used: u64 = 0
+    while std.sys.Clock.now() < until {
+        let ticket = c.request(get_endpoints(url), 5000)
+        endpoints_in(wait(mut c, ticket, "request between renewals")?, "response between renewals")?
+        used += 1
+        c.poll(100) catch { e => fail Broken { step: "idling", why: "$e" } }
+    }
+    let renewals = c.renewals()
+    if renewals == 0 { fail Broken { step: "renewal", why: "none in $seconds s" } }
+    say("renewal: ok, $renewals in $seconds s with $used requests between them")
+}
+
+/// Everything below sessions. It writes nothing, so it can run next to the rest.
+priv fn exercise_channel(url: str, seconds: u64) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let config = balaur.ChannelConfig { receive_buffer: 8192, send_buffer: 8192, lifetime_ms: 2000 }
+    let c = balaur.Connection.open(url, config) catch { e => fail Broken { step: "open", why: "$e" } }
+    say("open: ok")
+    let result = try exercise(mut c, url, seconds)
+    c.close()
+    result?
+    // A second channel shows that the server survived the first one's end.
+    let c = balaur.Connection.open(url, config) catch { e => fail Broken { step: "open again", why: "$e" } }
+    c.close()
+    say("close and open again: ok")
+}
+
+priv fn run(url: str, part: str, extra: str)
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    match part {
+        "channel" => exercise_channel(url, std.num.parse_u64(extra) ?? 5)?
+        "session" => {
+            exercise_session(url, extra)?
+            let _ = exercise_subscriptions(url, extra)?
+        }
+        "restart" => survive_restart(url, extra)?
+        _ => fail Broken { step: "arguments", why: "no part $part" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, balaur.Link.Tcp, balaur_awslc.Sys } {
+        let args = std.os.args()
+        try {
+            if args.len() == 3 {
+                // Unsecured, so without any cryptography or trust.
+                provide { balaur.UaCrypto.Unsupported, balaur.Trust.Nobody } { run(args[0], args[1], args[2])? }
+            } else if args.len() == 4 || args.len() == 5 && args[4] == "experimental" {
+                run_secured(args)?
+            } else {
+                std.sys.Stdio.eprintln("usage: interop_client URL channel SECONDS | session PATH | restart PATH")
+                std.sys.Stdio.eprintln("       interop_client URL secure PATH DIR | secure-restart PATH DIR [experimental]")
+                std.sys.Stdio.eprintln("       interop_client openssl make|check BITS DIR [experimental]")
+                return 2
+            }
+            0
+        } catch { Broken { step, why } => { std.sys.Stdio.eprintln("  $step: FAILED: $why"); 1 } }
+    }
+}

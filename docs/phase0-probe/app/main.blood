@@ -1,0 +1,47 @@
+namespace spike_app
+
+priv fn hex(s: [u8]) -> str { std.enc.hex_str(s) }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, spike_ffi.Sys, crypto.awslc.Sys, crypto.awslc.Live } {
+        try {
+            let a = std.os.args()
+            let op = a[0]
+            if op == "hmac" {
+                let tag = crypto.hmac.sha256(std.bytes.of_str("key"), std.bytes.of_str("msg"))?
+                std.sys.Stdio.write_out(hex(tag))?
+                return 0
+            }
+            if op == "loop" {
+                let k = std.sys.Fs.read(a[1])?
+                let c = std.sys.Fs.read(a[2])?
+                let zero: Vec<u8> = Vec.filled(256, 0)
+                let rounds = std.num.parse_u64(a[3])?
+                let good: u64 = 0
+                for i in 0..rounds {
+                    if (try spike_ffi.oaep(false, .Sha1, k, c)).is_ok() { good += 1 }
+                    if (try spike_ffi.oaep(false, .Sha1, k, zero)).is_ok() { good += 100000 }
+                    if (try spike_ffi.oaep(false, .Sha1, c, c)).is_ok() { good += 100000 }
+                    if (try spike_ffi.cbc(true, zero[0..16], zero[0..16], zero)).is_ok() { good += 1 }
+                }
+                std.sys.Stdio.write_out("good=$good\n")?
+                return 0
+            }
+            let key = std.sys.Fs.read(a[1])?
+            let src = std.sys.Fs.read(a[2])?
+            let iv: [u8; 16] = [7; 16]
+            let out: Vec<u8> = match op {
+                "enc1" => spike_ffi.oaep(true, .Sha1, key, src)?
+                "enc256" => spike_ffi.oaep(true, .Sha256, key, src)?
+                "dec1" => spike_ffi.oaep(false, .Sha1, key, src)?
+                "dec256" => spike_ffi.oaep(false, .Sha256, key, src)?
+                "cbce" => spike_ffi.cbc(true, key, iv, src)?
+                "cbcd" => spike_ffi.cbc(false, key, iv, src)?
+                "sign" => spike_ffi.sign_sha256_pkcs1(key, std.crypto.sha256(src))?
+                _ => []
+            }
+            std.sys.Stdio.write_out(out)?
+            0
+        } catch { _ => { std.sys.Stdio.eprintln("FAILED"); 1 } }
+    }
+}

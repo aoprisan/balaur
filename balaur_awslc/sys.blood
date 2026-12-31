@@ -1,0 +1,77 @@
+/// The functions of AWS-LC that are called, and nothing more. Only `crypto.blood` and `key.blood` use them.
+///
+/// `just check-bindings` reads this file and compares it with the C headers of the pinned AWS-LC, so
+/// keep one declaration on each line.
+namespace balaur_awslc
+
+@derive(Copy) @repr(transparent) priv struct Rsa { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Bignum { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Pkey { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct PkeyCtx { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Md { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct CipherCtx { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Cipher { priv raw: u64 }
+/// These two are only ever passed as `.None`, which is NULL.
+@derive(Copy) @repr(transparent) priv struct Engine { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Progress { priv raw: u64 }
+
+/// AWS-LC may be called from several threads, as long as they share no context. Here each call makes
+/// its own and frees it.
+pub shareable extern service Sys {
+    priv fn err_clear() = "anomaly_awslc_ERR_clear_error"
+    /// For the tests: 0 if the queue is empty.
+    priv fn err_peek() -> u32 = "anomaly_awslc_ERR_peek_error"
+    priv fn rand_bytes(mut out: [u8]) -> i32 = "anomaly_awslc_RAND_bytes"
+
+    priv fn rsa_new() -> Option<Rsa> = "anomaly_awslc_RSA_new"
+    priv fn rsa_private(der: [u8]) -> Option<Rsa> = "anomaly_awslc_RSA_private_key_from_bytes"
+    priv fn rsa_public(der: [u8]) -> Option<Rsa> = "anomaly_awslc_RSA_public_key_from_bytes"
+    priv fn rsa_free(rsa: Option<Rsa>) = "anomaly_awslc_RSA_free"
+    priv fn rsa_size(rsa: Rsa) -> u32 = "anomaly_awslc_RSA_size"
+    priv fn rsa_bits(rsa: Rsa) -> u32 = "anomaly_awslc_RSA_bits"
+    priv fn rsa_check(rsa: Rsa) -> i32 = "anomaly_awslc_RSA_check_key"
+    priv fn rsa_generate(rsa: Rsa, bits: i32, e: Bignum, cb: Option<Progress>) -> i32 = "anomaly_awslc_RSA_generate_key_ex"
+    priv fn rsa_n(rsa: Rsa) -> Option<Bignum> = "anomaly_awslc_RSA_get0_n"
+    priv fn rsa_e(rsa: Rsa) -> Option<Bignum> = "anomaly_awslc_RSA_get0_e"
+    priv fn rsa_d(rsa: Rsa) -> Option<Bignum> = "anomaly_awslc_RSA_get0_d"
+    priv fn rsa_p(rsa: Rsa) -> Option<Bignum> = "anomaly_awslc_RSA_get0_p"
+    priv fn rsa_q(rsa: Rsa) -> Option<Bignum> = "anomaly_awslc_RSA_get0_q"
+    priv fn rsa_dmp1(rsa: Rsa) -> Option<Bignum> = "anomaly_awslc_RSA_get0_dmp1"
+    priv fn rsa_dmq1(rsa: Rsa) -> Option<Bignum> = "anomaly_awslc_RSA_get0_dmq1"
+    priv fn rsa_iqmp(rsa: Rsa) -> Option<Bignum> = "anomaly_awslc_RSA_get0_iqmp"
+
+    priv fn rsa_sign(nid: i32, digest: [u8], @ptr mut out: [u8], mut out_len: u32, rsa: Rsa) -> i32 = "anomaly_awslc_RSA_sign"
+    priv fn rsa_verify(nid: i32, digest: [u8], sig: [u8], rsa: Rsa) -> i32 = "anomaly_awslc_RSA_verify"
+    priv fn rsa_sign_pss(rsa: Rsa, mut out_len: std.ffi.CSize, mut out: [u8], digest: [u8], md: Md, mgf1: Md, salt: i32) -> i32 = "anomaly_awslc_RSA_sign_pss_mgf1"
+    priv fn rsa_verify_pss(rsa: Rsa, digest: [u8], md: Md, mgf1: Md, salt: i32, sig: [u8]) -> i32 = "anomaly_awslc_RSA_verify_pss_mgf1"
+
+    priv fn bn_new() -> Option<Bignum> = "anomaly_awslc_BN_new"
+    priv fn bn_free(n: Option<Bignum>) = "anomaly_awslc_BN_free"
+    priv fn bn_set_word(n: Bignum, value: u64) -> i32 = "anomaly_awslc_BN_set_word"
+    priv fn bn_num_bytes(n: Bignum) -> u32 = "anomaly_awslc_BN_num_bytes"
+    priv fn bn_to_bytes(mut out: [u8], n: Bignum) -> i32 = "anomaly_awslc_BN_bn2bin_padded"
+
+    priv fn pkey_new() -> Option<Pkey> = "anomaly_awslc_EVP_PKEY_new"
+    priv fn pkey_free(p: Option<Pkey>) = "anomaly_awslc_EVP_PKEY_free"
+    priv fn pkey_set_rsa(p: Pkey, rsa: Rsa) -> i32 = "anomaly_awslc_EVP_PKEY_set1_RSA"
+    priv fn ctx_new(p: Pkey, e: Option<Engine>) -> Option<PkeyCtx> = "anomaly_awslc_EVP_PKEY_CTX_new"
+    priv fn ctx_free(c: Option<PkeyCtx>) = "anomaly_awslc_EVP_PKEY_CTX_free"
+    priv fn encrypt_init(c: PkeyCtx) -> i32 = "anomaly_awslc_EVP_PKEY_encrypt_init"
+    priv fn decrypt_init(c: PkeyCtx) -> i32 = "anomaly_awslc_EVP_PKEY_decrypt_init"
+    priv fn set_padding(c: PkeyCtx, padding: i32) -> i32 = "anomaly_awslc_EVP_PKEY_CTX_set_rsa_padding"
+    priv fn set_oaep_md(c: PkeyCtx, md: Md) -> i32 = "anomaly_awslc_EVP_PKEY_CTX_set_rsa_oaep_md"
+    priv fn set_mgf1_md(c: PkeyCtx, md: Md) -> i32 = "anomaly_awslc_EVP_PKEY_CTX_set_rsa_mgf1_md"
+    priv fn encrypt(c: PkeyCtx, @ptr mut out: [u8], mut out_len: std.ffi.CSize, src: [u8]) -> i32 = "anomaly_awslc_EVP_PKEY_encrypt"
+    priv fn decrypt(c: PkeyCtx, @ptr mut out: [u8], mut out_len: std.ffi.CSize, src: [u8]) -> i32 = "anomaly_awslc_EVP_PKEY_decrypt"
+    priv fn sha1() -> Md = "anomaly_awslc_EVP_sha1"
+    priv fn sha256() -> Md = "anomaly_awslc_EVP_sha256"
+
+    priv fn aes128_cbc() -> Cipher = "anomaly_awslc_EVP_aes_128_cbc"
+    priv fn aes256_cbc() -> Cipher = "anomaly_awslc_EVP_aes_256_cbc"
+    priv fn cipher_new() -> Option<CipherCtx> = "anomaly_awslc_EVP_CIPHER_CTX_new"
+    priv fn cipher_free(c: Option<CipherCtx>) = "anomaly_awslc_EVP_CIPHER_CTX_free"
+    priv fn cipher_init(c: CipherCtx, kind: Cipher, e: Option<Engine>, @ptr key: [u8], @ptr iv: [u8], enc: i32) -> i32 = "anomaly_awslc_EVP_CipherInit_ex"
+    priv fn cipher_padding(c: CipherCtx, on: i32) -> i32 = "anomaly_awslc_EVP_CIPHER_CTX_set_padding"
+    priv fn cipher_update(c: CipherCtx, @ptr mut out: [u8], mut out_len: i32, @ptr src: [u8], len: i32) -> i32 = "anomaly_awslc_EVP_CipherUpdate"
+    priv fn cipher_final(c: CipherCtx, @ptr mut out: [u8], mut out_len: i32) -> i32 = "anomaly_awslc_EVP_CipherFinal_ex"
+}

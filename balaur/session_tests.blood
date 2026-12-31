@@ -1,0 +1,344 @@
+/// Sessions and services against the server in `toy_server_tests.blood`, in virtual time.
+namespace balaur
+
+/// Requests of `Session.open`: CreateSession, ActivateSession, and one Read for the limits.
+priv const OPENING: u64 = 3
+
+priv fn n_nodes(n: u64) -> Vec<balaur.ua.BrowseDescription> {
+    let out: Vec<balaur.ua.BrowseDescription> = []
+    for i in 0..n { out.push(children_of(NodeId.numeric(1, i.to_u32()))) }
+    out
+}
+
+priv fn n_values(ids: [u32]) -> Vec<balaur.ua.ReadValueId> {
+    let out: Vec<balaur.ua.ReadValueId> = []
+    for i in ids { out.push(value_of(NodeId.numeric(1, i))) }
+    out
+}
+
+priv fn n_writes(n: u32) -> Vec<balaur.ua.WriteValue> {
+    let out: Vec<balaur.ua.WriteValue> = []
+    for i in 0..n {
+        out.push(balaur.ua.WriteValue {
+            node_id: NodeId.numeric(1, i), attribute_id: balaur.ids.ATTRIBUTE_VALUE, value: DataValue { value: .UInt32(i) },
+        })
+    }
+    out
+}
+
+/// True if each node has exactly its own references, in order.
+priv fn complete(found: [Browsed], references: [u64]) -> bool {
+    for i in 0..found.len() {
+        if !found[i].status.is_good() || found[i].truncated || found[i].references.len() != references[i] { return false }
+        for k in 0..references[i] { if found[i].references[k] != toy_reference(i, k) { return false } }
+    }
+    found.len() == references.len()
+}
+
+priv fn login(token: balaur.ua.UserTokenType, policy: Option<str>) -> balaur.ua.UserTokenPolicy {
+    balaur.ua.UserTokenPolicy { policy_id: .Some("p"), token_type: token, security_policy_uri: policy.clone() }
+}
+
+test "a session opens, reads the server's limits and closes" {
+    let limits = OperationLimits { read: 7, write: 6, browse: 5, translate: 4, continuation_points: 3 }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits }) } {
+        let config = SessionConfig { locales: ["ro"], session_name: .Some("test") }
+        let s = Session.open(T_URL, .Anonymous, config)?
+        let found = s.limits()
+        let id = s.id()
+        let timeout = s.timeout_ms()
+        let closed = s.close()
+        assert found == limits && id == NodeId.numeric(1, 77) && timeout == 60_000.0 && closed == .Ok(())
+        let sent = ToyLog.requests()
+        assert sent.len() == OPENING + 1
+        let create = t_decoded<balaur.ua.CreateSessionRequest>(sent[0]) ?? balaur.ua.CreateSessionRequest {}
+        assert create.request_header.authentication_token.is_null() && create.request_header.timeout_hint == 10_000
+        assert create.request_header.request_handle == 1
+        assert create.endpoint_url == .Some(T_URL) && create.session_name == .Some("test") && create.server_uri == .None
+        assert create.client_description.application_type == .Client && create.requested_session_timeout == 60_000.0
+        let activate = t_decoded<balaur.ua.ActivateSessionRequest>(sent[1]) ?? balaur.ua.ActivateSessionRequest {}
+        assert activate.request_header.authentication_token == NodeId.numeric(0, TOY_TOKEN)
+        assert activate.locale_ids == .Some([.Some("ro")])
+        let token = activate.user_identity_token.decode_as<balaur.ua.AnonymousIdentityToken>(Limits {})?
+        assert token.policy_id == .Some("anon")
+        let close = t_decoded<balaur.ua.CloseSessionRequest>(sent[3]) ?? balaur.ua.CloseSessionRequest {}
+        assert close.delete_subscriptions && close.request_header.authentication_token == NodeId.numeric(0, TOY_TOKEN)
+    }
+}
+
+test "endpoints come without a session" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig {}) } {
+        let found = get_endpoints(T_URL, SessionConfig {})?
+        assert found.len() == 1 && found[0].endpoint_url == .Some(T_URL)
+        assert ToyLog.requests().len() == 1
+    }
+}
+
+test "a password is never sent without encryption" {
+    let rsa = SecurityPolicy.Basic256Sha256.uri()
+    for (offer, expected) in [
+        (login(.UserName, .None), ClientError.PasswordNotEncrypted),
+        (login(.UserName, .Some("")), ClientError.PasswordNotEncrypted),
+        (login(.UserName, .Some(SecurityPolicy.None.uri())), ClientError.PasswordNotEncrypted),
+        (login(.UserName, .Some(rsa)), ClientError.PasswordEncryptionUnsupported),
+        (login(.Certificate, .None), ClientError.LoginNotOffered),
+    ] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { logins: [login(.Anonymous, .None), offer.clone()] }) } {
+            let who = Identity.UserName { name: "miha-user", password: Password.new(b"zmeu-secret") }
+            let failed = match move (try Session.open(T_URL, who, SessionConfig {})) {
+                .Ok(s) => { let _ = s.close(); false }
+                .Err(e) => e == expected
+            }
+            assert failed
+            // Only CreateSession and CloseSession: nobody is asked to log in anonymously instead.
+            let sent = ToyLog.requests()
+            assert sent.len() == 2 && t_decoded<balaur.ua.CloseSessionRequest>(sent[1]) is .Some(_)
+            for body in sent {
+                let text = std.text.from_utf8_lossy(body)
+                assert !text.contains("zmeu-secret") && !text.contains("miha-user")
+            }
+            assert !"$who".contains("zmeu-secret")
+        }
+    }
+}
+
+test "a session that can't be opened is ended, and nothing traps" {
+    let denied = balaur.status.BAD_USER_ACCESS_DENIED.code
+    for (at, mischief) in [
+        (0u64, Mischief.Fault(denied)), (0, .BadHeader(denied)), (0, .WrongType), (0, .Silence), (0, .HangUp),
+        (1, .Fault(denied)), (1, .BadHeader(denied)), (1, .WrongType), (1, .Silence), (1, .HangUp),
+        (2, .Silence), (2, .OneShort), (2, .HangUp),
+    ] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { mischief: .Some((at, mischief)) }) } {
+            let error: Option<ClientError> = match move (try Session.open(T_URL, .Anonymous, SessionConfig {})) {
+                .Ok(s) => { let _ = s.close(); .None }
+                .Err(e) => .Some(e)
+            }
+            let as_expected = match mischief {
+                .Fault(code) | .BadHeader(code) => error is .Some(.Fault(h)) && h.service_result.code == code
+                .WrongType => error is .Some(.Decode(_))
+                .Silence => error == .Some(.Channel(.TimedOut))
+                .OneShort => error == .Some(.BadResponse)
+                _ => error is .Some(.Channel(_))
+            }
+            assert as_expected
+            let sent = ToyLog.requests()
+            let ended = t_decoded<balaur.ua.CloseSessionRequest>(sent[sent.len() - 1]) is .Some(_)
+            assert ended == (at > 0 && mischief != .HangUp)
+        }
+    }
+}
+
+test "a session timeout that can't be kept is refused" {
+    for timeout in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { session_timeout: timeout }) } {
+            let refused = match move (try Session.open(T_URL, .Anonymous, SessionConfig {})) {
+                .Ok(s) => { let _ = s.close(); false }
+                .Err(e) => e == .BadResponse
+            }
+            assert refused
+        }
+    }
+    assert keep_alive_ns(0.001) == 100 * T_MS && keep_alive_ns(1e300) == 3_600_000 * T_MS && keep_alive_ns(5000.0) == 2500 * T_MS
+}
+
+test "a server without limits, or one that takes a single node, still works" {
+    // One refuses the read of the limits altogether, the other takes one item at a time.
+    for (config, expected, requests) in [
+        (ToyConfig { mischief: .Some((2, .Fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code))) }, OperationLimits {}, OPENING),
+        (ToyConfig { limits: OperationLimits { read: 1, browse: 9 } }, OperationLimits { read: 1, browse: 9 }, OPENING + 6),
+    ] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config.clone()) } {
+            let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+            let found = s.limits()
+            let _ = s.close()
+            assert found == expected && ToyLog.requests().len() == requests + 1
+        }
+    }
+}
+
+test "reads are split, stay in order, and one bad node doesn't spoil the rest" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits: OperationLimits { read: 6 } }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let items = n_values([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        items[6] = value_of(NodeId.numeric(9, 6))
+        let result = try s.read(items, .{ timestamps: .Both, max_age_ms: 250 })
+        let nothing = try s.read([])
+        let _ = s.close()
+        let values = result?
+        assert values.len() == 13 && nothing == .Ok([])
+        for i in 0..13 {
+            if i == 6 { assert values[i].status == balaur.status.BAD_NODE_ID_UNKNOWN && values[i].value == .Empty; continue }
+            assert values[i].status.is_good() && values[i].value == .UInt32(i.to_u32())
+            assert values[i].source_timestamp.ticks() == 1 && values[i].server_timestamp.ticks() == 2
+        }
+        let sent = ToyLog.requests()
+        assert sent.len() == OPENING + 3 + 1
+        let request = t_decoded<balaur.ua.ReadRequest>(sent[OPENING]) ?? balaur.ua.ReadRequest {}
+        assert request.max_age == 250.0 && request.timestamps_to_return == .Both
+    }
+}
+
+test "the client's own item limit applies too" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits: OperationLimits { write: 5 } }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig { max_items: 2 })?
+        let written = try s.write(n_writes(6))
+        let _ = s.close()
+        assert written == .Ok([
+            StatusCode {}, balaur.status.BAD_NOT_WRITABLE, StatusCode {}, balaur.status.BAD_NOT_WRITABLE, StatusCode {},
+            balaur.status.BAD_NOT_WRITABLE,
+        ])
+        // Reading the five limits takes three requests, two more than usual.
+        assert ToyLog.requests().len() == OPENING + 2 + 3 + 1
+    }
+}
+
+test "a write that breaks off says what was done" {
+    for mischief in [Mischief.Fault(balaur.status.BAD_INTERNAL_ERROR.code), .Silence, .OneShort, .HangUp] {
+        let config = ToyConfig { limits: OperationLimits { write: 3 }, mischief: .Some((OPENING + 1, mischief)) }
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config) } {
+            let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+            let result = try s.write(n_writes(9))
+            let _ = s.close()
+            let as_expected = match result {
+                .Err(WriteError { done, .. }) => done.len() == 3 && done[1] == balaur.status.BAD_NOT_WRITABLE
+                .Ok(_) => false
+            }
+            assert as_expected
+        }
+    }
+}
+
+test "a request over the session's size limit is not sent" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { max_request: 500 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let node = NodeId.numeric(1, 2)
+        let result = try s.write_value(node, .ByteString(.Some(Vec.filled(500, 1))))
+        let small = try s.write_value(node, .Boolean(true))
+        let _ = s.close()
+        assert result == .Err(.Channel(.RequestTooLarge)) && small == .Ok(StatusCode {})
+        assert ToyLog.requests().len() == OPENING + 1 + 1
+    }
+}
+
+test "paths are translated in parts" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits: OperationLimits { translate: 2 } }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let paths: Vec<balaur.ua.BrowsePath> = []
+        for i in 0..5u32 { paths.push(path_from(NodeId.numeric(1, i), [QualifiedName.new(1, "a"), QualifiedName.new(0, "b")])) }
+        let result = try s.translate(paths)
+        let _ = s.close()
+        let found = result?
+        assert found.len() == 5
+        for i in 0..5 {
+            let targets = found[i].targets ?? []
+            assert targets.len() == 1 && targets[0].target_id.node == NodeId.numeric(3, i.to_u32())
+        }
+        assert ToyLog.requests().len() == OPENING + 3 + 1
+    }
+}
+
+test "browsing follows every node to its end and leaves nothing open" {
+    verify.property(seed: 3, trials: 60) { mut t =>
+        let references: Vec<u64> = []
+        for _ in 0..t.uint_span(0, 9) { references.push(t.uint_span(0, 12)) }
+        let limits = OperationLimits { browse: t.uint_span(0, 4).to_u32(), continuation_points: t.uint_span(0, 3).to_u32() }
+        // Some servers have fewer points than they say.
+        let config = ToyConfig { limits, references: references.clone(), page: t.uint_span(1, 5), points: t.uint_span(1, 4) }
+        let page = t.uint_span(0, 5).to_u32()
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config) } {
+            let s = Session.open(T_URL, .Anonymous, SessionConfig {}) ?? { return false }
+            let result = try s.browse(n_nodes(references.len()), .{ page })
+            // Before CloseSession, which would free them anyway.
+            let open = ToyLog.open_points()
+            let _ = s.close()
+            open == 0 && result is .Ok(found) && complete(found, references)
+        }
+    }
+}
+
+test "browsing keeps within the continuation points that the server announces" {
+    let config = ToyConfig { limits: OperationLimits { continuation_points: 2 }, references: [9, 9, 9, 9, 9], page: 2 }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let result = try s.browse(n_nodes(5))
+        let _ = s.close()
+        assert complete(result?, [9, 9, 9, 9, 9]) && ToyLog.peak_points() == 2
+    }
+}
+
+test "references over the caller's limit are cut off and the point is released" {
+    let config = ToyConfig { references: [10, 3, 4, 0], page: 3 }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let result = try s.browse(n_nodes(4), .{ max_references: 4 })
+        let exact = try s.browse(n_nodes(2), .{ max_references: 3 })
+        let polled = try s.poll(10)
+        let open = ToyLog.open_points()
+        let _ = s.close()
+        let found = result?
+        assert found[0].truncated && found[0].references.len() == 4 && !found[1].truncated && found[1].references.len() == 3
+        assert !found[2].truncated && found[2].references.len() == 4 && !found[3].truncated
+        let found = exact?
+        assert found[0].truncated && found[0].references.len() == 3 && !found[1].truncated && found[1].references.len() == 3
+        assert polled is .Ok(_) && open == 0
+    }
+}
+
+test "a server that goes on for ever is stopped" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { references: [0], endless: true }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let result = try s.browse(n_nodes(1), .{ max_references: 20 })
+        let polled = try s.poll(10)
+        let open = ToyLog.open_points()
+        let _ = s.close()
+        let found = result?
+        assert found[0].truncated && found[0].references.len() == 0 && polled is .Ok(_) && open == 0
+        assert ToyLog.requests().len() == OPENING + 20 + 1 + 1
+    }
+}
+
+test "a browse that breaks off releases its continuation points" {
+    let code = balaur.status.BAD_INTERNAL_ERROR.code
+    for at in [OPENING, OPENING + 1, OPENING + 2] {
+        for mischief in [Mischief.Fault(code), .Silence, .Late(15_000), .OneShort] {
+            let config = ToyConfig { references: [9, 9, 1, 9], page: 2, mischief: .Some((at, mischief)) }
+            provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config) } {
+                let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+                let result = try s.browse(n_nodes(4))
+                // The late answer brings new points, 5 s after the client gave up.
+                let polled = try s.poll(20_000)
+                let open = ToyLog.open_points()
+                let after = try s.read_value(NodeId.numeric(1, 8))
+                let _ = s.close()
+                assert result is .Err(_) && polled is .Ok(_)
+                // Without its last result, nobody can know the last point: the session's end frees it.
+                assert open == (if mischief == .OneShort { 1 } else { 0 })
+                assert after is .Ok(v) && v.value == .UInt32(8)
+            }
+        }
+    }
+}
+
+test "polling keeps an idle session alive" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { session_timeout: 4000.0 }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let polled = try s.poll(10_000)
+        let took = std.sys.Clock.Test.reading()
+        let used = ToyLog.requests().len()
+        let _ = s.close()
+        assert polled is .Ok(_) && used == OPENING + 5
+        assert took == 10_000 * T_MS
+    }
+}
+
+test "polling reports a session that the server ended" {
+    let code = balaur.status.BAD_SESSION_ID_INVALID.code
+    let config = ToyConfig { session_timeout: 4000.0, mischief: .Some((OPENING, .Fault(code))) }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let polled = try s.poll(10_000)
+        let _ = s.close()
+        assert polled is .Err(.Fault(h)) && h.service_result.code == code
+    }
+}

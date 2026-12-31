@@ -1,0 +1,75 @@
+/// `UaCrypto` over AWS-LC, called directly from Blood (docs/phase0.md). `just check-bindings` compares
+/// the declarations in `sys.blood` with AWS-LC's own headers.
+Package {
+    name: "balaur_awslc"
+    version: "0.1.0"
+    caps: [.Clock, .Fs]
+    test_caps: [.Env, .Net, .Process, .Stdio]
+    deps: [
+        Dep { name: "balaur", source: .Workspace },
+        Dep { name: "balaur_certs", source: .Workspace, caps: [.Fs] },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "anomaly_awslc_BN_bn2bin_padded",
+            "anomaly_awslc_BN_free",
+            "anomaly_awslc_BN_new",
+            "anomaly_awslc_BN_num_bytes",
+            "anomaly_awslc_BN_set_word",
+            "anomaly_awslc_ERR_clear_error",
+            "anomaly_awslc_ERR_peek_error",
+            "anomaly_awslc_EVP_CIPHER_CTX_free",
+            "anomaly_awslc_EVP_CIPHER_CTX_new",
+            "anomaly_awslc_EVP_CIPHER_CTX_set_padding",
+            "anomaly_awslc_EVP_CipherFinal_ex",
+            "anomaly_awslc_EVP_CipherInit_ex",
+            "anomaly_awslc_EVP_CipherUpdate",
+            "anomaly_awslc_EVP_PKEY_CTX_free",
+            "anomaly_awslc_EVP_PKEY_CTX_new",
+            "anomaly_awslc_EVP_PKEY_CTX_set_rsa_mgf1_md",
+            "anomaly_awslc_EVP_PKEY_CTX_set_rsa_oaep_md",
+            "anomaly_awslc_EVP_PKEY_CTX_set_rsa_padding",
+            "anomaly_awslc_EVP_PKEY_decrypt",
+            "anomaly_awslc_EVP_PKEY_decrypt_init",
+            "anomaly_awslc_EVP_PKEY_encrypt",
+            "anomaly_awslc_EVP_PKEY_encrypt_init",
+            "anomaly_awslc_EVP_PKEY_free",
+            "anomaly_awslc_EVP_PKEY_new",
+            "anomaly_awslc_EVP_PKEY_set1_RSA",
+            "anomaly_awslc_EVP_aes_128_cbc",
+            "anomaly_awslc_EVP_aes_256_cbc",
+            "anomaly_awslc_EVP_sha1",
+            "anomaly_awslc_EVP_sha256",
+            "anomaly_awslc_RAND_bytes",
+            "anomaly_awslc_RSA_bits",
+            "anomaly_awslc_RSA_check_key",
+            "anomaly_awslc_RSA_free",
+            "anomaly_awslc_RSA_generate_key_ex",
+            "anomaly_awslc_RSA_get0_d",
+            "anomaly_awslc_RSA_get0_dmp1",
+            "anomaly_awslc_RSA_get0_dmq1",
+            "anomaly_awslc_RSA_get0_e",
+            "anomaly_awslc_RSA_get0_iqmp",
+            "anomaly_awslc_RSA_get0_n",
+            "anomaly_awslc_RSA_get0_p",
+            "anomaly_awslc_RSA_get0_q",
+            "anomaly_awslc_RSA_new",
+            "anomaly_awslc_RSA_private_key_from_bytes",
+            "anomaly_awslc_RSA_public_key_from_bytes",
+            "anomaly_awslc_RSA_sign",
+            "anomaly_awslc_RSA_sign_pss_mgf1",
+            "anomaly_awslc_RSA_size",
+            "anomaly_awslc_RSA_verify",
+            "anomaly_awslc_RSA_verify_pss_mgf1",
+        ]
+        archives: [
+            Archive {
+                target: "linux-x64"
+                url: "https://github.com/anomalyco/awslc/releases/download/v5.19.0-1/awslc-5.19.0-1-linux-x64.tar.gz"
+                sha256: "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"
+            },
+        ]
+        common: Link { libs: ["anomaly_awslc_crypto"] }
+        linux: Link { libs: ["dl"], ld_flags: ["-pthread"] }
+    }
+}
