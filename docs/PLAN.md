@@ -1,0 +1,75 @@
+# Plan
+
+One phase at a time. Each ends with `just all` passing, a commit, and a report with the real test
+summary line; then we stop until the next one is approved.
+
+## Phase 0: check the assumptions
+
+- [x] Toolchain version; whether an OPC UA package exists
+- [x] Whether Blood can call C without a shim
+- [x] Probe: AES-CBC and RSA-OAEP from our own package, linked together with `crypto.awslc`
+- [x] Whether `tls.rsa_modpow` is constant-time
+- [x] Schema files and license
+- [x] Report: [phase0.md](phase0.md)
+
+## Phase 1: binary codec
+
+- [ ] Built-in types: integers, floats, String, ByteString, DateTime, Guid, NodeId, ExpandedNodeId,
+      QualifiedName, LocalizedText, StatusCode, Variant, DataValue, DiagnosticInfo, ExtensionObject
+- [ ] Null and empty kept distinct
+- [ ] Depth limit for Variant, DiagnosticInfo and ExtensionObject
+- [ ] Configurable limits for string, byte string, array and message size
+- [ ] Unknown ExtensionObject round-trips as type id plus raw bytes
+- [ ] Vendor the pinned schemas with their notice; `just gen`; commit marked generated output
+- [ ] Check generated field order against Part 6
+- [ ] Tests: byte-exact spec vectors, property round-trips, random and truncated input never traps
+
+## Phase 2: transport and secure channel, policy None
+
+- [ ] `Link` service: live TCP layer and scripted fake
+- [ ] `UaCrypto` service, with only a fail-closed `.Unsupported` layer
+- [ ] `HEL`/`ACK`/`ERR` and negotiated limits; `OPN`/`MSG`/`CLO`
+- [ ] Chunking and reassembly, abort chunks, limits enforced while reassembling
+- [ ] Sequence numbers with the wrap rule; request ids; out-of-order responses
+- [ ] Token renewal with overlap
+- [ ] Channel as a pure state machine, modelled with `verify.spec`; renewal and timeouts in virtual time
+- [ ] `just interop` with `asyncua` and a second independent server; `docs/interop.md`
+
+## Phase 3: sessions and basic services
+
+- [ ] GetEndpoints, CreateSession, ActivateSession, CloseSession
+- [ ] Browse and BrowseNext, always releasing continuation points; TranslateBrowsePathsToNodeIds
+- [ ] Read and Write, with per-item status and both timestamps
+- [ ] Anonymous login; username/password refused on an unencrypted channel
+- [ ] Split requests by the server's OperationLimits
+- [ ] Example: `browse opc.tcp://localhost:4840`
+- [ ] Interop with two servers
+
+## Phase 4: subscriptions
+
+- [ ] Create, modify and delete subscriptions and monitored items; SetPublishingMode
+- [ ] Several outstanding Publish requests, acknowledgements, keep-alives
+- [ ] Sequence gaps and Republish; queue overflow and unrecoverable gaps reported to the caller
+- [ ] Reconnect: reactivate, then transfer or recreate; backoff with jitter; report which happened
+- [ ] Pull-based notification stream
+- [ ] Hard cases in virtual time: lost responses, late publishes, server restart, renewal mid-publish
+- [ ] Interop with two servers
+
+## Phase 5: security (`balaur_awslc`)
+
+- [ ] Direct AWS-LC bindings, no C shim: OAEP, CBC, PKCS#1 v1.5 and PSS (see phase0.md)
+- [ ] Test-only check of the bindings against the pinned headers
+- [ ] P_SHA256 key derivation, with vectors
+- [ ] `Basic256Sha256`, then `Aes128_Sha256_RsaOaep`, then `Aes256_Sha256_RsaPss`; Sign and SignAndEncrypt
+- [ ] Receive path: decrypt, verify in constant time, then padding; one error for every failure
+- [ ] 2048, 3072 and 4096-bit keys, including the extra padding-size byte
+- [ ] Encrypted passwords with the server nonce
+- [ ] Trust list, rejected folder, validity, key size, application URI; endpoint downgrade check
+- [ ] Own certificate: documented `openssl` commands, then pure Blood
+- [ ] NIST and Wycheproof vectors, plus checks both ways against OpenSSL
+- [ ] Interop with two servers
+
+## Phase 6 (optional, ask first): pure-Blood crypto
+
+- [ ] Separate experimental package with `UaCrypto.Pure`; never a default or a fallback
+- [ ] Blinding and constant-time arithmetic; differential tests against the AWS-LC layer

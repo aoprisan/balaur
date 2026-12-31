@@ -1,0 +1,106 @@
+namespace spike_ffi
+
+@derive(Copy) @repr(transparent) priv struct Rsa { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Pkey { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct PkeyCtx { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Md { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct CipherCtx { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Cipher { priv raw: u64 }
+/// Only ever passed as `.None` (NULL).
+@derive(Copy) @repr(transparent) priv struct Engine { priv raw: u64 }
+
+@derive(Copy, Eq, Show) pub enum Bad { Failed }
+@derive(Copy, Eq, Show) pub enum Hash { Sha1, Sha256 }
+
+pub shareable extern service Sys {
+    priv fn err_clear() = "anomaly_awslc_ERR_clear_error"
+    priv fn rsa_priv(der: [u8]) -> Option<Rsa> = "anomaly_awslc_RSA_private_key_from_bytes"
+    priv fn rsa_pub(der: [u8]) -> Option<Rsa> = "anomaly_awslc_RSA_public_key_from_bytes"
+    priv fn rsa_free(rsa: Option<Rsa>) = "anomaly_awslc_RSA_free"
+    priv fn rsa_size(rsa: Rsa) -> u32 = "anomaly_awslc_RSA_size"
+    priv fn rsa_sign(nid: i32, digest: [u8], @ptr mut out: [u8], mut out_len: u32, rsa: Rsa) -> i32 = "anomaly_awslc_RSA_sign"
+    priv fn rsa_verify(nid: i32, digest: [u8], sig: [u8], rsa: Rsa) -> i32 = "anomaly_awslc_RSA_verify"
+    priv fn pkey_new() -> Option<Pkey> = "anomaly_awslc_EVP_PKEY_new"
+    priv fn pkey_free(p: Option<Pkey>) = "anomaly_awslc_EVP_PKEY_free"
+    priv fn pkey_set1_rsa(p: Pkey, r: Rsa) -> i32 = "anomaly_awslc_EVP_PKEY_set1_RSA"
+    priv fn ctx_new(p: Pkey, e: Option<Engine>) -> Option<PkeyCtx> = "anomaly_awslc_EVP_PKEY_CTX_new"
+    priv fn ctx_free(c: Option<PkeyCtx>) = "anomaly_awslc_EVP_PKEY_CTX_free"
+    priv fn enc_init(c: PkeyCtx) -> i32 = "anomaly_awslc_EVP_PKEY_encrypt_init"
+    priv fn dec_init(c: PkeyCtx) -> i32 = "anomaly_awslc_EVP_PKEY_decrypt_init"
+    priv fn set_pad(c: PkeyCtx, pad: i32) -> i32 = "anomaly_awslc_EVP_PKEY_CTX_set_rsa_padding"
+    priv fn set_oaep_md(c: PkeyCtx, md: Md) -> i32 = "anomaly_awslc_EVP_PKEY_CTX_set_rsa_oaep_md"
+    priv fn set_mgf1_md(c: PkeyCtx, md: Md) -> i32 = "anomaly_awslc_EVP_PKEY_CTX_set_rsa_mgf1_md"
+    priv fn encrypt(c: PkeyCtx, @ptr mut out: [u8], mut out_len: std.ffi.CSize, src: [u8]) -> i32 = "anomaly_awslc_EVP_PKEY_encrypt"
+    priv fn decrypt(c: PkeyCtx, @ptr mut out: [u8], mut out_len: std.ffi.CSize, src: [u8]) -> i32 = "anomaly_awslc_EVP_PKEY_decrypt"
+    priv fn sha1() -> Md = "anomaly_awslc_EVP_sha1"
+    priv fn sha256() -> Md = "anomaly_awslc_EVP_sha256"
+    priv fn aes128() -> Cipher = "anomaly_awslc_EVP_aes_128_cbc"
+    priv fn aes256() -> Cipher = "anomaly_awslc_EVP_aes_256_cbc"
+    priv fn cc_new() -> Option<CipherCtx> = "anomaly_awslc_EVP_CIPHER_CTX_new"
+    priv fn cc_free(c: Option<CipherCtx>) = "anomaly_awslc_EVP_CIPHER_CTX_free"
+    priv fn cc_init(c: CipherCtx, k: Cipher, e: Option<Engine>, @ptr key: [u8], @ptr iv: [u8], enc: i32) -> i32 = "anomaly_awslc_EVP_CipherInit_ex"
+    priv fn cc_pad(c: CipherCtx, pad: i32) -> i32 = "anomaly_awslc_EVP_CIPHER_CTX_set_padding"
+    priv fn cc_update(c: CipherCtx, @ptr mut out: [u8], mut out_len: i32, @ptr src: [u8], len: i32) -> i32 = "anomaly_awslc_EVP_CipherUpdate"
+    priv fn cc_final(c: CipherCtx, @ptr mut out: [u8], mut out_len: i32) -> i32 = "anomaly_awslc_EVP_CipherFinal_ex"
+}
+
+/// `der` is a PKCS#1 RSAPublicKey (encrypt) or RSAPrivateKey (decrypt).
+pub fn oaep(enc: bool, hash: Hash, der: [u8], src: [u8]) -> Vec<u8> needs { Sys } fails { Bad } {
+    Sys.err_clear()
+    defer Sys.err_clear()
+    let rsa = if enc { Sys.rsa_pub(der) } else { Sys.rsa_priv(der) }
+    defer Sys.rsa_free(rsa)
+    let r = rsa ?? { fail .Failed }
+    let size = Sys.rsa_size(r).to_u64()
+    if !enc && src.len() != size { fail .Failed }
+    let pk = Sys.pkey_new()
+    defer Sys.pkey_free(pk)
+    let p = pk ?? { fail .Failed }
+    if Sys.pkey_set1_rsa(p, r) != 1 { fail .Failed }
+    let cx = Sys.ctx_new(p, .None)
+    defer Sys.ctx_free(cx)
+    let c = cx ?? { fail .Failed }
+    let md = match hash { .Sha1 => Sys.sha1(), .Sha256 => Sys.sha256() }
+    let init = if enc { Sys.enc_init(c) } else { Sys.dec_init(c) }
+    if init != 1 || Sys.set_pad(c, 4) != 1 || Sys.set_oaep_md(c, md) != 1 || Sys.set_mgf1_md(c, md) != 1 { fail .Failed }
+    let out: Vec<u8> = Vec.filled(size, 0)
+    let n = std.ffi.CSize.from_u64(size)
+    let ok = if enc { Sys.encrypt(c, mut out, mut n, src) } else { Sys.decrypt(c, mut out, mut n, src) }
+    let len = n.to_u64()
+    if ok != 1 || len > size { std.mem.volatile_zero(mut out); fail .Failed }
+    let res = out[0..len].to_vec()
+    std.mem.volatile_zero(mut out)
+    res
+}
+
+pub fn cbc(enc: bool, key: [u8], iv: [u8], src: [u8]) -> Vec<u8> needs { Sys } fails { Bad } {
+    if iv.len() != 16 || src.len() % 16 != 0 || src.len() > 1073741824 { fail .Failed }
+    if key.len() != 16 && key.len() != 32 { fail .Failed }
+    if src.is_empty() { return [] }
+    Sys.err_clear()
+    defer Sys.err_clear()
+    let cx = Sys.cc_new()
+    defer Sys.cc_free(cx)
+    let c = cx ?? { fail .Failed }
+    let alg = if key.len() == 16 { Sys.aes128() } else { Sys.aes256() }
+    if Sys.cc_init(c, alg, .None, key, iv, if enc { 1 } else { 0 }) != 1 || Sys.cc_pad(c, 0) != 1 { fail .Failed }
+    let out: Vec<u8> = Vec.filled(src.len(), 0)
+    let n: i32 = 0
+    let tail: [u8; 16] = [0; 16]
+    let m: i32 = 0
+    if Sys.cc_update(c, mut out, mut n, src, src.len().to_i32()) != 1 { fail .Failed }
+    if Sys.cc_final(c, mut tail, mut m) != 1 { fail .Failed }
+    if m != 0 || n.to_i64() != src.len().to_i64() { fail .Failed }
+    out
+}
+
+pub fn sign_sha256_pkcs1(der: [u8], digest: [u8]) -> Vec<u8> needs { Sys } fails { Bad } {
+    if digest.len() != 32 { fail .Failed }
+    let rsa = Sys.rsa_priv(der)
+    defer Sys.rsa_free(rsa)
+    let r = rsa ?? { fail .Failed }
+    let out: Vec<u8> = Vec.filled(Sys.rsa_size(r).to_u64(), 0)
+    let n: u32 = 0
+    if Sys.rsa_sign(672, digest, mut out, mut n, r) != 1 || n.to_u64() != out.len() { fail .Failed }
+    out
+}

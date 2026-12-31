@@ -1,0 +1,17 @@
+Package {
+    name: "spike_ffi"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: ["anomaly_awslc_*"]
+        archives: [
+            Archive {
+                target: "linux-x64"
+                url: "https://github.com/anomalyco/awslc/releases/download/v5.19.0-1/awslc-5.19.0-1-linux-x64.tar.gz"
+                sha256: "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"
+            },
+        ]
+        common: Link { libs: ["anomaly_awslc_crypto"] }
+        linux: Link { libs: ["dl"], ld_flags: ["-pthread"] }
+    }
+}

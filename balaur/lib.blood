@@ -1,0 +1,4 @@
+/// OPC UA (IEC 62541) client library. Pure Blood: no FFI, no C.
+///
+/// Skeleton only. The binary codec arrives in phase 1 (see docs/PLAN.md).
+namespace balaur

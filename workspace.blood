@@ -1,0 +1,4 @@
+Workspace {
+    members: ["balaur", "balaur_awslc", "codegen", "examples"]
+    toolchain: "0.0.28"
+}

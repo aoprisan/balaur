@@ -1,0 +1,4 @@
+/// Generates Blood types from the official OPC UA schemas.
+///
+/// Skeleton only. Arrives in phase 1.
+namespace codegen
