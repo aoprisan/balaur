@@ -14,15 +14,17 @@ summary line; then we stop until the next one is approved.
 
 ## Phase 1: binary codec
 
-- [ ] Built-in types: integers, floats, String, ByteString, DateTime, Guid, NodeId, ExpandedNodeId,
+- [x] Built-in types: integers, floats, String, ByteString, DateTime, Guid, NodeId, ExpandedNodeId,
       QualifiedName, LocalizedText, StatusCode, Variant, DataValue, DiagnosticInfo, ExtensionObject
-- [ ] Null and empty kept distinct
-- [ ] Depth limit for Variant, DiagnosticInfo and ExtensionObject
-- [ ] Configurable limits for string, byte string, array and message size
-- [ ] Unknown ExtensionObject round-trips as type id plus raw bytes
-- [ ] Vendor the pinned schemas with their notice; `just gen`; commit marked generated output
-- [ ] Check generated field order against Part 6
-- [ ] Tests: byte-exact spec vectors, property round-trips, random and truncated input never traps
+- [x] Null and empty kept distinct
+- [x] Depth limit for Variant, DiagnosticInfo and ExtensionObject
+- [x] Configurable limits for string, byte string, array and message size
+- [x] Unknown ExtensionObject round-trips as type id plus raw bytes
+- [x] Vendor the pinned schemas with their notice; `just gen`; commit marked generated output
+- [x] Check generated field order against Part 4 and Part 6
+- [x] Tests: byte-exact spec vectors, property round-trips, random and truncated input never traps
+
+Findings: `docs/phase1.md`.
 
 ## Phase 2: transport and secure channel, policy None
 

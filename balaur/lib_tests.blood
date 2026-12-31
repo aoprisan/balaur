@@ -1,6 +1,0 @@
-namespace balaur
-
-// Placeholder so `blood test` has something to run; phase 1 replaces it.
-test "skeleton loads" {
-    assert true
-}

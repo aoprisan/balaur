@@ -1,0 +1,259 @@
+namespace balaur
+
+priv fn enc<T: Codec>(x: T) -> str fails { EncodeError } {
+    let e = Encoder.new(Limits {})
+    Codec.encode(x, mut e)?
+    std.enc.hex_str(e.finish()?)
+}
+
+priv fn dec_with<T: Codec>(hex: str, limits: Limits) -> T fails { DecodeError } {
+    // Bad hex is a mistake in the test, and no test expects this fault.
+    let raw = std.enc.hex_decode_vec(hex) catch { _ => fail DecodeError { fault: .WrongType, at: 999_999 } }
+    let d = Decoder.new(move raw, limits)?
+    let x: T = Codec.decode(mut d)?
+    d.finish()?
+    x
+}
+
+priv fn dec<T: Codec>(hex: str) -> T fails { DecodeError } { dec_with<T>(hex, Limits {})? }
+
+/// True when `x` encodes to `hex` and `hex` decodes to `x`.
+priv fn both<T: Codec + std.Eq>(x: T, hex: str) -> bool fails { DecodeError, EncodeError } {
+    enc(x)? == hex && dec<T>(hex)? == x
+}
+
+priv fn fault<T: Codec>(hex: str) -> Option<DecodeFault> { fault_with<T>(hex, Limits {}) }
+
+priv fn fault_with<T: Codec>(hex: str, limits: Limits) -> Option<DecodeFault> {
+    match (try dec_with<T>(hex, limits)) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.fault)
+    }
+}
+
+// Part 6, 5.2.2: the examples of the figures.
+
+test "spec: numbers and strings" {
+    assert both<i32>(1_000_000_000, "00ca9a3b")?
+    assert both<f32>(-6.5, "0000d0c0")?
+    assert both<Option<str>>(.Some("水Boy"), "06000000e6b0b4426f79")?
+    let xml = XmlElement { raw: .Some(std.bytes.of_str("<A>Hot水</A>")) }
+    assert both(xml, "0d0000003c413e486f74e6b0b43c2f413e")?
+}
+
+test "spec: Guid" {
+    let g = Guid.parse("72962B91-FA75-4AE6-8D28-B404DC7DAF63")?
+    assert both(g, "912b967275fae64a8d28b404dc7daf63")?
+    assert "$g" == "72962b91-fa75-4ae6-8d28-b404dc7daf63"
+    assert (try Guid.parse("72962B91-FA75-4AE6-8D28-B404DC7DAF6")).is_err()
+    assert (try Guid.parse("72962B91-FA75-4AE6-8D28-B404DC7DAF6G")).is_err()
+    assert (try Guid.parse("72962B910FA75-4AE6-8D28-B404DC7DAF63")).is_err()
+}
+
+test "spec: NodeId" {
+    // Figures 7, 8 and 9 have misprinted bytes ('H' as 72, id 72 as 72, id 1025 as 01 40). These
+    // follow the text and the tables.
+    assert both(NodeId.text(1, "Hot水"), "03010006000000486f74e6b0b4")?
+    assert both(NodeId.numeric(0, 72), "0048")?
+    assert both(NodeId.numeric(5, 1025), "01050104")?
+}
+
+test "NodeId: every form" {
+    assert both(NodeId {}, "0000")?
+    assert both(NodeId.numeric(0, 255), "00ff")?
+    assert both(NodeId.numeric(0, 256), "01000001")?
+    assert both(NodeId.numeric(1, 1), "01010100")?
+    assert both(NodeId.numeric(255, 65535), "01ffffff")?
+    assert both(NodeId.numeric(256, 1), "02000101000000")?
+    assert both(NodeId.numeric(0, 65536), "02000000000100")?
+    let g = Guid.parse("72962B91-FA75-4AE6-8D28-B404DC7DAF63")?
+    assert both(NodeId.guid(2, g), "040200912b967275fae64a8d28b404dc7daf63")?
+    assert both(NodeId.opaque(3, [1, 2]), "050300020000000102")?
+    // A longer form than needed is still valid input.
+    assert dec<NodeId>("02000048000000")? == NodeId.numeric(0, 72)
+    // Flags belong to ExpandedNodeId only.
+    assert fault<NodeId>("8048") == .Some(.BadEncoding)
+    assert fault<NodeId>("4048") == .Some(.BadEncoding)
+    assert fault<NodeId>("06") == .Some(.BadEncoding)
+}
+
+test "NodeId: text form" {
+    assert "${NodeId.numeric(0, 85)}" == "i=85"
+    assert "${NodeId.text(2, "Pump")}" == "ns=2;s=Pump"
+    assert "${NodeId.opaque(3, [1, 2])}" == "ns=3;b=AQI="
+}
+
+test "ExpandedNodeId: flags" {
+    assert both(ExpandedNodeId { node: NodeId.numeric(0, 72) }, "0048")?
+    assert both(ExpandedNodeId { node: NodeId.numeric(0, 72), server_index: 1 }, "404801000000")?
+    let named = ExpandedNodeId { node: NodeId.numeric(0, 72), namespace_uri: .Some("a"), server_index: 1 }
+    assert both(named, "c048010000006101000000")?
+    // With a URI the index is written as 0, and an index from the wire is ignored.
+    let indexed = ExpandedNodeId { node: NodeId.numeric(7, 72), namespace_uri: .Some("a") }
+    assert enc(indexed)? == "80480100000061"
+    assert dec<ExpandedNodeId>("810748000100000061")?.node == NodeId.numeric(0, 72)
+    // An empty or null URI is no URI.
+    assert dec<ExpandedNodeId>("804800000000")? == ExpandedNodeId { node: NodeId.numeric(0, 72) }
+    assert dec<ExpandedNodeId>("8048ffffffff")? == ExpandedNodeId { node: NodeId.numeric(0, 72) }
+}
+
+test "booleans and floats" {
+    assert both(true, "01")? && both(false, "00")?
+    assert dec<bool>("80")?
+    // Part 6, 5.2.2.3: the one quiet NaN.
+    let nan32 = std.f32.from_bits(0x7f80_0001)
+    let nan64 = std.f64.from_bits(0x7ff0_0000_0000_0001)
+    assert enc(nan32)? == "0000c0ff"
+    assert enc(nan64)? == "000000000000f8ff"
+    let back = dec<f64>("000000000000f8ff")?
+    assert back != back
+    assert enc(std.f64.from_bits(1))? == "0100000000000000"
+    assert enc(-0.0f64)? == "0000000000000080"
+}
+
+test "null differs from empty" {
+    assert both<Option<str>>(.None, "ffffffff")? && both<Option<str>>(.Some(""), "00000000")?
+    assert both<Option<Vec<u8>>>(.None, "ffffffff")? && both<Option<Vec<u8>>>(.Some([]), "00000000")?
+    assert both(LocalizedText {}, "00")?
+    assert both(LocalizedText { text: .Some("") }, "0200000000")?
+    assert both(LocalizedText { locale: .Some("en"), text: .Some("a") }, "0302000000656e0100000061")?
+    assert both(QualifiedName {}, "0000ffffffff")? && both(QualifiedName.new(1, "a"), "01000100000061")?
+    assert both(Variant.array(.Int32(.None)), "86ffffffff")?
+    assert both(Variant.array(.Int32(.Some([]))), "8600000000")?
+    assert both(Variant.Text(.None), "0cffffffff")? && both(Variant.Empty, "00")?
+}
+
+test "DateTime: range and epoch" {
+    let unix = DateTime.from_timestamp(std.time.Timestamp { ns: 0 })
+    assert both(unix, "00803ed5deb19d01")?
+    assert unix.to_timestamp() == .Some(std.time.Timestamp { ns: 0 })
+    // Rounds down on both sides of the epoch.
+    assert DateTime.from_timestamp(std.time.Timestamp { ns: 199 }).ticks() - unix.ticks() == 1
+    assert DateTime.from_timestamp(std.time.Timestamp { ns: -1 }).ticks() - unix.ticks() == -1
+    assert DATE_TIME_MIN.to_timestamp() is .None && DATE_TIME_MAX.to_timestamp() is .None
+    // Both ends of the range become the special values.
+    assert dec<DateTime>("ffffffffffffffff")? == DATE_TIME_MIN
+    assert DateTime.from_ticks(2_650_467_743_990_000_000) == DATE_TIME_MAX
+    assert both(DATE_TIME_MAX, "ffffffffffffff7f")?
+    assert DateTime.from_ticks(2_650_467_743_989_999_999).to_timestamp() is .None
+    let far = std.time.Timestamp { ns: 9_223_372_036_854_775_800 }
+    assert DateTime.from_timestamp(far).to_timestamp() == .Some(far)
+}
+
+test "StatusCode: names and severity" {
+    assert both(balaur.status.BAD_DECODING_ERROR, "00000780")?
+    assert "${balaur.status.BAD_DECODING_ERROR}" == "BadDecodingError (0x80070000)"
+    assert "${StatusCode { code: 0x8007_0001 }}" == "BadDecodingError (0x80070001)"
+    assert "${StatusCode { code: 0x8fff_0000 }}" == "0x8fff0000"
+    assert balaur.status.GOOD.is_good() && balaur.status.UNCERTAIN.is_uncertain()
+    assert StatusCode { code: 0xc000_0000 }.is_bad()
+}
+
+test "DiagnosticInfo: Locale goes before LocalizedText" {
+    let info = DiagnosticInfo {
+        symbolic_id: .Some(1)
+        namespace_uri: .Some(2)
+        locale: .Some(3)
+        localized_text: .Some(4)
+        additional_info: .Some("a")
+        inner_status_code: .Some(balaur.status.BAD)
+        inner: .Some(Box.new(DiagnosticInfo { symbolic_id: .Some(-1) }))
+    }
+    assert both(info, "7f0100000002000000030000000400000001000000610000008001ffffffff")?
+    assert both(DiagnosticInfo {}, "00")?
+    assert fault<DiagnosticInfo>("80") == .Some(.BadEncoding)
+}
+
+test "Variant: scalars" {
+    assert both(Variant.Boolean(true), "0101")? && both(Variant.SByte(-1), "02ff")?
+    assert both(Variant.Byte(255), "03ff")? && both(Variant.Int16(-2), "04feff")?
+    assert both(Variant.UInt16(513), "050102")? && both(Variant.Int32(-1), "06ffffffff")?
+    assert both(Variant.UInt32(1), "0701000000")? && both(Variant.Int64(-1), "08ffffffffffffffff")?
+    assert both(Variant.UInt64(1), "090100000000000000")? && both(Variant.Float(-6.5), "0a0000d0c0")?
+    assert both(Variant.Double(1.0), "0b000000000000f03f")? && both(Variant.Text(.Some("a")), "0c0100000061")?
+    assert both(Variant.DateTime(DateTime.from_ticks(1)), "0d0100000000000000")?
+    assert both(Variant.ByteString(.Some([1])), "0f0100000001")?
+    assert both(Variant.NodeId(NodeId.numeric(0, 85)), "110055")?
+    assert both(Variant.StatusCode(balaur.status.BAD), "1300000080")?
+    assert both(Variant.LocalizedText(LocalizedText.new("a")), "15020100000061")?
+    assert both(Variant.ExtensionObject(ExtensionObject {}), "16000000")?
+    assert both(Variant.DataValue(Box.new(DataValue { value: .Byte(1) })), "17010301")?
+}
+
+test "Variant: arrays" {
+    assert both(Variant.array(.Byte(.Some([1, 2]))), "83020000000102")?
+    assert both(Variant.array(.Variant(.Some([.Byte(1), .Empty]))), "9802000000030100")?
+    // Part 6, Table 26: two dimensions of two, slowest first.
+    let matrix = Variant.matrix(.Byte(.Some([1, 2, 3, 4, 5, 6])), [2, 3])?
+    assert both(matrix, "c306000000010203040506020000000200000003000000")?
+    assert (try Variant.matrix(.Byte(.Some([1])), [2, 3])) is .Err(.BadDimensions)
+    assert (try enc(Variant.Array(VariantArray { values: .Byte(.Some([1])), dimensions: [2] }))) is .Err(.BadDimensions)
+    // One dimension, or a dimension of zero, amounts to a plain array.
+    assert enc(Variant.matrix(.Byte(.Some([1])), [1])?)? == "830100000001"
+    assert enc(Variant.matrix(.Byte(.Some([])), [0, 3])?)? == "8300000000"
+    assert dec<Variant>("c3000000000200000000000000ffffffff")? == Variant.array(.Byte(.Some([])))
+}
+
+test "Variant: refuses what the specification forbids" {
+    // Unassigned ids read as ByteString.
+    assert dec<Variant>("1a0100000001")? == Variant.ByteString(.Some([1]))
+    assert dec<Variant>("9f0100000000000000")? == Variant.array(.ByteString(.Some([.Some([])])))
+    // A Variant straight inside a Variant, a DiagnosticInfo, an unknown id.
+    assert fault<Variant>("180101") == .Some(.BadEncoding)
+    assert fault<Variant>("1900") == .Some(.BadEncoding)
+    assert fault<Variant>("990100000000") == .Some(.BadEncoding)
+    assert fault<Variant>("20") == .Some(.BadEncoding)
+    // Dimensions without an array.
+    assert fault<Variant>("4301") == .Some(.BadEncoding)
+    // Dimensions that don't fit, also by overflow: 65536 * 65536 is 0 in 32 bits.
+    assert fault<Variant>("c3020000000102020000000200000002000000") == .Some(.BadDimensions)
+    assert fault<Variant>("c300000000020000000000010000000100") == .Some(.BadDimensions)
+    let huge = "04000000ffffff7fffffff7fffffff7fffffff7f"
+    assert fault<Variant>("c30100000001$huge") == .Some(.BadDimensions)
+}
+
+test "DataValue: fields and nesting" {
+    assert both(DataValue {}, "00")?
+    // Part 6, Table 27: picoseconds right after their own timestamp.
+    let full = DataValue {
+        value: .Byte(1)
+        status: balaur.status.BAD
+        source_timestamp: DateTime.from_ticks(1)
+        source_picoseconds: 2
+        server_timestamp: DateTime.from_ticks(3)
+        server_picoseconds: 4
+    }
+    assert both(full, "3f0301000000800100000000000000020003000000000000000400")?
+    // 10 000 and more read as 9999; without a timestamp they are ignored.
+    assert dec<DataValue>("1401000000000000001027")?.source_picoseconds == 9999
+    assert dec<DataValue>("100500")? == DataValue {}
+    assert fault<DataValue>("40") == .Some(.BadEncoding)
+    // A DataValue within a DataValue, directly and through an array of Variants.
+    assert fault<DataValue>("011700") == .Some(.BadEncoding)
+    assert fault<DataValue>("0198010000001700") == .Some(.BadEncoding)
+    let nested = DataValue { value: .DataValue(Box.new(DataValue {})) }
+    assert (try enc(nested)) is .Err(.NestedDataValue)
+    // Two side by side are fine.
+    assert both(Variant.array(.DataValue(.Some([DataValue { value: .Byte(1) }, DataValue {}]))), "970200000001030100")?
+}
+
+test "ExtensionObject: an unknown type keeps its bytes" {
+    let unknown = ExtensionObject { type_id: NodeId.numeric(4, 5000), body: .Binary([1, 2, 3]) }
+    assert both(unknown, "010488130103000000010203")?
+    assert both(ExtensionObject { type_id: NodeId.numeric(0, 1), body: .Xml([60]) }, "000102010000003c")?
+    assert both(ExtensionObject {}, "000000")?
+    assert both(ExtensionObject { body: .Binary([]) }, "00000100000000")?
+    assert fault<ExtensionObject>("000003") == .Some(.BadEncoding)
+    // Table 25: an encoded body has a length.
+    assert fault<ExtensionObject>("000001ffffffff") == .Some(.BadLength)
+}
+
+test "ExtensionObject: known types" {
+    let filter = balaur.ua.DataChangeFilter { trigger: .StatusValueTimestamp, deadband_type: 1, deadband_value: 0.5 }
+    let x = ExtensionObject.from(filter, Limits {})?
+    assert x.holds<balaur.ua.DataChangeFilter>()
+    assert x.decode_as<balaur.ua.DataChangeFilter>(Limits {})? == filter
+    assert (try x.decode_as<balaur.ua.ReadValueId>(Limits {})) is .Err(_)
+    let long = ExtensionObject { type_id: x.type_id.clone(), body: .Binary(Vec.filled(17, 0)) }
+    assert (try long.decode_as<balaur.ua.DataChangeFilter>(Limits {})) is .Err(_)
+}

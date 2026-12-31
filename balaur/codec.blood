@@ -1,0 +1,365 @@
+/// OPC UA (IEC 62541) client library. Pure Blood: no FFI, no C.
+///
+/// This file holds the OPC UA Binary primitives (Part 6, 5.2): limits, typed errors, the encoder
+/// and the decoder. Built-in types are in `builtin.blood` and `variant.blood`; the service
+/// structures in `balaur.ua` are generated.
+namespace balaur
+
+/// Bounds that the decoder enforces before it allocates or recurses.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Longest String, in bytes of UTF-8.
+    pub max_string: u64 = 1_048_576
+    /// Longest ByteString, XmlElement or ExtensionObject body, in bytes.
+    pub max_byte_string: u64 = 16_777_216
+    /// Most elements in one array.
+    pub max_array: u64 = 1_048_576
+    /// Most array elements in one message, over all its arrays. A one-byte element can take far
+    /// more memory once decoded, so `max_message` alone would not bound memory use.
+    pub max_elements: u64 = 1_048_576
+    /// Longest message, in bytes, for decoding and for encoding.
+    pub max_message: u64 = 16_777_216
+    /// Deepest nesting of Variants. Part 6, 5.1.9 asks for at least 100. More than `DEPTH_CAP`
+    /// counts as `DEPTH_CAP`.
+    pub max_depth: u32 = 100
+    /// Deepest nesting of DiagnosticInfo. Part 6, 5.2.2.12 asks for at least 4, and says that more
+    /// than 10 isn't expected. More than `DEPTH_CAP` counts as `DEPTH_CAP`.
+    pub max_diagnostic_depth: u32 = 10
+}
+
+/// The most nesting that any `Limits` can allow: each level takes stack, and running out of stack
+/// can't be caught.
+pub const DEPTH_CAP: u32 = 200
+
+/// True when a value at `depth` would be one level too many.
+priv fn too_deep(depth: u32, max: u32) -> bool { depth >= max || depth >= DEPTH_CAP }
+
+/// What was wrong with the input.
+@derive(Copy, Eq, Show)
+pub enum DecodeFault {
+    /// The input ended inside a value.
+    Truncated
+    /// A length below -1, or -1 where null isn't allowed.
+    BadLength
+    /// An encoding byte with an unknown value or with reserved bits set.
+    BadEncoding
+    BadUtf8
+    /// Array dimensions that don't match the number of elements.
+    BadDimensions
+    StringTooLong
+    ByteStringTooLong
+    ArrayTooLong
+    /// More array elements in total than `Limits.max_elements`.
+    TooManyElements
+    MessageTooLong
+    TooDeep
+    /// The type id isn't the one of the requested structure.
+    WrongType
+    /// Bytes are left after the value.
+    TrailingBytes
+}
+
+/// A refused input. It never quotes the input, which could hold secrets.
+@derive(Copy, Eq, Show)
+pub struct DecodeError {
+    pub fault: DecodeFault
+    /// Byte offset at which decoding stopped.
+    pub at: u64
+}
+
+/// A value that has no valid encoding.
+@derive(Copy, Eq, Show)
+pub enum EncodeError {
+    /// Longer than `Limits.max_message`, or than an Int32 length can say.
+    TooLong
+    TooDeep
+    /// Matrix dimensions that don't match the number of elements.
+    BadDimensions
+    /// A DataValue inside the value of another (Part 6, 5.1.9).
+    NestedDataValue
+}
+
+/// A type with an OPC UA Binary encoding.
+pub trait Codec {
+    fn encode(x: Self, mut e: Encoder) fails { EncodeError }
+    fn decode(mut d: Decoder) -> Self fails { DecodeError }
+}
+
+/// A structure with a DefaultBinary encoding node, so it can be a message or an ExtensionObject.
+pub trait Structure {
+    /// Numeric id, in namespace 0, of the structure's `_Encoding_DefaultBinary` node.
+    fn binary_id() -> u32
+}
+
+/// Writes OPC UA Binary.
+pub struct Encoder {
+    priv out: std.bytes.Bytes
+    priv limits: Limits
+    priv depth: u32
+    priv in_data_value: bool
+}
+
+pub fn Encoder.new(limits: Limits) -> Encoder {
+    Encoder { out: std.bytes.Bytes.new(), limits, depth: 0, in_data_value: false }
+}
+
+/// Bytes written so far.
+pub fn Encoder.len(e: Encoder) -> u64 { e.out.len() }
+
+pub fn Encoder.finish(move e: Encoder) -> Vec<u8> fails { EncodeError } {
+    if e.out.len() > e.limits.max_message { fail .TooLong }
+    e.out.into_vec()
+}
+
+priv fn write_length(mut e: Encoder, n: u64) fails { EncodeError } {
+    if n > 0x7fff_ffff { fail .TooLong }
+    e.out.push_u32_le(n.to_u32())
+}
+
+priv fn write_raw(mut e: Encoder, bytes: [u8]) fails { EncodeError } {
+    if bytes.len() > e.limits.max_message || e.out.len() + bytes.len() > e.limits.max_message { fail .TooLong }
+    e.out.push_bytes(bytes)
+}
+
+priv fn nest_out(mut e: Encoder) fails { EncodeError } {
+    if too_deep(e.depth, e.limits.max_depth) { fail .TooDeep }
+    e.depth += 1
+}
+
+priv fn unnest_out(mut e: Encoder) { e.depth -= 1 }
+
+/// Writes an array; `.None` is the null array.
+pub fn Encoder.array<T: Codec>(mut e: Encoder, xs: Option<Vec<T>>) fails { EncodeError } {
+    if xs is .Some(items) {
+        write_elements(mut e, items)?
+    } else {
+        e.out.push_u32_le(NULL_LENGTH)
+    }
+}
+
+priv fn write_elements<T: Codec>(mut e: Encoder, items: [T]) fails { EncodeError } {
+    write_length(mut e, items.len())?
+    for item in items {
+        Codec.encode(item, mut e)?
+        if e.out.len() > e.limits.max_message { fail .TooLong }
+    }
+}
+
+/// Reads OPC UA Binary from a buffer it owns. After a failure the position is unspecified, so stop.
+pub struct Decoder {
+    priv src: Vec<u8>
+    priv at: u64
+    priv limits: Limits
+    priv depth: u32
+    priv elements: u64
+    priv in_data_value: bool
+}
+
+/// Takes the whole message, so that decoding copies only what it keeps.
+pub fn Decoder.new(move src: Vec<u8>, limits: Limits) -> Decoder fails { DecodeError } {
+    if src.len() > limits.max_message { fail DecodeError { fault: .MessageTooLong, at: 0 } }
+    Decoder { src, at: 0, limits, depth: 0, elements: 0, in_data_value: false }
+}
+
+/// Byte offset of the next value.
+pub fn Decoder.pos(d: Decoder) -> u64 { d.at }
+
+pub fn Decoder.remaining(d: Decoder) -> u64 { d.src.len() - d.at }
+
+/// Fails with `.TrailingBytes` unless everything was read.
+pub fn Decoder.finish(d: Decoder) fails { DecodeError } {
+    if d.remaining() != 0 { fail decode_error(d, .TrailingBytes) }
+}
+
+priv fn decode_error(d: Decoder, fault: DecodeFault) -> DecodeError { DecodeError { fault, at: d.at } }
+
+/// Moves past `n` bytes and returns where they start.
+priv fn advance(mut d: Decoder, n: u64) -> u64 fails { DecodeError } {
+    if n > d.remaining() { fail decode_error(d, .Truncated) }
+    let from = d.at
+    d.at += n
+    from
+}
+
+/// An Int32 length: `.None` for -1. Checked against `max` and then against the input, so the
+/// result is safe to allocate for.
+priv fn read_length(mut d: Decoder, max: u64, too_long: DecodeFault) -> Option<u64> fails { DecodeError } {
+    let start = d.at
+    let raw: u32 = Codec.decode(mut d)?
+    if raw == NULL_LENGTH { return .None }
+    if raw > 0x7fff_ffff { fail DecodeError { fault: .BadLength, at: start } }
+    let n = raw.to_u64()
+    if n > max { fail DecodeError { fault: too_long, at: start } }
+    // Every element of every type takes at least one byte.
+    if n > d.remaining() { fail decode_error(d, .Truncated) }
+    .Some(n)
+}
+
+/// The length of an array, also counted against `Limits.max_elements`.
+priv fn read_array_length(mut d: Decoder) -> Option<u64> fails { DecodeError } {
+    let max = d.limits.max_array
+    let n = read_length(mut d, max, .ArrayTooLong)? ?? { return .None }
+    if n > d.limits.max_elements - d.elements { fail decode_error(d, .TooManyElements) }
+    d.elements += n
+    .Some(n)
+}
+
+priv fn nest_in(mut d: Decoder) fails { DecodeError } {
+    if too_deep(d.depth, d.limits.max_depth) { fail decode_error(d, .TooDeep) }
+    d.depth += 1
+}
+
+priv fn unnest_in(mut d: Decoder) { d.depth -= 1 }
+
+/// Reads an array; `.None` is the null array.
+pub fn Decoder.array<T: Codec>(mut d: Decoder) -> Option<Vec<T>> fails { DecodeError } {
+    let n = read_array_length(mut d)? ?? { return .None }
+    .Some(read_elements<T>(mut d, n)?)
+}
+
+priv fn read_elements<T: Codec>(mut d: Decoder, n: u64) -> Vec<T> fails { DecodeError } {
+    let out: Vec<T> = []
+    for _ in 0..n { out.push(Codec.decode<T>(mut d)?) }
+    out
+}
+
+priv const NULL_LENGTH: u32 = 0xffff_ffff
+
+/// Encodes a message body: the encoding id as a NodeId, then the structure (Part 6, 5.2.9).
+pub fn encode_message<T: Codec + Structure>(x: T, limits: Limits) -> Vec<u8> fails { EncodeError } {
+    let e = Encoder.new(limits)
+    Codec.encode(NodeId.numeric(0, Structure.binary_id<T>()), mut e)?
+    Codec.encode(x, mut e)?
+    e.finish()?
+}
+
+/// Decodes a message body that must hold a `T` and nothing else. To choose the type by its id,
+/// decode a `NodeId` from a `Decoder` first.
+pub fn decode_message<T: Codec + Structure>(move src: Vec<u8>, limits: Limits) -> T fails { DecodeError } {
+    let d = Decoder.new(move src, limits)?
+    let id: NodeId = Codec.decode(mut d)?
+    if id != NodeId.numeric(0, Structure.binary_id<T>()) { fail DecodeError { fault: .WrongType, at: 0 } }
+    let x: T = Codec.decode(mut d)?
+    d.finish()?
+    x
+}
+
+impl Codec for bool {
+    fn encode(x: bool, mut e: Encoder) fails { EncodeError } { e.out.push_byte(if x { 1 } else { 0 }) }
+    /// Any non-zero byte is true (Part 6, 5.2.2.1).
+    fn decode(mut d: Decoder) -> bool fails { DecodeError } {
+        let at = advance(mut d, 1)?
+        d.src[at] != 0
+    }
+}
+
+impl Codec for u8 {
+    fn encode(x: u8, mut e: Encoder) fails { EncodeError } { e.out.push_byte(x) }
+    fn decode(mut d: Decoder) -> u8 fails { DecodeError } {
+        let at = advance(mut d, 1)?
+        d.src[at]
+    }
+}
+
+impl Codec for u16 {
+    fn encode(x: u16, mut e: Encoder) fails { EncodeError } { e.out.push_u16_le(x) }
+    fn decode(mut d: Decoder) -> u16 fails { DecodeError } {
+        let at = advance(mut d, 2)?
+        d.src[at].to_u16() | (d.src[at + 1].to_u16() << 8)
+    }
+}
+
+impl Codec for u32 {
+    fn encode(x: u32, mut e: Encoder) fails { EncodeError } { e.out.push_u32_le(x) }
+    fn decode(mut d: Decoder) -> u32 fails { DecodeError } {
+        let at = advance(mut d, 4)?
+        let x: u32 = 0
+        for i in 0..4 { x |= d.src[at + i].to_u32() << (8 * i).to_u32() }
+        x
+    }
+}
+
+impl Codec for u64 {
+    fn encode(x: u64, mut e: Encoder) fails { EncodeError } { e.out.push_u64_le(x) }
+    fn decode(mut d: Decoder) -> u64 fails { DecodeError } {
+        let at = advance(mut d, 8)?
+        let x: u64 = 0
+        for i in 0..8 { x |= d.src[at + i].to_u64() << (8 * i) }
+        x
+    }
+}
+
+impl Codec for i8 {
+    fn encode(x: i8, mut e: Encoder) fails { EncodeError } { e.out.push_byte(x.to_u8()) }
+    fn decode(mut d: Decoder) -> i8 fails { DecodeError } { Codec.decode<u8>(mut d)?.to_i8() }
+}
+
+impl Codec for i16 {
+    fn encode(x: i16, mut e: Encoder) fails { EncodeError } { e.out.push_u16_le(x.to_u16()) }
+    fn decode(mut d: Decoder) -> i16 fails { DecodeError } { Codec.decode<u16>(mut d)?.to_i16() }
+}
+
+impl Codec for i32 {
+    fn encode(x: i32, mut e: Encoder) fails { EncodeError } { e.out.push_u32_le(x.to_u32()) }
+    fn decode(mut d: Decoder) -> i32 fails { DecodeError } { Codec.decode<u32>(mut d)?.to_i32() }
+}
+
+impl Codec for i64 {
+    fn encode(x: i64, mut e: Encoder) fails { EncodeError } { e.out.push_u64_le(x.to_u64()) }
+    fn decode(mut d: Decoder) -> i64 fails { DecodeError } { Codec.decode<u64>(mut d)?.to_i64() }
+}
+
+impl Codec for f32 {
+    /// Every NaN goes out as the one quiet NaN of Part 6, 5.2.2.3.
+    fn encode(x: f32, mut e: Encoder) fails { EncodeError } {
+        e.out.push_u32_le(if x != x { 0xffc0_0000 } else { std.f32.to_bits(x) })
+    }
+    fn decode(mut d: Decoder) -> f32 fails { DecodeError } { std.f32.from_bits(Codec.decode<u32>(mut d)?) }
+}
+
+impl Codec for f64 {
+    /// Every NaN goes out as the one quiet NaN of Part 6, 5.2.2.3.
+    fn encode(x: f64, mut e: Encoder) fails { EncodeError } {
+        e.out.push_u64_le(if x != x { 0xfff8_0000_0000_0000 } else { std.f64.to_bits(x) })
+    }
+    fn decode(mut d: Decoder) -> f64 fails { DecodeError } { std.f64.from_bits(Codec.decode<u64>(mut d)?) }
+}
+
+/// String: `.None` is null, which differs from the empty string.
+impl Codec for Option<str> {
+    fn encode(x: Option<str>, mut e: Encoder) fails { EncodeError } {
+        if x is .Some(text) {
+            write_length(mut e, text.len())?
+            write_raw(mut e, std.bytes.of_str(text))?
+        } else {
+            e.out.push_u32_le(NULL_LENGTH)
+        }
+    }
+    fn decode(mut d: Decoder) -> Option<str> fails { DecodeError } {
+        let max = d.limits.max_string
+        let n = read_length(mut d, max, .StringTooLong)? ?? { return .None }
+        let at = advance(mut d, n)?
+        let text = std.text.from_utf8_slice(d.src[at..at + n]) catch {
+            std.Malformed { at: bad } => fail DecodeError { fault: .BadUtf8, at: at + bad }
+        }
+        .Some(text)
+    }
+}
+
+/// ByteString: `.None` is null, which differs from the empty one.
+impl Codec for Option<Vec<u8>> {
+    fn encode(x: Option<Vec<u8>>, mut e: Encoder) fails { EncodeError } {
+        if x is .Some(bytes) {
+            write_length(mut e, bytes.len())?
+            write_raw(mut e, bytes)?
+        } else {
+            e.out.push_u32_le(NULL_LENGTH)
+        }
+    }
+    fn decode(mut d: Decoder) -> Option<Vec<u8>> fails { DecodeError } {
+        let max = d.limits.max_byte_string
+        let n = read_length(mut d, max, .ByteStringTooLong)? ?? { return .None }
+        let at = advance(mut d, n)?
+        .Some(d.src[at..at + n].to_vec())
+    }
+}

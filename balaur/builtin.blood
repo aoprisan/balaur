@@ -1,0 +1,493 @@
+/// The built-in types of Part 6, Table 1, except Variant and DataValue.
+///
+/// Written by hand from Part 6, 5.2.2: the binary schema describes ExtensionObject differently
+/// from Table 25, and the specification wins.
+namespace balaur
+
+/// 100 ns intervals since 1601-01-01 UTC. `MIN` means "no time" and `MAX` "the end of time"; the
+/// specification asks that neither be treated as a real time.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DateTime { priv ticks: i64 }
+
+/// 9999-12-31T23:59:59Z. This and anything later is `MAX` on the wire (Part 6, 5.2.2.5).
+priv const DATE_TIME_END: i64 = 2_650_467_743_990_000_000
+/// 1970-01-01T00:00:00Z.
+priv const DATE_TIME_UNIX: i64 = 116_444_736_000_000_000
+
+pub const DATE_TIME_MIN: DateTime = DateTime { ticks: 0 }
+pub const DATE_TIME_MAX: DateTime = DateTime { ticks: 9_223_372_036_854_775_807 }
+
+/// Values outside the encoding's range become `MIN` or `MAX`.
+pub fn DateTime.from_ticks(ticks: i64) -> DateTime {
+    if ticks <= 0 { return DATE_TIME_MIN }
+    if ticks >= DATE_TIME_END { return DATE_TIME_MAX }
+    DateTime { ticks }
+}
+
+pub fn DateTime.ticks(t: DateTime) -> i64 { t.ticks }
+
+/// Drops what is finer than 100 ns.
+pub fn DateTime.from_timestamp(t: std.time.Timestamp) -> DateTime {
+    // Round down, also before 1970. The sum stays far inside i64.
+    let part = t.ns / 100
+    let floor = if t.ns % 100 < 0 { part - 1 } else { part }
+    DateTime.from_ticks(floor + DATE_TIME_UNIX)
+}
+
+/// `.None` for `MIN`, `MAX`, and times that a nanosecond count can't hold (before 1677, after 2262).
+pub fn DateTime.to_timestamp(t: DateTime) -> Option<std.time.Timestamp> {
+    if t == DATE_TIME_MIN || t == DATE_TIME_MAX { return .None }
+    let since = t.ticks - DATE_TIME_UNIX
+    if since > 92_233_720_368_547_758 || since < -92_233_720_368_547_758 { return .None }
+    .Some(std.time.Timestamp { ns: since * 100 })
+}
+
+impl Codec for DateTime {
+    fn encode(x: DateTime, mut e: Encoder) fails { EncodeError } { Codec.encode(x.ticks, mut e)? }
+    fn decode(mut d: Decoder) -> DateTime fails { DecodeError } { DateTime.from_ticks(Codec.decode(mut d)?) }
+}
+
+/// The first three fields are little-endian on the wire and the last is plain bytes.
+@derive(Copy, Eq, Hash)
+pub struct Guid {
+    pub data1: u32 = 0
+    pub data2: u16 = 0
+    pub data3: u16 = 0
+    pub data4: [u8; 8] = [0; 8]
+}
+
+/// Reads `72962B91-FA75-4AE6-8D28-B404DC7DAF63`, in either case.
+pub fn Guid.parse(text: str) -> Guid fails { std.Malformed } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() != 36 { fail std.Malformed { at: 0 } }
+    let nibbles: [u8; 32] = [0; 32]
+    let n: u64 = 0
+    for i in 0..36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if raw[i] != '-' { fail std.Malformed { at: i } }
+        } else {
+            nibbles[n] = std.enc.hex_nibble(raw[i]) ?? { fail std.Malformed { at: i } }
+            n += 1
+        }
+    }
+    let g = Guid {}
+    for i in 0..8 { g.data1 = g.data1 << 4 | nibbles[i].to_u32() }
+    for i in 8..12 { g.data2 = g.data2 << 4 | nibbles[i].to_u16() }
+    for i in 12..16 { g.data3 = g.data3 << 4 | nibbles[i].to_u16() }
+    for i in 0..8 { g.data4[i] = nibbles[16 + 2 * i] << 4 | nibbles[17 + 2 * i] }
+    g
+}
+
+impl std.Show for Guid {
+    fn show(x: Guid, mut s: str) {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(x.data1)
+        b.push_u16_be(x.data2)
+        b.push_u16_be(x.data3)
+        b.push_bytes(x.data4)
+        let hex = std.enc.hex_str(b)
+        s.push("${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}")
+    }
+}
+
+impl Codec for Guid {
+    fn encode(x: Guid, mut e: Encoder) fails { EncodeError } {
+        e.out.push_u32_le(x.data1)
+        e.out.push_u16_le(x.data2)
+        e.out.push_u16_le(x.data3)
+        e.out.push_bytes(x.data4)
+    }
+    fn decode(mut d: Decoder) -> Guid fails { DecodeError } {
+        let g = Guid {}
+        g.data1 = Codec.decode(mut d)?
+        g.data2 = Codec.decode(mut d)?
+        g.data3 = Codec.decode(mut d)?
+        let at = advance(mut d, 8)?
+        for i in 0..8 { g.data4[i] = d.src[at + i] }
+        g
+    }
+}
+
+/// The severity in the top two bits says how far to trust a value. `balaur.status` has the names.
+@derive(Copy, Eq, Hash)
+pub struct StatusCode { pub code: u32 = 0 }
+
+/// The top two bits of a StatusCode (Part 4, 7.38).
+@derive(Copy, Eq, Show)
+pub enum Severity { Good, Uncertain, Bad }
+
+pub fn StatusCode.severity(s: StatusCode) -> Severity {
+    match s.code >> 30 {
+        0 => .Good
+        1 => .Uncertain
+        // 3 is reserved: never read it as better than Bad.
+        _ => .Bad
+    }
+}
+
+pub fn StatusCode.is_good(s: StatusCode) -> bool { s.severity() == .Good }
+pub fn StatusCode.is_uncertain(s: StatusCode) -> bool { s.severity() == .Uncertain }
+pub fn StatusCode.is_bad(s: StatusCode) -> bool { s.severity() == .Bad }
+
+/// The code without its flag bits, which is what the named constants hold.
+pub fn StatusCode.base(s: StatusCode) -> StatusCode { StatusCode { code: s.code & 0xffff_0000 } }
+
+impl std.Show for StatusCode {
+    fn show(x: StatusCode, mut s: str) {
+        let hex = "0x"
+        let raw = std.bytes.Bytes.new()
+        raw.push_u32_be(x.code)
+        hex.push(std.enc.hex_str(raw))
+        if balaur.status.name(x) is .Some(name) { s.push("$name ($hex)") } else { s.push(hex) }
+    }
+}
+
+impl Codec for StatusCode {
+    fn encode(x: StatusCode, mut e: Encoder) fails { EncodeError } { e.out.push_u32_le(x.code) }
+    fn decode(mut d: Decoder) -> StatusCode fails { DecodeError } { StatusCode { code: Codec.decode(mut d)? } }
+}
+
+@derive(Eq, Hash, Show)
+pub enum Identifier {
+    Numeric(u32)
+    Text(Option<str>)
+    Guid(Guid)
+    Opaque(Option<Vec<u8>>)
+}
+
+/// The identifier of a node. The default is the null NodeId, `i=0`.
+@derive(Eq, Hash)
+pub struct NodeId {
+    pub namespace_index: u16 = 0
+    pub id: Identifier = .Numeric(0)
+}
+
+pub fn NodeId.numeric(namespace_index: u16, id: u32) -> NodeId { NodeId { namespace_index, id: .Numeric(id) } }
+pub fn NodeId.text(namespace_index: u16, id: str) -> NodeId { NodeId { namespace_index, id: .Text(.Some(id.clone())) } }
+pub fn NodeId.guid(namespace_index: u16, id: Guid) -> NodeId { NodeId { namespace_index, id: .Guid(id) } }
+pub fn NodeId.opaque(namespace_index: u16, id: [u8]) -> NodeId { NodeId { namespace_index, id: .Opaque(.Some(id.to_vec())) } }
+
+/// True for `i=0`, the null NodeId.
+pub fn NodeId.is_null(n: NodeId) -> bool { n.namespace_index == 0 && n.id == .Numeric(0) }
+
+/// The usual text form, such as `ns=2;s=Pump` (Part 6, 5.1.12).
+impl std.Show for NodeId {
+    fn show(x: NodeId, mut s: str) {
+        if x.namespace_index != 0 { s.push("ns=${x.namespace_index};") }
+        match x.id {
+            .Numeric(id) => s.push("i=$id")
+            .Text(id) => s.push("s=${id ?? ""}")
+            .Guid(id) => s.push("g=$id")
+            .Opaque(id) => {
+                s.push("b=")
+                if id is .Some(raw) { s.push(std.enc.base64_str(raw, .Standard)) }
+            }
+        }
+    }
+}
+
+priv const NODE_TWO_BYTE: u8 = 0
+priv const NODE_FOUR_BYTE: u8 = 1
+priv const NODE_NUMERIC: u8 = 2
+priv const NODE_TEXT: u8 = 3
+priv const NODE_GUID: u8 = 4
+priv const NODE_OPAQUE: u8 = 5
+priv const NODE_HAS_URI: u8 = 0x80
+priv const NODE_HAS_SERVER: u8 = 0x40
+
+/// Uses the shortest form that fits. `flags` are the ExpandedNodeId bits.
+priv fn encode_node(x: NodeId, ns: u16, flags: u8, mut e: Encoder) fails { EncodeError } {
+    match x.id {
+        .Numeric(id) => {
+            if ns == 0 && id <= 0xff {
+                e.out.push_byte(NODE_TWO_BYTE | flags)
+                e.out.push_byte(id.to_u8())
+            } else if ns <= 0xff && id <= 0xffff {
+                e.out.push_byte(NODE_FOUR_BYTE | flags)
+                e.out.push_byte(ns.to_u8())
+                e.out.push_u16_le(id.to_u16())
+            } else {
+                e.out.push_byte(NODE_NUMERIC | flags)
+                e.out.push_u16_le(ns)
+                e.out.push_u32_le(id)
+            }
+        }
+        .Text(id) => {
+            e.out.push_byte(NODE_TEXT | flags)
+            e.out.push_u16_le(ns)
+            Codec.encode(id, mut e)?
+        }
+        .Guid(id) => {
+            e.out.push_byte(NODE_GUID | flags)
+            e.out.push_u16_le(ns)
+            Codec.encode(id, mut e)?
+        }
+        .Opaque(id) => {
+            e.out.push_byte(NODE_OPAQUE | flags)
+            e.out.push_u16_le(ns)
+            Codec.encode(id, mut e)?
+        }
+    }
+}
+
+/// Reads what follows the encoding byte.
+priv fn decode_node(form: u8, mut d: Decoder) -> NodeId fails { DecodeError } {
+    if form == NODE_TWO_BYTE { return NodeId.numeric(0, Codec.decode<u8>(mut d)?.to_u32()) }
+    if form == NODE_FOUR_BYTE {
+        let ns = Codec.decode<u8>(mut d)?.to_u16()
+        return NodeId.numeric(ns, Codec.decode<u16>(mut d)?.to_u32())
+    }
+    if form > NODE_OPAQUE { fail DecodeError { fault: .BadEncoding, at: d.at - 1 } }
+    let namespace_index: u16 = Codec.decode(mut d)?
+    let id: Identifier = if form == NODE_NUMERIC {
+        .Numeric(Codec.decode(mut d)?)
+    } else if form == NODE_TEXT {
+        .Text(Codec.decode(mut d)?)
+    } else if form == NODE_GUID {
+        .Guid(Codec.decode(mut d)?)
+    } else {
+        .Opaque(Codec.decode(mut d)?)
+    }
+    NodeId { namespace_index, id }
+}
+
+impl Codec for NodeId {
+    fn encode(x: NodeId, mut e: Encoder) fails { EncodeError } { encode_node(x, x.namespace_index, 0, mut e)? }
+    fn decode(mut d: Decoder) -> NodeId fails { DecodeError } {
+        let form: u8 = Codec.decode(mut d)?
+        decode_node(form, mut d)?
+    }
+}
+
+/// A NodeId that can name its namespace by URI and its server by index.
+///
+/// When `namespace_uri` is set, the namespace index inside `node` means nothing: it goes out as 0
+/// and is read as 0. An empty URI is the same as none (Part 6, Table 21).
+@derive(Eq, Hash, Show)
+pub struct ExpandedNodeId {
+    pub node: NodeId = NodeId {}
+    pub namespace_uri: Option<str> = .None
+    pub server_index: u32 = 0
+}
+
+impl Codec for ExpandedNodeId {
+    fn encode(x: ExpandedNodeId, mut e: Encoder) fails { EncodeError } {
+        let has_uri = if x.namespace_uri is .Some(uri) { !uri.is_empty() } else { false }
+        let flags: u8 = 0
+        if has_uri { flags |= NODE_HAS_URI }
+        if x.server_index != 0 { flags |= NODE_HAS_SERVER }
+        encode_node(x.node, if has_uri { 0 } else { x.node.namespace_index }, flags, mut e)?
+        if has_uri { Codec.encode(x.namespace_uri, mut e)? }
+        if x.server_index != 0 { e.out.push_u32_le(x.server_index) }
+    }
+    fn decode(mut d: Decoder) -> ExpandedNodeId fails { DecodeError } {
+        let form: u8 = Codec.decode(mut d)?
+        let out = ExpandedNodeId { node: decode_node(form & 0x3f, mut d)? }
+        if form & NODE_HAS_URI != 0 {
+            let uri: Option<str> = Codec.decode(mut d)?
+            if uri is .Some(text) && !text.is_empty() {
+                out.namespace_uri = uri
+                out.node.namespace_index = 0
+            }
+        }
+        if form & NODE_HAS_SERVER != 0 { out.server_index = Codec.decode(mut d)? }
+        out
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct QualifiedName {
+    pub namespace_index: u16 = 0
+    pub name: Option<str> = .None
+}
+
+pub fn QualifiedName.new(namespace_index: u16, name: str) -> QualifiedName {
+    QualifiedName { namespace_index, name: .Some(name.clone()) }
+}
+
+impl Codec for QualifiedName {
+    fn encode(x: QualifiedName, mut e: Encoder) fails { EncodeError } {
+        e.out.push_u16_le(x.namespace_index)
+        Codec.encode(x.name, mut e)?
+    }
+    fn decode(mut d: Decoder) -> QualifiedName fails { DecodeError } {
+        let namespace_index: u16 = Codec.decode(mut d)?
+        QualifiedName { namespace_index, name: Codec.decode(mut d)? }
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct LocalizedText {
+    pub locale: Option<str> = .None
+    pub text: Option<str> = .None
+}
+
+pub fn LocalizedText.new(text: str) -> LocalizedText { LocalizedText { text: .Some(text.clone()) } }
+
+/// Null fields are left out. Empty ones are written with length 0, so they stay distinct.
+impl Codec for LocalizedText {
+    fn encode(x: LocalizedText, mut e: Encoder) fails { EncodeError } {
+        let mask: u8 = 0
+        if x.locale is .Some(_) { mask |= 1 }
+        if x.text is .Some(_) { mask |= 2 }
+        e.out.push_byte(mask)
+        if x.locale is .Some(_) { Codec.encode(x.locale, mut e)? }
+        if x.text is .Some(_) { Codec.encode(x.text, mut e)? }
+    }
+    fn decode(mut d: Decoder) -> LocalizedText fails { DecodeError } {
+        let mask = read_mask(mut d, 3)?
+        let out = LocalizedText {}
+        if mask & 1 != 0 { out.locale = Codec.decode(mut d)? }
+        if mask & 2 != 0 { out.text = Codec.decode(mut d)? }
+        out
+    }
+}
+
+/// A byte of flags in which only the bits of `known` may be set.
+priv fn read_mask(mut d: Decoder, known: u8) -> u8 fails { DecodeError } {
+    let mask: u8 = Codec.decode(mut d)?
+    if mask & ~known != 0 { fail DecodeError { fault: .BadEncoding, at: d.at - 1 } }
+    mask
+}
+
+/// An XML element as raw UTF-8, neither parsed nor checked, so that bad XML can't fail a message.
+@derive(Eq, Hash, Show)
+pub struct XmlElement { pub raw: Option<Vec<u8>> = .None }
+
+impl Codec for XmlElement {
+    fn encode(x: XmlElement, mut e: Encoder) fails { EncodeError } { Codec.encode(x.raw, mut e)? }
+    fn decode(mut d: Decoder) -> XmlElement fails { DecodeError } { XmlElement { raw: Codec.decode(mut d)? } }
+}
+
+@derive(Eq)
+pub enum ExtensionBody {
+    None
+    /// OPC UA Binary.
+    Binary(Vec<u8>)
+    /// XML as UTF-8.
+    Xml(Vec<u8>)
+}
+
+/// A structure with the id of its encoding. The body stays as raw bytes until `decode_as`, so a
+/// type that nobody knows round-trips unchanged, and nested ones can't exhaust the stack.
+///
+/// `Show` prints the body's length only: it can hold a password.
+@derive(Eq)
+pub struct ExtensionObject {
+    pub type_id: NodeId = NodeId {}
+    pub body: ExtensionBody = .None
+}
+
+impl std.Show for ExtensionObject {
+    fn show(x: ExtensionObject, mut s: str) {
+        match x.body {
+            .None => s.push("ExtensionObject(${x.type_id})")
+            .Binary(raw) => s.push("ExtensionObject(${x.type_id}, ${raw.len()} bytes)")
+            .Xml(raw) => s.push("ExtensionObject(${x.type_id}, ${raw.len()} bytes of XML)")
+        }
+    }
+}
+
+pub fn ExtensionObject.from<T: Codec + Structure>(x: T, limits: Limits) -> ExtensionObject fails { EncodeError } {
+    let e = Encoder.new(limits)
+    Codec.encode(x, mut e)?
+    ExtensionObject { type_id: NodeId.numeric(0, Structure.binary_id<T>()), body: .Binary(e.finish()?) }
+}
+
+/// True when the body is a binary `T`.
+pub fn ExtensionObject.holds<T: Structure>(x: ExtensionObject) -> bool {
+    x.body is .Binary(_) && x.type_id == NodeId.numeric(0, Structure.binary_id<T>())
+}
+
+/// Decodes the body. Offsets in errors count from the start of the body.
+pub fn ExtensionObject.decode_as<T: Codec + Structure>(x: ExtensionObject, limits: Limits) -> T fails { DecodeError } {
+    if !x.holds<T>() { fail DecodeError { fault: .WrongType, at: 0 } }
+    let .Binary(raw) = x.body else { fail DecodeError { fault: .WrongType, at: 0 } }
+    let d = Decoder.new(raw.clone(), limits)?
+    let out: T = Codec.decode(mut d)?
+    d.finish()?
+    out
+}
+
+impl Codec for ExtensionObject {
+    fn encode(x: ExtensionObject, mut e: Encoder) fails { EncodeError } {
+        Codec.encode(x.type_id, mut e)?
+        match x.body {
+            .None => e.out.push_byte(0)
+            .Binary(raw) => {
+                e.out.push_byte(1)
+                write_length(mut e, raw.len())?
+                write_raw(mut e, raw)?
+            }
+            .Xml(raw) => {
+                e.out.push_byte(2)
+                write_length(mut e, raw.len())?
+                write_raw(mut e, raw)?
+            }
+        }
+    }
+    fn decode(mut d: Decoder) -> ExtensionObject fails { DecodeError } {
+        let type_id: NodeId = Codec.decode(mut d)?
+        let form: u8 = Codec.decode(mut d)?
+        if form == 0 { return ExtensionObject { type_id } }
+        if form > 2 { fail DecodeError { fault: .BadEncoding, at: d.at - 1 } }
+        // "The length shall be specified if the body is encoded", so -1 isn't a null body.
+        let start = d.at
+        let raw: Option<Vec<u8>> = Codec.decode(mut d)?
+        let bytes = raw ?? { fail DecodeError { fault: .BadLength, at: start } }
+        ExtensionObject { type_id, body: if form == 1 { .Binary(bytes) } else { .Xml(bytes) } }
+    }
+}
+
+/// Vendor detail about a StatusCode. The four numbers are indexes into the string table of the
+/// response header.
+@derive(Eq, Show)
+pub struct DiagnosticInfo {
+    pub symbolic_id: Option<i32> = .None
+    pub namespace_uri: Option<i32> = .None
+    pub locale: Option<i32> = .None
+    pub localized_text: Option<i32> = .None
+    pub additional_info: Option<str> = .None
+    pub inner_status_code: Option<StatusCode> = .None
+    pub inner: Option<Box<DiagnosticInfo>> = .None
+}
+
+priv fn encode_diagnostic(x: DiagnosticInfo, level: u32, mut e: Encoder) fails { EncodeError } {
+    if too_deep(level, e.limits.max_diagnostic_depth) { fail .TooDeep }
+    let mask: u8 = 0
+    if x.symbolic_id is .Some(_) { mask |= 0x01 }
+    if x.namespace_uri is .Some(_) { mask |= 0x02 }
+    if x.localized_text is .Some(_) { mask |= 0x04 }
+    if x.locale is .Some(_) { mask |= 0x08 }
+    if x.additional_info is .Some(_) { mask |= 0x10 }
+    if x.inner_status_code is .Some(_) { mask |= 0x20 }
+    if x.inner is .Some(_) { mask |= 0x40 }
+    e.out.push_byte(mask)
+    // Locale comes before LocalizedText, although their bits are the other way round.
+    if x.symbolic_id is .Some(v) { Codec.encode(v, mut e)? }
+    if x.namespace_uri is .Some(v) { Codec.encode(v, mut e)? }
+    if x.locale is .Some(v) { Codec.encode(v, mut e)? }
+    if x.localized_text is .Some(v) { Codec.encode(v, mut e)? }
+    if x.additional_info is .Some(_) { Codec.encode(x.additional_info, mut e)? }
+    if x.inner_status_code is .Some(v) { Codec.encode(v, mut e)? }
+    if x.inner is .Some(v) { encode_diagnostic(v.view(), level + 1, mut e)? }
+}
+
+priv fn decode_diagnostic(level: u32, mut d: Decoder) -> DiagnosticInfo fails { DecodeError } {
+    if too_deep(level, d.limits.max_diagnostic_depth) { fail decode_error(d, .TooDeep) }
+    let mask = read_mask(mut d, 0x7f)?
+    let out = DiagnosticInfo {}
+    if mask & 0x01 != 0 { out.symbolic_id = .Some(Codec.decode(mut d)?) }
+    if mask & 0x02 != 0 { out.namespace_uri = .Some(Codec.decode(mut d)?) }
+    if mask & 0x08 != 0 { out.locale = .Some(Codec.decode(mut d)?) }
+    if mask & 0x04 != 0 { out.localized_text = .Some(Codec.decode(mut d)?) }
+    if mask & 0x10 != 0 { out.additional_info = Codec.decode(mut d)? }
+    if mask & 0x20 != 0 { out.inner_status_code = .Some(Codec.decode(mut d)?) }
+    if mask & 0x40 != 0 { out.inner = .Some(Box.new(decode_diagnostic(level + 1, mut d)?)) }
+    out
+}
+
+impl Codec for DiagnosticInfo {
+    fn encode(x: DiagnosticInfo, mut e: Encoder) fails { EncodeError } { encode_diagnostic(x, 0, mut e)? }
+    fn decode(mut d: Decoder) -> DiagnosticInfo fails { DecodeError } { decode_diagnostic(0, mut d)? }
+}

@@ -5,7 +5,7 @@ default:
     @just --list
 
 # The finish gate for every phase
-all: check test lint
+all: check test lint gen-check
 
 check:
     blood check --all-errors
@@ -18,7 +18,15 @@ lint:
 
 # Regenerate Blood types from the official schemas
 gen:
-    @echo "gen: not implemented yet (phase 1)" >&2; exit 1
+    blood run codegen
+
+# Fail if a generated file isn't what the schemas give
+gen-check:
+    blood run codegen -- --check
+
+# Rewrite the test vectors with another OPC UA stack (needs Python and asyncua 3.0.1)
+vectors:
+    python3 interop/vectors.py
 
 # Run against real servers
 interop:

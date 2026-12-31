@@ -1,0 +1,32 @@
+namespace codegen
+
+priv const HEAD: str = "<!-- the notice --><opc:TypeDictionary xmlns:opc=\"x\">"
+
+priv fn parse(body: str) -> Definition fails { Fault } {
+    let schema = parse_schema(std.bytes.of_str("$HEAD$body</opc:TypeDictionary>"))?
+    schema.types.get("T") catch { _ => fail Fault { msg: "no type T" } }
+}
+
+test "names become snake case" {
+    assert snake("NodeId") == "node_id"
+    assert snake("RevisedMaxKeepAliveCount") == "revised_max_keep_alive_count"
+    assert snake("BadTcpServerTooBusy") == "bad_tcp_server_too_busy"
+    assert snake("Server_ServerArray") == "server_server_array"
+}
+
+test "a count and its field become one array" {
+    let t = parse("<opc:StructuredType Name=\"T\"><opc:Field Name=\"NoOfXs\" TypeName=\"opc:Int32\"/><opc:Field Name=\"Xs\" TypeName=\"ua:NodeId\" LengthField=\"NoOfXs\"/></opc:StructuredType>")?
+    assert t.shape == Shape.Structure([Field { name: "Xs", type_name: "NodeId", is_array: true }])
+    assert t.unsupported is .None
+}
+
+test "what isn't understood is refused, not guessed" {
+    let lone = parse("<opc:StructuredType Name=\"T\"><opc:Field Name=\"NoOfXs\" TypeName=\"opc:Int32\"/></opc:StructuredType>")?
+    assert lone.unsupported is .Some(_)
+    let optional = parse("<opc:StructuredType Name=\"T\"><opc:Field Name=\"X\" TypeName=\"opc:Bit\" SwitchField=\"Y\"/></opc:StructuredType>")?
+    assert optional.unsupported is .Some(_)
+    let narrow = parse("<opc:EnumeratedType Name=\"T\" LengthInBits=\"8\"></opc:EnumeratedType>")?
+    assert narrow.unsupported is .Some(_)
+    assert (try parse_csv(std.bytes.of_str("a,1\n"), 3)).is_err()
+    assert (try index_ids([["a", "x"]])).is_err()
+}

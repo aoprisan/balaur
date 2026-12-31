@@ -3,7 +3,7 @@
 OPC UA client library in Blood (blood-lang.org). `solomonar` is a separate SOAP library; don't mix
 them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
-override the original brief: `docs/phase0.md`.
+override the original brief: `docs/phase0.md`, `docs/phase1.md`.
 
 ## Ground rules
 
@@ -26,7 +26,7 @@ override the original brief: `docs/phase0.md`.
 |---|---|
 | `balaur/` | the library: codec, transport, channel, session, client. No FFI, no C |
 | `balaur_awslc/` | `UaCrypto` layer over AWS-LC (needs `allow_ffi`), phase 5 |
-| `codegen/` | generates Blood types from the official schemas |
+| `codegen/` | generates `balaur/ua/` from the official schemas in `codegen/schemas/` |
 | `examples/` | browse, read, subscribe |
 | `interop/` | scripts that start reference servers |
 | `docs/phase0-probe/` | throwaway AWS-LC probe, its own workspace; not part of the build |
@@ -41,6 +41,8 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - Null (length -1) and empty are different values; keep them distinct.
 - Numeric ids come from `NodeIds.csv` through codegen, never from memory. Generated files are
   committed, marked as generated, and never edited by hand.
+- `priv fn Type.method` is visible only in its own file. Helpers that several files share are free
+  functions, such as `advance(mut d, n)`.
 - Enforce depth, length, chunk-count and message-size limits while decoding, not afterwards.
 - A service fault and a per-item bad StatusCode are different things in the API.
 - Never send a password unencrypted. Never lose subscription data silently.
@@ -56,4 +58,4 @@ JSON/XML encoding, ECC policies, Basic128Rsa15, Basic256. Leave room, but don't 
 
 ## Commands
 
-`just check`, `just test`, `just lint`, `just gen`, `just interop`; `just all` is the finish gate.
+`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just interop`; `just all` is the finish gate.

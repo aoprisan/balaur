@@ -1,0 +1,388 @@
+/// Variant and DataValue (Part 6, 5.2.2.16 and 5.2.2.17), the two types that nest without limit.
+namespace balaur
+
+/// Any built-in value, or an array of them. `Text` is OPC UA's String.
+@derive(Eq, Show)
+pub enum Variant {
+    /// No value at all, which differs from a null String or a null array.
+    Empty
+    Boolean(bool)
+    SByte(i8)
+    Byte(u8)
+    Int16(i16)
+    UInt16(u16)
+    Int32(i32)
+    UInt32(u32)
+    Int64(i64)
+    UInt64(u64)
+    Float(f32)
+    Double(f64)
+    Text(Option<str>)
+    DateTime(DateTime)
+    Guid(Guid)
+    ByteString(Option<Vec<u8>>)
+    XmlElement(XmlElement)
+    NodeId(NodeId)
+    ExpandedNodeId(ExpandedNodeId)
+    StatusCode(StatusCode)
+    QualifiedName(QualifiedName)
+    LocalizedText(LocalizedText)
+    ExtensionObject(ExtensionObject)
+    DataValue(Box<DataValue>)
+    Array(VariantArray)
+}
+
+/// An array inside a Variant, with one row of elements whatever its rank.
+@derive(Eq, Show)
+pub struct VariantArray {
+    pub values: Elements
+    /// The length of each dimension, slowest first, for two or more dimensions; empty for a plain
+    /// array. Their product is the number of elements.
+    pub dimensions: Vec<u32> = []
+}
+
+/// The elements of an array of one type; `.None` is the null array.
+@derive(Eq, Show)
+pub enum Elements {
+    Boolean(Option<Vec<bool>>)
+    SByte(Option<Vec<i8>>)
+    Byte(Option<Vec<u8>>)
+    Int16(Option<Vec<i16>>)
+    UInt16(Option<Vec<u16>>)
+    Int32(Option<Vec<i32>>)
+    UInt32(Option<Vec<u32>>)
+    Int64(Option<Vec<i64>>)
+    UInt64(Option<Vec<u64>>)
+    Float(Option<Vec<f32>>)
+    Double(Option<Vec<f64>>)
+    Text(Option<Vec<Option<str>>>)
+    DateTime(Option<Vec<DateTime>>)
+    Guid(Option<Vec<Guid>>)
+    ByteString(Option<Vec<Option<Vec<u8>>>>)
+    XmlElement(Option<Vec<XmlElement>>)
+    NodeId(Option<Vec<NodeId>>)
+    ExpandedNodeId(Option<Vec<ExpandedNodeId>>)
+    StatusCode(Option<Vec<StatusCode>>)
+    QualifiedName(Option<Vec<QualifiedName>>)
+    LocalizedText(Option<Vec<LocalizedText>>)
+    ExtensionObject(Option<Vec<ExtensionObject>>)
+    DataValue(Option<Vec<DataValue>>)
+    Variant(Option<Vec<Variant>>)
+}
+
+/// An array of one dimension.
+pub fn Variant.array(move values: Elements) -> Variant { .Array(VariantArray { values }) }
+
+/// A matrix. It fails if the product of `dimensions` isn't the number of elements.
+pub fn Variant.matrix(move values: Elements, move dimensions: Vec<u32>) -> Variant fails { EncodeError } {
+    if !dimensions_fit(dimensions, values.len()) { fail .BadDimensions }
+    .Array(VariantArray { values, dimensions })
+}
+
+/// True when `dims` multiply to `n`, without overflow on the way.
+priv fn dimensions_fit(dims: [u32], n: u64) -> bool {
+    let has_zero = false
+    for dim in dims { if dim == 0 { has_zero = true } }
+    if has_zero { return n == 0 }
+    let product: u64 = 1
+    for dim in dims {
+        // n is at most an Int32, so this product of two 32-bit numbers can't overflow.
+        product *= dim.to_u64()
+        if product > n { return false }
+    }
+    product == n
+}
+
+/// The number of elements; 0 for a null array.
+pub fn Elements.len(x: Elements) -> u64 {
+    match x {
+        .Boolean(v) => count(v)
+        .SByte(v) => count(v)
+        .Byte(v) => count(v)
+        .Int16(v) => count(v)
+        .UInt16(v) => count(v)
+        .Int32(v) => count(v)
+        .UInt32(v) => count(v)
+        .Int64(v) => count(v)
+        .UInt64(v) => count(v)
+        .Float(v) => count(v)
+        .Double(v) => count(v)
+        .Text(v) => count(v)
+        .DateTime(v) => count(v)
+        .Guid(v) => count(v)
+        .ByteString(v) => count(v)
+        .XmlElement(v) => count(v)
+        .NodeId(v) => count(v)
+        .ExpandedNodeId(v) => count(v)
+        .StatusCode(v) => count(v)
+        .QualifiedName(v) => count(v)
+        .LocalizedText(v) => count(v)
+        .ExtensionObject(v) => count(v)
+        .DataValue(v) => count(v)
+        .Variant(v) => count(v)
+    }
+}
+
+priv fn count<T>(xs: Option<Vec<T>>) -> u64 { if xs is .Some(v) { v.len() } else { 0 } }
+
+priv fn Elements.type_id(x: Elements) -> u8 {
+    match x {
+        .Boolean(_) => 1
+        .SByte(_) => 2
+        .Byte(_) => 3
+        .Int16(_) => 4
+        .UInt16(_) => 5
+        .Int32(_) => 6
+        .UInt32(_) => 7
+        .Int64(_) => 8
+        .UInt64(_) => 9
+        .Float(_) => 10
+        .Double(_) => 11
+        .Text(_) => 12
+        .DateTime(_) => 13
+        .Guid(_) => 14
+        .ByteString(_) => 15
+        .XmlElement(_) => 16
+        .NodeId(_) => 17
+        .ExpandedNodeId(_) => 18
+        .StatusCode(_) => 19
+        .QualifiedName(_) => 20
+        .LocalizedText(_) => 21
+        .ExtensionObject(_) => 22
+        .DataValue(_) => 23
+        .Variant(_) => 24
+    }
+}
+
+priv const MASK_ARRAY: u8 = 0x80
+priv const MASK_DIMENSIONS: u8 = 0x40
+
+priv fn encode_scalar<T: Codec>(type_id: u8, x: T, mut e: Encoder) fails { EncodeError } {
+    e.out.push_byte(type_id)
+    Codec.encode(x, mut e)?
+}
+
+impl Codec for Variant {
+    fn encode(x: Variant, mut e: Encoder) fails { EncodeError } {
+        nest_out(mut e)?
+        match x {
+            .Empty => e.out.push_byte(0)
+            .Boolean(v) => encode_scalar(1, v, mut e)?
+            .SByte(v) => encode_scalar(2, v, mut e)?
+            .Byte(v) => encode_scalar(3, v, mut e)?
+            .Int16(v) => encode_scalar(4, v, mut e)?
+            .UInt16(v) => encode_scalar(5, v, mut e)?
+            .Int32(v) => encode_scalar(6, v, mut e)?
+            .UInt32(v) => encode_scalar(7, v, mut e)?
+            .Int64(v) => encode_scalar(8, v, mut e)?
+            .UInt64(v) => encode_scalar(9, v, mut e)?
+            .Float(v) => encode_scalar(10, v, mut e)?
+            .Double(v) => encode_scalar(11, v, mut e)?
+            .Text(v) => encode_scalar(12, v, mut e)?
+            .DateTime(v) => encode_scalar(13, v, mut e)?
+            .Guid(v) => encode_scalar(14, v, mut e)?
+            .ByteString(v) => encode_scalar(15, v, mut e)?
+            .XmlElement(v) => encode_scalar(16, v, mut e)?
+            .NodeId(v) => encode_scalar(17, v, mut e)?
+            .ExpandedNodeId(v) => encode_scalar(18, v, mut e)?
+            .StatusCode(v) => encode_scalar(19, v, mut e)?
+            .QualifiedName(v) => encode_scalar(20, v, mut e)?
+            .LocalizedText(v) => encode_scalar(21, v, mut e)?
+            .ExtensionObject(v) => encode_scalar(22, v, mut e)?
+            .DataValue(v) => encode_scalar(23, v.view(), mut e)?
+            .Array(v) => encode_array(v, mut e)?
+        }
+        unnest_out(mut e)
+    }
+    fn decode(mut d: Decoder) -> Variant fails { DecodeError } {
+        nest_in(mut d)?
+        let mask: u8 = Codec.decode(mut d)?
+        let type_id = mask & 0x3f
+        let out = if mask & MASK_ARRAY != 0 {
+            .Array(decode_array(type_id, mask & MASK_DIMENSIONS != 0, mut d)?)
+        } else if mask & MASK_DIMENSIONS != 0 {
+            fail DecodeError { fault: .BadEncoding, at: d.at - 1 }
+        } else {
+            decode_scalar(type_id, mut d)?
+        }
+        unnest_in(mut d)
+        out
+    }
+}
+
+priv fn decode_scalar(type_id: u8, mut d: Decoder) -> Variant fails { DecodeError } {
+    match type_id {
+        0 => .Empty
+        1 => .Boolean(Codec.decode(mut d)?)
+        2 => .SByte(Codec.decode(mut d)?)
+        3 => .Byte(Codec.decode(mut d)?)
+        4 => .Int16(Codec.decode(mut d)?)
+        5 => .UInt16(Codec.decode(mut d)?)
+        6 => .Int32(Codec.decode(mut d)?)
+        7 => .UInt32(Codec.decode(mut d)?)
+        8 => .Int64(Codec.decode(mut d)?)
+        9 => .UInt64(Codec.decode(mut d)?)
+        10 => .Float(Codec.decode(mut d)?)
+        11 => .Double(Codec.decode(mut d)?)
+        12 => .Text(Codec.decode(mut d)?)
+        13 => .DateTime(Codec.decode(mut d)?)
+        14 => .Guid(Codec.decode(mut d)?)
+        15 => .ByteString(Codec.decode(mut d)?)
+        16 => .XmlElement(Codec.decode(mut d)?)
+        17 => .NodeId(Codec.decode(mut d)?)
+        18 => .ExpandedNodeId(Codec.decode(mut d)?)
+        19 => .StatusCode(Codec.decode(mut d)?)
+        20 => .QualifiedName(Codec.decode(mut d)?)
+        21 => .LocalizedText(Codec.decode(mut d)?)
+        22 => .ExtensionObject(Codec.decode(mut d)?)
+        23 => .DataValue(Box.new(Codec.decode<DataValue>(mut d)?))
+        // Unassigned ids: "assume the Value contains a ByteString".
+        26 | 27 | 28 | 29 | 30 | 31 => .ByteString(Codec.decode(mut d)?)
+        // 24: a Variant can't directly hold another. 25: DiagnosticInfo isn't allowed here.
+        _ => fail DecodeError { fault: .BadEncoding, at: d.at - 1 }
+    }
+}
+
+priv fn encode_array(x: VariantArray, mut e: Encoder) fails { EncodeError } {
+    let mask = x.values.type_id() | MASK_ARRAY
+    let n = x.values.len()
+    if x.dimensions.len() > 0 && !dimensions_fit(x.dimensions, n) { fail .BadDimensions }
+    // The dimensions may only be sent for two or more, all above zero.
+    let shaped = x.dimensions.len() >= 2 && n > 0
+    e.out.push_byte(if shaped { mask | MASK_DIMENSIONS } else { mask })
+    match x.values {
+        .Boolean(v) => e.array(v)?
+        .SByte(v) => e.array(v)?
+        .Byte(v) => e.array(v)?
+        .Int16(v) => e.array(v)?
+        .UInt16(v) => e.array(v)?
+        .Int32(v) => e.array(v)?
+        .UInt32(v) => e.array(v)?
+        .Int64(v) => e.array(v)?
+        .UInt64(v) => e.array(v)?
+        .Float(v) => e.array(v)?
+        .Double(v) => e.array(v)?
+        .Text(v) => e.array(v)?
+        .DateTime(v) => e.array(v)?
+        .Guid(v) => e.array(v)?
+        .ByteString(v) => e.array(v)?
+        .XmlElement(v) => e.array(v)?
+        .NodeId(v) => e.array(v)?
+        .ExpandedNodeId(v) => e.array(v)?
+        .StatusCode(v) => e.array(v)?
+        .QualifiedName(v) => e.array(v)?
+        .LocalizedText(v) => e.array(v)?
+        .ExtensionObject(v) => e.array(v)?
+        .DataValue(v) => e.array(v)?
+        .Variant(v) => e.array(v)?
+    }
+    if shaped {
+        // Int32 on the wire. None can be above its maximum: their product is the array length.
+        write_elements(mut e, x.dimensions)?
+    }
+}
+
+priv fn decode_array(type_id: u8, shaped: bool, mut d: Decoder) -> VariantArray fails { DecodeError } {
+    let values: Elements = match type_id {
+        1 => .Boolean(d.array()?)
+        2 => .SByte(d.array()?)
+        3 => .Byte(d.array()?)
+        4 => .Int16(d.array()?)
+        5 => .UInt16(d.array()?)
+        6 => .Int32(d.array()?)
+        7 => .UInt32(d.array()?)
+        8 => .Int64(d.array()?)
+        9 => .UInt64(d.array()?)
+        10 => .Float(d.array()?)
+        11 => .Double(d.array()?)
+        12 => .Text(d.array()?)
+        13 => .DateTime(d.array()?)
+        14 => .Guid(d.array()?)
+        15 => .ByteString(d.array()?)
+        16 => .XmlElement(d.array()?)
+        17 => .NodeId(d.array()?)
+        18 => .ExpandedNodeId(d.array()?)
+        19 => .StatusCode(d.array()?)
+        20 => .QualifiedName(d.array()?)
+        21 => .LocalizedText(d.array()?)
+        22 => .ExtensionObject(d.array()?)
+        23 => .DataValue(d.array()?)
+        24 => .Variant(d.array()?)
+        26 | 27 | 28 | 29 | 30 | 31 => .ByteString(d.array()?)
+        _ => fail DecodeError { fault: .BadEncoding, at: d.at - 1 }
+    }
+    if !shaped { return VariantArray { values } }
+    let start = d.at
+    let sizes: Vec<i32> = d.array<i32>()? ?? []
+    // A length of zero or less means an array without elements.
+    let dimensions: Vec<u32> = []
+    for size in sizes { dimensions.push(if size > 0 { size.to_u32() } else { 0 }) }
+    if !dimensions_fit(dimensions, values.len()) { fail DecodeError { fault: .BadDimensions, at: start } }
+    // The encoder may not send these shapes, so read them as the plain array they amount to.
+    if dimensions.len() < 2 || values.len() == 0 { return VariantArray { values } }
+    VariantArray { values, dimensions }
+}
+
+/// A value with its quality and times. Good, no value and `DATE_TIME_MIN` are what a missing field
+/// means, so they aren't sent.
+@derive(Eq, Show)
+pub struct DataValue {
+    pub value: Variant = .Empty
+    pub status: StatusCode = StatusCode {}
+    pub source_timestamp: DateTime = DATE_TIME_MIN
+    /// Units of 10 picoseconds to add to the source timestamp, below 10 000.
+    pub source_picoseconds: u16 = 0
+    pub server_timestamp: DateTime = DATE_TIME_MIN
+    /// Units of 10 picoseconds to add to the server timestamp, below 10 000.
+    pub server_picoseconds: u16 = 0
+}
+
+priv fn limit_picoseconds(n: u16) -> u16 { if n > 9999 { 9999 } else { n } }
+
+impl Codec for DataValue {
+    fn encode(x: DataValue, mut e: Encoder) fails { EncodeError } {
+        // "The Variant in a DataValue cannot, directly or indirectly, contain another DataValue."
+        if e.in_data_value { fail .NestedDataValue }
+        let mask: u8 = 0
+        if !(x.value is .Empty) { mask |= 0x01 }
+        if x.status.code != 0 { mask |= 0x02 }
+        if x.source_timestamp != DATE_TIME_MIN {
+            mask |= 0x04
+            if x.source_picoseconds != 0 { mask |= 0x10 }
+        }
+        if x.server_timestamp != DATE_TIME_MIN {
+            mask |= 0x08
+            if x.server_picoseconds != 0 { mask |= 0x20 }
+        }
+        e.out.push_byte(mask)
+        if mask & 0x01 != 0 {
+            e.in_data_value = true
+            Codec.encode(x.value, mut e)?
+            e.in_data_value = false
+        }
+        if mask & 0x02 != 0 { Codec.encode(x.status, mut e)? }
+        if mask & 0x04 != 0 { Codec.encode(x.source_timestamp, mut e)? }
+        if mask & 0x10 != 0 { e.out.push_u16_le(limit_picoseconds(x.source_picoseconds)) }
+        if mask & 0x08 != 0 { Codec.encode(x.server_timestamp, mut e)? }
+        if mask & 0x20 != 0 { e.out.push_u16_le(limit_picoseconds(x.server_picoseconds)) }
+    }
+    fn decode(mut d: Decoder) -> DataValue fails { DecodeError } {
+        if d.in_data_value { fail decode_error(d, .BadEncoding) }
+        let mask = read_mask(mut d, 0x3f)?
+        let out = DataValue {}
+        if mask & 0x01 != 0 {
+            d.in_data_value = true
+            out.value = Codec.decode(mut d)?
+            d.in_data_value = false
+        }
+        if mask & 0x02 != 0 { out.status = Codec.decode(mut d)? }
+        if mask & 0x04 != 0 { out.source_timestamp = Codec.decode(mut d)? }
+        if mask & 0x10 != 0 { out.source_picoseconds = limit_picoseconds(Codec.decode(mut d)?) }
+        if mask & 0x08 != 0 { out.server_timestamp = Codec.decode(mut d)? }
+        if mask & 0x20 != 0 { out.server_picoseconds = limit_picoseconds(Codec.decode(mut d)?) }
+        // Picoseconds without their timestamp are ignored.
+        if out.source_timestamp == DATE_TIME_MIN { out.source_picoseconds = 0 }
+        if out.server_timestamp == DATE_TIME_MIN { out.server_picoseconds = 0 }
+        out
+    }
+}
