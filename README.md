@@ -34,6 +34,33 @@ mkdir me && OPCUA_PASSWORD=... blood run examples.secure.main -- opc.tcp://local
 It makes a key and a certificate, and reads the server's clock through an encrypted session. The first run
 says that the server isn't trusted; [phase5](docs/phase5.md) tells what to do then.
 
+## Use it in your project
+
+Without security, `balaur` is enough:
+
+```sh
+blood pkg add github:aoprisan/balaur@v0.1.1 --path=balaur --caps Clock,Net,Random
+```
+
+For encrypted connections, write the packages into `package.blood` and run `blood pkg lock`:
+
+```blood
+Package {
+    name: "app"
+    version: "0.1.0"
+    // Lets functions outside of `main` provide `balaur_awslc.AwsLc`.
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.1.1", path: "balaur" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.1.1", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.1.1", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
+    ]
+    grants: [Grant { via: ["balaur_certs", "tls"], source: .Blood, caps: [.Fs] }]
+}
+```
+
+v0.1.0 doesn't work as a dependency: it didn't declare the capabilities that it needs.
+
 ## Tested with
 
 | Security policy | Server | Version | Result |
@@ -58,8 +85,9 @@ just all    # check, test, lint, and compare the generated files
 just check-bindings   # only the C declarations, against the AWS-LC headers
 just check-timing   # the experimental cryptography under Valgrind
 just gen    # regenerate balaur/ua/ from the official schemas
+just outside   # build the examples in a project of their own, from the last commit, which has to be on GitHub
 just interop asyncua   # run against a real server; without a name, against all three
 ```
 
-GitHub Actions runs `just all` and `just check-timing` on every pull request, and the servers every Monday
-and when `interop/` changes.
+GitHub Actions runs `just all`, `just check-timing` and `just outside` on every pull request, and the servers
+every Monday and when `interop/` changes.

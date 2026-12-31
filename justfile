@@ -43,3 +43,7 @@ check-timing:
 # Run against real servers: all of them, or those named (asyncua, open62541, milo)
 interop *servers:
     interop/run.sh {{servers}}
+
+# Build the examples outside of this workspace, with the README's package.blood and the last commit from GitHub
+outside:
+    interop/outside.sh

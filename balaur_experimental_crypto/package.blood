@@ -4,12 +4,12 @@
 /// and nothing falls back to it.
 Package {
     name: "balaur_experimental_crypto"
-    version: "0.1.0"
-    caps: [.Fs]
+    version: "0.1.1"
+    caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Env, .Random]
     deps: [
-        Dep { name: "balaur", source: .Workspace },
-        Dep { name: "balaur_certs", source: .Workspace, caps: [.Fs] },
+        Dep { name: "balaur", source: .Workspace, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_certs", source: .Workspace, caps: [.Clock, .Fs, .Net, .Random] },
         Dep { name: "tls", source: .Blood, caps: [.Fs] },
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
