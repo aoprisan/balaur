@@ -184,7 +184,7 @@ Done, except for the Compliance Test Tool, which nobody here has. So whether the
   `review_tests.blood` and `limits_tests.blood` have the tests.
 - While these were fixed, a test with real sockets showed that the server ended when it had no file descriptors left. `interop/clients/descriptors.py` tries that now.
 - `interop/clients/load.py`: 60 clients with 12,000 items that change five times a second, 300 connections that say nothing, and 10 clients that ask for 800 MB and read nothing. Others
-  waited 9, 1 and 253 ms at most, and the server had 37 MB at most when it was measured. That was on one machine, over the loopback.
+  waited about 10, 1 and 300 ms at most, and the server had less than 40 MB whenever it was measured. That was on one machine, over the loopback.
 - Requests are worked off one at a time, and only as long as no more than 256 KiB of answers come out of one turn and no more than `max_unsent` wait. `Server.is_behind` and `resume` are for programs
   with a loop of their own.
 - Values have a budget: an item whose value has no room in `max_value_bytes` or `max_all_bytes` gets `Bad_OutOfMemory` and is tried again at each look. Beyond 16 MB of values in
