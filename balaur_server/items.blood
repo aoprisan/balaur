@@ -20,6 +20,19 @@ priv struct Item {
     priv last: Option<Kept>
     /// Values were dropped before the next one, and it has to say so.
     priv gap: bool = false
+    /// It watches the events of the object at `at`, and everything about values above is without use, but for `room` and `discard_oldest`.
+    priv is_event: bool = false
+    priv at: u64 = 0
+    priv wishes: Wishes = Wishes {}
+    priv told: std.VecDeque<Told> = std.VecDeque.new()
+    /// So many of these say that something was lost.
+    priv markers: u64 = 0
+    /// Conditions were lost, and the client has to ask for a refresh once it has the rest.
+    priv missed: bool = false
+    /// A refresh goes on with the alarm at `refresh_at`, and its last event has the id `refresh_end`.
+    priv refreshing: bool = false
+    priv refresh_at: u64 = 0
+    priv refresh_end: Vec<u8> = []
 }
 
 /// A value with all its times, and about how many bytes it takes.
@@ -194,11 +207,8 @@ priv fn trim_times(mut v: balaur.DataValue, is_value: bool, times: balaur.ua.Tim
 }
 
 priv fn filter_of(s: Server, at: u64, target: balaur.ua.ReadValueId, x: balaur.ExtensionObject) -> balaur.ua.DataChangeFilter fails { balaur.StatusCode } {
-    if target.attribute_id == balaur.ids.ATTRIBUTE_EVENT_NOTIFIER {
-        // This asks for events (Part 4, 5.13.1.4). Whoever got the number in the attribute instead would wait for them in vain.
-        fail if is_null(x.type_id) { balaur.status.BAD_ATTRIBUTE_ID_INVALID } else { balaur.status.BAD_MONITORED_ITEM_FILTER_UNSUPPORTED }
-    }
     if is_null(x.type_id) { return balaur.ua.DataChangeFilter { trigger: .StatusValue } }
+    if x.holds<balaur.ua.EventFilter>() { fail balaur.status.BAD_FILTER_NOT_ALLOWED }
     if !x.holds<balaur.ua.DataChangeFilter>() { fail balaur.status.BAD_MONITORED_ITEM_FILTER_UNSUPPORTED }
     let f: balaur.ua.DataChangeFilter = x.decode_as(limits_of(s)) catch { _ => fail balaur.status.BAD_MONITORED_ITEM_FILTER_INVALID }
     if target.attribute_id != balaur.ids.ATTRIBUTE_VALUE { fail balaur.status.BAD_FILTER_NOT_ALLOWED }
@@ -235,6 +245,13 @@ priv fn sampling_for(s: Server, k: u64, at: u64, target: balaur.ua.ReadValueId, 
 priv fn room_for(s: Server, asked: u32) -> u64 { std.num.min<u64>(std.num.max<u64>(asked.to_u64(), 1), s.config.max_queue.to_u64()) }
 
 priv fn ns_of(ms: f64) -> u64 { (ms * 1_000_000.0).to_u64() }
+
+/// How many events to keep (Part 4, 7.21): 0 is for whatever the server thinks is right, and 1 for the least.
+priv fn event_room(s: Server, asked: u32) -> u64 {
+    let most = s.config.max_queue.to_u64()
+    if asked == 0 { return most }
+    std.num.min<u64>(std.num.max<u64>(asked.to_u64(), LEAST_EVENTS), most)
+}
 
 /// Looks at one item. Everything that can be wrong with a value is its status. `all` counts the bytes of all subscriptions.
 priv fn look(mut s: Server, call: Call, k: u64, i: u64, mut all: u64) needs { Methods, Nodes } {
@@ -283,7 +300,7 @@ priv fn sample(mut s: Server, call: Call, k: u64, mut all: u64) needs { Methods,
     s.subscriptions[k].look_turn = 0
     for step in 0..n {
         let i = (start + step) % n
-        if s.subscriptions[k].items[i].mode == .Disabled { continue }
+        if s.subscriptions[k].items[i].mode == .Disabled || s.subscriptions[k].items[i].is_event { continue }
         let next = s.subscriptions[k].items[i].next
         if next <= now {
             if s.looked >= MAX_LOOKED { s.subscriptions[k].look_turn = i; return }
@@ -314,7 +331,10 @@ priv fn create_items(mut s: Server, call: Call, q: balaur.ua.CreateMonitoredItem
     }
     let looked: u64 = 0
     for x in q.items_to_create ?? [] {
-        results.push(create_item(mut s, call, k, x, q.timestamps_to_return, mut all, mut looked) catch { status => balaur.ua.MonitoredItemCreateResult { status_code: status } })
+        let found = balaur.ExtensionObject {}
+        let made = create_item(mut s, call, k, x, q.timestamps_to_return, mut all, mut looked, mut found) catch { status => balaur.ua.MonitoredItemCreateResult { status_code: status } }
+        made.filter_result = found
+        results.push(made)
     }
     answer(s, balaur.ua.CreateMonitoredItemsResponse { response_header: good(call), results: .Some(results) })?
 }
@@ -325,12 +345,14 @@ priv fn all_items(s: Server) -> u64 {
     n
 }
 
-priv fn create_item(mut s: Server, call: Call, k: u64, x: balaur.ua.MonitoredItemCreateRequest, times: balaur.ua.TimestampsToReturn, mut all: u64, mut looked: u64) -> balaur.ua.MonitoredItemCreateResult
+priv fn create_item(mut s: Server, call: Call, k: u64, x: balaur.ua.MonitoredItemCreateRequest, times: balaur.ua.TimestampsToReturn, mut all: u64, mut looked: u64,
+    mut found: balaur.ExtensionObject) -> balaur.ua.MonitoredItemCreateResult
     needs { Methods, Nodes } fails { balaur.StatusCode } {
     if x.monitoring_mode is .Other(_) { fail balaur.status.BAD_MONITORING_MODE_INVALID }
     let target = x.item_to_monitor
     let p = x.requested_parameters
     let at = place(s.space, target.node_id) ?? { fail balaur.status.BAD_NODE_ID_UNKNOWN }
+    if target.attribute_id == balaur.ids.ATTRIBUTE_EVENT_NOTIFIER { return create_event_item(mut s, k, at, x, times, mut all, mut found)? }
     let filter = filter_of(s, at, target, p.filter)?
     // Enough is enough: then the first look finds out.
     if looked < MAX_LOOKED && (try attribute(s, call, s.subscriptions[k].who, target, mut looked)) is .Err(e) {
@@ -353,6 +375,40 @@ priv fn create_item(mut s: Server, call: Call, k: u64, x: balaur.ua.MonitoredIte
     balaur.ua.MonitoredItemCreateResult { monitored_item_id: id, revised_sampling_interval: sampling_ms, revised_queue_size: room.to_u32() }
 }
 
+/// Checks a filter for events and, if something is wrong with it, says what.
+priv fn checked_wishes(mut s: Server, x: balaur.ExtensionObject, mut found: balaur.ExtensionObject) -> Wishes fails { balaur.StatusCode } {
+    let result = balaur.ua.EventFilterResult {}
+    let wishes = try wishes_of(mut s, x, mut result)
+    let wrong = (result.select_clause_results ?? []).any({ c => c.is_bad() }) || (result.where_clause_result.element_results ?? []).any({ r => r.status_code.is_bad() })
+    if wrong { found = balaur.ExtensionObject.from(result, limits_of(s)) catch { _ => fail balaur.status.BAD_MONITORED_ITEM_FILTER_INVALID } }
+    match wishes {
+        .Ok(w) => w.clone()
+        .Err(status) => fail status
+    }
+}
+
+priv fn create_event_item(mut s: Server, k: u64, at: u64, x: balaur.ua.MonitoredItemCreateRequest, times: balaur.ua.TimestampsToReturn, mut all: u64, mut found: balaur.ExtensionObject)
+    -> balaur.ua.MonitoredItemCreateResult fails { balaur.StatusCode } {
+    let .Object { event_notifier } = s.space.nodes[at].kind else { fail balaur.status.BAD_ATTRIBUTE_ID_INVALID }
+    if event_notifier & EVENTS == 0 { fail balaur.status.BAD_NOT_SUPPORTED }
+    let events: u64 = 0
+    for c in s.subscriptions { for y in c.items { if y.is_event { events += 1 } } }
+    // Each one is asked about each event.
+    if s.subscriptions[k].items.len() >= s.config.max_items.to_u64() || s.subscriptions[k].last_item == std.u32.MAX || all >= s.config.max_all_items.to_u64()
+        || events >= s.config.max_event_items.to_u64() { fail balaur.status.BAD_TOO_MANY_MONITORED_ITEMS }
+    let p = x.requested_parameters
+    let wishes = checked_wishes(mut s, p.filter, mut found)?
+    let room = event_room(s, p.queue_size)
+    let id = s.subscriptions[k].last_item + 1
+    s.subscriptions[k].last_item = id
+    all += 1
+    s.subscriptions[k].items.push(Item {
+        id, handle: p.client_handle, target: x.item_to_monitor.clone(), mode: x.monitoring_mode, times, sampling_ms: 0.0, filter: balaur.ua.DataChangeFilter {}, room,
+        discard_oldest: p.discard_oldest, next: std.u64.MAX, queue: std.VecDeque.new(), last: .None, is_event: true, at, wishes,
+    })
+    balaur.ua.MonitoredItemCreateResult { monitored_item_id: id, revised_queue_size: room.to_u32() }
+}
+
 /// The ids go up, as new ones come at the end.
 priv fn item_at(c: Watch, id: u32) -> Option<u64> {
     let low: u64 = 0
@@ -371,15 +427,31 @@ priv fn modify_items(mut s: Server, call: Call, q: balaur.ua.ModifyMonitoredItem
     if q.timestamps_to_return is .Other(_) | .Invalid { fail balaur.status.BAD_TIMESTAMPS_TO_RETURN_INVALID }
     let results: Vec<balaur.ua.MonitoredItemModifyResult> = []
     for x in q.items_to_modify ?? [] {
-        results.push(modify_item(mut s, call, k, x, q.timestamps_to_return) catch { status => balaur.ua.MonitoredItemModifyResult { status_code: status } })
+        let found = balaur.ExtensionObject {}
+        let done = modify_item(mut s, call, k, x, q.timestamps_to_return, mut found) catch { status => balaur.ua.MonitoredItemModifyResult { status_code: status } }
+        done.filter_result = found
+        results.push(done)
     }
     answer(s, balaur.ua.ModifyMonitoredItemsResponse { response_header: good(call), results: .Some(results) })?
 }
 
-priv fn modify_item(mut s: Server, call: Call, k: u64, x: balaur.ua.MonitoredItemModifyRequest, times: balaur.ua.TimestampsToReturn) -> balaur.ua.MonitoredItemModifyResult
+priv fn modify_item(mut s: Server, call: Call, k: u64, x: balaur.ua.MonitoredItemModifyRequest, times: balaur.ua.TimestampsToReturn,
+    mut found: balaur.ExtensionObject) -> balaur.ua.MonitoredItemModifyResult
     fails { balaur.StatusCode } {
     let i = item_at(s.subscriptions[k], x.monitored_item_id) ?? { fail balaur.status.BAD_MONITORED_ITEM_ID_INVALID }
     let p = x.requested_parameters
+    if s.subscriptions[k].items[i].is_event {
+        let wishes = checked_wishes(mut s, p.filter, mut found)?
+        let room = event_room(s, p.queue_size)
+        // What is in the queue already stays as it is.
+        s.subscriptions[k].items[i].wishes = wishes
+        s.subscriptions[k].items[i].handle = p.client_handle
+        s.subscriptions[k].items[i].times = times
+        s.subscriptions[k].items[i].room = room
+        s.subscriptions[k].items[i].discard_oldest = p.discard_oldest
+        drop_events(mut s, call.now, k, i, room)
+        return balaur.ua.MonitoredItemModifyResult { revised_queue_size: room.to_u32() }
+    }
     let target = s.subscriptions[k].items[i].target.clone()
     let at = place(s.space, target.node_id) ?? { fail balaur.status.BAD_NODE_ID_UNKNOWN }
     let filter = filter_of(s, at, target, p.filter)?
@@ -409,6 +481,7 @@ priv fn change_item(mut x: Item, filter: balaur.ua.DataChangeFilter, room: u64, 
 
 /// Forgets all values of an item.
 priv fn empty_item(mut s: Server, k: u64, i: u64) {
+    forget_events(mut s, k, i)
     let (held, kept) = (s.subscriptions[k].held, s.subscriptions[k].kept)
     let n = s.subscriptions[k].items[i].queue.len()
     make_room(mut s.subscriptions[k].items[i], mut held, n)
@@ -431,7 +504,7 @@ priv fn set_monitoring(mut s: Server, call: Call, q: balaur.ua.SetMonitoringMode
             empty_item(mut s, k, i)
         }
         // Part 4, 5.13.1.3: the first look comes at once.
-        if mode != .Disabled && before == .Disabled { s.subscriptions[k].items[i].next = call.now.ns }
+        if mode != .Disabled && before == .Disabled && !s.subscriptions[k].items[i].is_event { s.subscriptions[k].items[i].next = call.now.ns }
         results.push(balaur.StatusCode {})
     }
     s.subscriptions[k].next_look = 0

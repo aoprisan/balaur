@@ -83,6 +83,9 @@ priv service Peephole {
     /// Lets time pass for the server, while nobody reads.
     fn pass(ms: u64)
     fn subscriptions() -> u64
+    fn report(event: Event) fails { EventError }
+    fn set_alarm(condition: balaur.NodeId, change: AlarmChange) fails { EventError }
+    fn alarm(condition: balaur.NodeId) -> Option<AlarmStatus>
 }
 
 priv fn t_hosted(server: Server) -> std.sync.Shared<std.sync.Mutex<Hosted>> { std.sync.Shared.new_mutex(Hosted { server: server.clone() }) }
@@ -102,6 +105,15 @@ priv layer ServerLink(move server: Server): balaur.Link, Peephole
         }
     }
 
+    fn report(event: Event) fails { EventError } {
+        let now = moment()
+        state.with_mutex { mut h => h.server.report(now, event)? }
+    }
+    fn set_alarm(condition: balaur.NodeId, change: AlarmChange) fails { EventError } {
+        let now = moment()
+        state.with_mutex { mut h => h.server.set_alarm(now, condition, change)? }
+    }
+    fn alarm(condition: balaur.NodeId) -> Option<AlarmStatus> { state.with_mutex { mut h => h.server.alarm(condition) } }
     fn subscriptions() -> u64 { state.with_mutex { mut h => h.server.subscriptions.len() } }
     fn pass(ms: u64) {
         for _ in 0..ms / 10 {

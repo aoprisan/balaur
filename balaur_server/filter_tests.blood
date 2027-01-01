@@ -1,0 +1,176 @@
+/// The parts of filters for events, one by one.
+namespace balaur_server
+
+priv fn f_like(text: str, pattern: str) -> Option<bool> { let steps = MAX_TEST_STEPS; is_like(text, pattern, mut steps) }
+
+test "Like as in Part 4, Table 120" {
+    for (text, pattern, wanted) in [
+        ("main", "main%", true), ("mainframe", "main%", true), ("the main", "main%", false), ("the main", "%main", true), ("Ken", "%en%", true),
+        ("bowl", "b_wl", true), ("bwl", "b_wl", false), ("100%", "100\\%", true), ("1000", "100\\%", false), ("abc15", "abc[13-68]%", true), ("abc2", "abc[13-68]", false),
+        ("abc5", "abc[13-68]", true), ("ABCx", "ABC[^13-5]", true), ("ABC4", "ABC[^13-5]", false), ("", "", true), ("", "%", true), ("a", "", false), ("a_b", "a\\_b", true),
+        ("axb", "a\\_b", false), ("Ab", "ab", false), ("größe", "gr_ße", true), ("größe", "gr[a-zö]ße", true), ("aXbXc", "%X%X_", true), ("aXbX", "%X%X_", false),
+        ("a-b", "a[x-]b", true), ("mississippi", "%iss%ip%", true), ("mississippi", "%iss%ix%", false),
+    ] { assert f_like(text, pattern) == .Some(wanted) }
+    // These mean nothing.
+    for pattern in ["a[bc", "a\\", "[", "[^"] { assert f_like("abc", pattern) is .None }
+}
+
+test "a pattern can't keep the server busy" {
+    let text = "a".repeat(8000)
+    let pattern = "${"%a".repeat(3000)}b"
+    let steps = MAX_TEST_STEPS
+    assert is_like(text, pattern, mut steps) is .None
+    // Nothing is left for what comes after it.
+    assert steps < 10 && is_like(text, "a%", mut steps) is .None
+}
+
+test "numbers compare as numbers, whatever their types are" {
+    let less: balaur.Variant = .Int32(-5)
+    for v in [balaur.Variant.Byte(0), .UInt64(std.u64.MAX), .Double(-4.5), .Float(1.0), .Int64(std.i64.MAX), .Text(.Some("3")), .Boolean(false)] {
+        assert order_of(less, v) == .Some(.Less) && order_of(v, less) == .Some(.Greater) && !is_equal(v, less)
+    }
+    assert order_of(.Int64(std.i64.MIN), .Int64(std.i64.MIN + 1)) == .Some(.Less) && order_of(.Int64(std.i64.MAX), .UInt64(std.u64.MAX)) == .Some(.Less)
+    assert is_equal(.Int64(std.i64.MIN), .Int64(std.i64.MIN)) && is_equal(.UInt16(500), .Double(500.0)) && is_equal(.Text(.Some("500")), .UInt16(500))
+    // These have no order, and text isn't one either.
+    assert order_of(.Double(0.0 / 0.0), .Int32(1)) is .None && order_of(.Text(.Some("1")), .Text(.Some("2"))) is .None && order_of(.Text(.Some("x")), .Int32(1)) is .None
+    assert order_of(.DateTime(balaur.DateTime.from_ticks(1)), .DateTime(balaur.DateTime.from_ticks(2))) == .Some(.Less)
+}
+
+test "what is equal" {
+    assert is_equal(.Text(.None), .Text(.Some(""))) && is_equal(.ByteString(.None), .ByteString(.Some([]))) && !is_equal(.Text(.Some("a")), .Text(.Some("A")))
+    assert is_equal(.Text(.Some("a")), .LocalizedText(balaur.LocalizedText { locale: .Some("en"), text: .Some("a") }))
+    assert is_equal(.NodeId(ns0(85)), .ExpandedNodeId(expanded(ns0(85)))) && is_equal(.Text(.Some("i=85")), .NodeId(ns0(85))) && !is_equal(.NodeId(ns0(85)), .NodeId(ns0(86)))
+    assert is_equal(.Boolean(true), .Text(.Some("TRUE"))) && !is_equal(.Boolean(true), .Text(.Some("false"))) && !is_equal(.Boolean(false), .Text(.Some("")))
+    assert !is_equal(.ByteString(.Some([1])), .Int32(1))
+}
+
+test "paths have one key each" {
+    let a = key_of([balaur.QualifiedName.new(0, "a/0:1:b")])
+    let b = key_of([balaur.QualifiedName.new(0, "a"), balaur.QualifiedName.new(0, "b")])
+    assert a is .Some(x) && b is .Some(y) && x != y && y == key0("a/b")
+    assert key_of([balaur.QualifiedName {}]) is .None && key_of([balaur.QualifiedName.new(0, "")]) is .None && key0("Time") == TIME
+}
+
+// ---- whole filters
+
+priv fn f_field(path: str, kind: u32 = 2041, attribute: u32 = 13, range: str = "") -> balaur.ua.SimpleAttributeOperand {
+    let f = balaur.event_field(path) ?? { balaur.ua.SimpleAttributeOperand {} }
+    f.type_definition_id = ns0(kind)
+    f.attribute_id = attribute
+    if !range.is_empty() { f.index_range = .Some(range.clone()) }
+    f
+}
+
+priv fn f_pack<T: balaur.Codec + balaur.Structure>(x: T) -> balaur.ExtensionObject { balaur.ExtensionObject.from(x, balaur.Limits {}) ?? { balaur.ExtensionObject {} } }
+
+priv fn f_literal(v: balaur.Variant) -> balaur.ExtensionObject { f_pack(balaur.ua.LiteralOperand { value: v.clone() }) }
+
+priv fn f_element(index: u32) -> balaur.ExtensionObject { f_pack(balaur.ua.ElementOperand { index }) }
+
+priv fn f_where(all: Vec<(balaur.ua.FilterOperator, Vec<balaur.ExtensionObject>)>) -> balaur.ua.ContentFilter {
+    let out: Vec<balaur.ua.ContentFilterElement> = []
+    for (o, operands) in all { out.push(balaur.ua.ContentFilterElement { filter_operator: o, filter_operands: .Some(operands.clone()) }) }
+    balaur.ua.ContentFilter { elements: .Some(out) }
+}
+
+test "each field of a filter gets its status" {
+    provide { t_random(), balaur.UaCrypto.Unsupported } {
+        let s = t_server(t_config())?
+        let limit = f_field("HighLimit", 2955)
+        let bad = balaur.status.BAD_ATTRIBUTE_ID_INVALID
+        let asked: Vec<(balaur.ua.SimpleAttributeOperand, balaur.StatusCode)> = [
+            (f_field("Severity"), balaur.StatusCode {}), (limit, balaur.StatusCode {}), (f_field("AckedState/Id"), balaur.StatusCode {}),
+            // Events of a subtype can have it.
+            (f_field("HighLimit", 2915), balaur.StatusCode {}), (f_field("Message", 2915), balaur.StatusCode {}), (f_field("EventId", 2041, 13, "0:3"), balaur.StatusCode {}),
+            (f_field("HighLimit", 2130), balaur.status.BAD_NODE_ID_UNKNOWN), (f_field("Nothing"), balaur.status.BAD_NODE_ID_UNKNOWN), (f_field("a/b/c/d/e/f/g/h"), balaur.status.BAD_NODE_ID_UNKNOWN),
+            (f_field("Severity", 58), balaur.status.BAD_TYPE_DEFINITION_INVALID), (f_field("Severity", 99_999), balaur.status.BAD_TYPE_DEFINITION_INVALID),
+            (f_field("Severity", 2041, 4), bad), (balaur.ua.SimpleAttributeOperand { type_definition_id: ns0(2041), attribute_id: 13 }, bad),
+            (f_field("Message", 2041, 13, "5:1"), balaur.status.BAD_INDEX_RANGE_INVALID), (f_field("Severity", 2041, 13, "0"), balaur.status.BAD_TYPE_MISMATCH),
+            (balaur.ua.SimpleAttributeOperand { type_definition_id: ns0(2041), attribute_id: 13, browse_path: .Some([balaur.QualifiedName {}]) }, balaur.status.BAD_BROWSE_NAME_INVALID),
+            (balaur.ua.SimpleAttributeOperand { type_definition_id: ns0(2782), attribute_id: 1 }, balaur.StatusCode {}),
+        ]
+        let fields: Vec<balaur.ua.SimpleAttributeOperand> = []
+        let wanted: Vec<balaur.StatusCode> = []
+        for (f, status) in asked { fields.push(f.clone()); wanted.push(status) }
+        let result = balaur.ua.EventFilterResult {}
+        let w = wishes_of(mut s, f_pack(balaur.ua.EventFilter { select_clauses: .Some(fields) }), mut result)?
+        assert w.clauses.len() == wanted.len() && result.select_clause_results == .Some(wanted)
+        // With none that works there's nothing to say, and then it isn't a filter.
+        for f in [balaur.ua.EventFilter {}, balaur.ua.EventFilter { select_clauses: .Some([f_field("Nothing")]) }] {
+            assert (try wishes_of(mut s, f_pack(f), mut result)) is .Err(e) && e == balaur.status.BAD_MONITORED_ITEM_FILTER_INVALID
+        }
+        let many = balaur.ua.EventFilter { select_clauses: .Some(Vec.filled(201, f_field("Severity"))) }
+        assert (try wishes_of(mut s, f_pack(many), mut result)) is .Err(e) && e == balaur.status.BAD_MONITORED_ITEM_FILTER_UNSUPPORTED
+    }
+}
+
+priv fn f_wishes(mut s: Server, w: balaur.ua.ContentFilter, mut result: balaur.ua.EventFilterResult) -> Wishes fails { balaur.StatusCode } {
+    wishes_of(mut s, f_pack(balaur.ua.EventFilter { select_clauses: .Some([f_field("Severity")]), where_clause: w.clone() }), mut result)?
+}
+
+test "where clauses that can't work are refused, and say why" {
+    provide { t_random(), balaur.UaCrypto.Unsupported } {
+        let s = t_server(t_config())?
+        let (one, severity) = (f_literal(.Int32(1)), f_pack(f_field("Severity")))
+        let count = balaur.status.BAD_FILTER_OPERAND_COUNT_MISMATCH
+        let wrong: Vec<(balaur.ua.ContentFilter, balaur.StatusCode)> = [
+            (f_where([(.Equals, [one.clone()])]), count), (f_where([(.Equals, [one.clone(), one.clone(), one.clone()])]), count), (f_where([(.Not, [])]), count),
+            (f_where([(.InList, [one.clone()])]), count), (f_where([(.Between, [one.clone(), one.clone()])]), count),
+            (f_where([(.InView, [one.clone()])]), balaur.status.BAD_FILTER_OPERATOR_UNSUPPORTED), (f_where([(.RelatedTo, [one.clone()])]), balaur.status.BAD_FILTER_OPERATOR_UNSUPPORTED),
+            (f_where([(.Other(77), [one.clone()])]), balaur.status.BAD_FILTER_OPERATOR_INVALID),
+            // To itself, and past the end.
+            (f_where([(.Not, [f_element(0)])]), balaur.status.BAD_FILTER_ELEMENT_INVALID), (f_where([(.Not, [f_element(1)])]), balaur.status.BAD_FILTER_ELEMENT_INVALID),
+            (f_where([(.Not, [balaur.ExtensionObject {}])]), balaur.status.BAD_FILTER_OPERAND_INVALID),
+            (f_where([(.Not, [f_pack(balaur.ua.EventFilter {})])]), balaur.status.BAD_FILTER_OPERAND_INVALID),
+        ]
+        for (w, status) in wrong {
+            let result = balaur.ua.EventFilterResult {}
+            assert (try f_wishes(mut s, w, mut result)) is .Err(e) && e == balaur.status.BAD_MONITORED_ITEM_FILTER_INVALID
+            let found = result.where_clause_result.element_results ?? []
+            assert found.len() == 1 && found[0].status_code == status
+        }
+        // What the server doesn't know counts as null, but the client gets to know it.
+        let result = balaur.ua.EventFilterResult {}
+        let w = f_wishes(mut s, f_where([(.Or, [f_element(1), f_element(2)]), (.OfType, [f_literal(.NodeId(ns0(99_999)))]), (.Equals, [severity, f_pack(f_field("Nothing"))])]), mut result)?
+        assert w.tests.len() == 3
+        let found = result.where_clause_result.element_results ?? []
+        assert found[0].status_code.is_good() && found[1].status_code == balaur.status.BAD_NODE_ID_UNKNOWN && found[2].status_code == balaur.status.BAD_NODE_ID_UNKNOWN
+        assert found[2].operand_status_codes == .Some([balaur.StatusCode {}, balaur.status.BAD_NODE_ID_UNKNOWN])
+    }
+}
+
+priv fn f_number(n: u16) -> balaur.ExtensionObject { f_literal(.UInt16(n)) }
+
+test "three values of truth" {
+    provide { t_random(), balaur.UaCrypto.Unsupported } {
+        let s = t_server(t_config())?
+        let now = balaur.Now { ns: 1, wall: balaur.DateTime.from_ticks(5) }
+        let h = new_event(mut s, now, t_at(s.space, 2131), t_id("Mixer"), .None, "Mixer", "Too hot", 700)
+        let (yes, no, null) = (f_literal(.Boolean(true)), f_literal(.Boolean(false)), f_literal(.Empty))
+        let severity = f_pack(f_field("Severity"))
+        let message = f_pack(f_field("Message"))
+        let acked = f_pack(f_field("AckedState/Id"))
+        let cases: Vec<(balaur.ua.ContentFilter, bool)> = [
+            (f_where([(.And, [yes.clone(), yes.clone()])]), true), (f_where([(.And, [yes.clone(), null.clone()])]), false), (f_where([(.Or, [null.clone(), yes.clone()])]), true),
+            (f_where([(.Or, [null.clone(), no.clone()])]), false), (f_where([(.Not, [no.clone()])]), true), (f_where([(.Not, [null.clone()])]), false),
+            // Not of neither is neither; not of `false and neither` is true.
+            (f_where([(.Not, [f_element(1)]), (.And, [null.clone(), no.clone()])]), true), (f_where([(.Not, [f_element(1)]), (.And, [null.clone(), yes.clone()])]), false),
+            (f_where([(.IsNull, [acked.clone()])]), true), (f_where([(.IsNull, [severity.clone()])]), false), (f_where([(.Equals, [acked.clone(), no.clone()])]), false),
+            (f_where([(.GreaterThanOrEqual, [severity.clone(), f_number(700)])]), true), (f_where([(.GreaterThan, [severity.clone(), f_number(700)])]), false),
+            (f_where([(.LessThan, [severity.clone(), f_number(701)])]), true), (f_where([(.LessThanOrEqual, [severity.clone(), f_number(699)])]), false),
+            (f_where([(.Between, [severity.clone(), f_number(1), f_number(700)])]), true), (f_where([(.Between, [severity.clone(), f_number(701), null.clone()])]), false),
+            (f_where([(.InList, [severity.clone(), f_number(1), null.clone(), f_number(700)])]), true), (f_where([(.InList, [severity.clone(), f_number(1)])]), false),
+            (f_where([(.Like, [message.clone(), f_literal(.Text(.Some("%hot")))])]), true), (f_where([(.Like, [severity.clone(), f_literal(.Text(.Some("%")))])]), false),
+            (f_where([(.OfType, [f_literal(.NodeId(ns0(2130)))])]), true), (f_where([(.OfType, [f_literal(.NodeId(ns0(2782)))])]), false),
+            (f_where([(.Equals, [f_pack(f_field("SourceNode")), f_literal(.NodeId(t_id("Mixer")))])]), true),
+            (f_where([(.Equals, [f_pack(f_field("Message", 2041, 13, "0:2")), f_literal(.Text(.Some("Too")))])]), false),
+            (f_where([(.Equals, [f_pack(f_field("SourceName", 2041, 13, "0:2")), f_literal(.Text(.Some("Mix")))])]), true),
+        ]
+        for (w, wanted) in cases {
+            let result = balaur.ua.EventFilterResult {}
+            let wishes = f_wishes(mut s, w, mut result)?
+            assert passes(s, h, wishes.tests) == wanted
+        }
+        assert passes(s, h, [])
+    }
+}

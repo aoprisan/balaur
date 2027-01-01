@@ -88,7 +88,7 @@ async def main(url):
 
         assert await call("add", 40, 2) == [42]
         add = client.get_node(nid("add"))
-        assert await add.read_node_class() == ua.NodeClass.Method and {(await m.read_browse_name()).Name for m in await numbers.get_methods()} == {"add", "divide", "locked"}
+        assert await add.read_node_class() == ua.NodeClass.Method and {(await m.read_browse_name()).Name for m in await numbers.get_methods()} == {"add", "divide", "locked", "raise", "alarm"}
         inputs = await (await add.get_child_from_string("/0:InputArguments")).read_value()
         assert [(a.Name, a.DataType, a.ValueRank) for a in inputs] == [(n, ua.NodeId(ua.ObjectIds.Int32), -1) for n in "ab"], inputs
         await refused(ua.uaerrors.BadArgumentsMissing, call("add"))

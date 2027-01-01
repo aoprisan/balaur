@@ -21,6 +21,8 @@ pub struct NodeDef {
     pub inverted: Vec<(u32, u32)> = []
     /// The texts of an array of LocalizedText, if that's the value.
     pub texts: Vec<str> = []
+    /// Name and data type of each argument, if the value describes a method's.
+    pub arguments: Vec<(str, u32)> = []
 }
 
 pub struct NodeSet {
@@ -98,7 +100,7 @@ pub fn parse_nodeset(src: [u8]) -> NodeSet fails { Fault } {
                 inside = what.clone()
             } else if what == "Value" {
                 in_value = tag.kind is .StartTag
-            } else if (what == "DisplayName" || what == "InverseName") && !in_value || in_value && what == "Text" {
+            } else if (what == "DisplayName" || what == "InverseName") && !in_value || in_value && (what == "Text" || what == "Name" || what == "Identifier") {
                 inside = what.clone()
             }
             text = ""
@@ -118,6 +120,9 @@ pub fn parse_nodeset(src: [u8]) -> NodeSet fails { Fault } {
                         "DisplayName" => if m.display.is_empty() { m.display = text.clone() }
                         "InverseName" => if m.inverse.is_empty() { m.inverse = text.clone() }
                         "Text" => m.texts.push(text.clone())
+                        "Name" => m.arguments.push((text.clone(), 0))
+                        // The one before the name is that of the structure.
+                        "Identifier" => if m.arguments.len() > 0 && m.arguments[m.arguments.len() - 1].1 == 0 { m.arguments[m.arguments.len() - 1].1 = numeric(text, aliases)? }
                         _ => {}
                     }
                     node = .Some(m)
@@ -176,6 +181,12 @@ priv fn take_parts(mut p: Pick, id: u32, live: bool, without: [str]) fails { Fau
     }
 }
 
+/// A method, and what describes its arguments.
+priv fn take_method(mut p: Pick, id: u32) fails { Fault } {
+    take(mut p, id)?
+    for (kind, to) in links(p.out_of, id) { if kind == HAS_PROPERTY { take_parts(mut p, to, true, [])? } }
+}
+
 /// A type and all its subtypes.
 priv fn take_subtypes(mut p: Pick, id: u32, parts: bool) fails { Fault } {
     if parts { take_parts(mut p, id, false, [])? } else { take(mut p, id)? }
@@ -202,7 +213,7 @@ priv const SERVER_PARTS: [str; 9] = [
 ]
 
 /// Optional ones for what it doesn't do.
-priv const SERVER_WITHOUT: [str; 13] = [
+priv const SERVER_WITHOUT: [str; 11] = [
     "RoleSet"
     "HistoryServerCapabilities"
     "ConformanceUnits"
@@ -214,8 +225,30 @@ priv const SERVER_WITHOUT: [str; 13] = [
     "MaxNodesPerHistoryUpdateData"
     "MaxNodesPerHistoryUpdateEvents"
     "MaxNodesPerNodeManagement"
-    "MaxSelectClauseParameters"
-    "MaxWhereClauseParameters"
+]
+
+/// Types of events, with what they declare, besides the alarms.
+priv const EVENT_TYPES: [str; 9] = [
+    "BaseEventType"
+    "SystemEventType"
+    "DeviceFailureEventType"
+    "EventQueueOverflowEventType"
+    "RefreshStartEventType"
+    "RefreshEndEventType"
+    "RefreshRequiredEventType"
+    "ConditionType"
+    "AcknowledgeableConditionType"
+]
+
+/// What clients can do with conditions.
+priv const CONDITION_METHODS: [str; 7] = [
+    "ConditionType_ConditionRefresh"
+    "ConditionType_ConditionRefresh2"
+    "ConditionType_Enable"
+    "ConditionType_Disable"
+    "ConditionType_AddComment"
+    "AcknowledgeableConditionType_Acknowledge"
+    "AcknowledgeableConditionType_Confirm"
 ]
 
 priv fn choose(move set: NodeSet, ids: Map<str, u32>) -> Pick fails { Fault } {
@@ -242,7 +275,11 @@ priv fn choose(move set: NodeSet, ids: Map<str, u32>) -> Pick fails { Fault } {
         }
     }
     take_subtypes(mut p, named(p, "DataItemType", ids)?, true)?
-    take_parts(mut p, named(p, "BaseEventType", ids)?, false, [])?
+    // Without the property, the server doesn't do what it's about.
+    for name in EVENT_TYPES { take_parts(mut p, named(p, name, ids)?, false, ["SupportsFilteredRetain"])? }
+    take_subtypes(mut p, named(p, "AlarmConditionType", ids)?, true)?
+    take_subtypes(mut p, named(p, "BaseConditionClassType", ids)?, false)?
+    for name in CONDITION_METHODS { take_method(mut p, named(p, name, ids)?)? }
     take(mut p, named(p, "Server", ids)?)?
     for name in SERVER_PARTS { take_parts(mut p, named(p, name, ids)?, true, SERVER_WITHOUT)? }
     // Mandatory, and here they are empty.
@@ -272,6 +309,7 @@ pub fn emit_ns0(move set: NodeSet, ids: Map<str, u32>) -> str fails { Fault } {
         let (class, attributes): (str, str) = match n.class {
             "Object" => ("o", "${n.notifier}")
             "Variable" => ("v", "$data_type,${n.rank},${bit(p.live.contains(n.id))},${n.dimensions.replace(",", "x")}")
+            "Method" => ("m", "")
             "ObjectType" => ("O", bit(n.is_abstract))
             "VariableType" => ("V", "$data_type,${n.rank},${bit(n.is_abstract)},${n.dimensions.replace(",", "x")}")
             "DataType" => ("D", bit(n.is_abstract))
@@ -283,6 +321,10 @@ pub fn emit_ns0(move set: NodeSet, ids: Map<str, u32>) -> str fails { Fault } {
         let texts: Vec<str> = []
         if n.class == "ReferenceType" { texts.push(plain(n.inverse)?) }
         if n.name == "EnumStrings" { for t in n.texts { texts.push(plain(t)?) } }
+        if n.arguments.len() > 0 {
+            if n.texts.len() != n.arguments.len() { fail Fault { msg: "the arguments of i=${n.id} aren't all described" } }
+            for i in 0..n.arguments.len() { texts.push("${plain(n.arguments[i].0)?}=${n.arguments[i].1}=${plain(n.texts[i])?}") }
+        }
         let display = if n.display == n.name { "" } else { plain(n.display)? }
         out.push("\n$class|${n.id}|${plain(n.name)?}|$display|$attributes|${std.text.join(refs, " ")}|${std.text.join(texts, ";")}")
     }

@@ -9,7 +9,8 @@ priv const URI: str = "urn:localhost:balaur:interop:server"
 priv struct Broken { priv why: str }
 
 /// Objects/Numbers with Level (Int32), Series (Int32[1000]), Speed (Double), Matrix (Int32[2,3]), Name (String, read-only), and Many with 3000 variables.
-/// Its methods are add, divide, and locked, which nobody can call. In the namespace of the server itself, as the other servers here have it.
+/// Its methods are add, divide, and locked, which nobody can call, and as on the other servers raise(UInt16), which makes an event with that severity and
+/// `1:Value`, and alarm(Boolean), which says whether the alarm Stuck is active. In the namespace of the server itself, as the other servers here have it.
 priv fn space() -> balaur_server.AddressSpace needs { balaur_server.Values } fails { balaur_server.SpaceError, balaur.EncodeError } {
     let s = balaur_server.AddressSpace.new(URI)
     let id = balaur.NodeId.text(1, "numbers")
@@ -38,6 +39,12 @@ priv fn space() -> balaur_server.AddressSpace needs { balaur_server.Values } fai
         outputs: [balaur_server.Parameter { name: "quotient", data_type: double }],
     })?
     s.method(numbers, balaur.NodeId.text(1, "locked"), "locked", balaur_server.MethodInfo { executable: false })?
+    s.method(numbers, balaur.NodeId.text(1, "raise"), "raise", balaur_server.MethodInfo { inputs: [balaur_server.Parameter { name: "severity", data_type: balaur.NodeId.numeric(0, 5) }] })?
+    s.method(numbers, balaur.NodeId.text(1, "alarm"), "alarm", balaur_server.MethodInfo { inputs: [balaur_server.Parameter { name: "active", data_type: balaur.NodeId.numeric(0, 1) }] })?
+    s.event_source(balaur.NodeId.numeric(0, balaur.ids.SERVER), id)?
+    s.event_type(balaur.NodeId.numeric(0, balaur.ids.BASE_EVENT_TYPE), balaur.NodeId.text(1, "NumberEventType"), "NumberEventType", [
+        balaur_server.Parameter { name: "Value", data_type: balaur.NodeId.numeric(0, 5) },
+    ])?
     let many = s.folder(numbers, balaur.NodeId.text(1, "many"), "Many")?
     for i in 1..3001u32 {
         let node = balaur.NodeId.numeric(1, i)
@@ -47,7 +54,33 @@ priv fn space() -> balaur_server.AddressSpace needs { balaur_server.Values } fai
     s
 }
 
-priv fn run(port: u16, secured: bool) needs { balaur.UaCrypto, balaur.Trust, balaur_server.Methods, balaur_server.Nodes, balaur_server.Users, balaur_server.Values, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+/// What the methods want to have happened. They can't reach the server, as it's in the middle of something then.
+priv shareable service Pending {
+    fn add(x: balaur.Variant)
+    fn take() -> Vec<balaur.Variant>
+}
+
+priv fn none_pending() -> std.sync.Shared<std.sync.Mutex<Vec<balaur.Variant>>> { std.sync.Shared.new_mutex([]) }
+
+priv layer Queue(): Pending {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<balaur.Variant>>> = none_pending()
+    fn add(x: balaur.Variant) { all.with_mutex { mut v => v.push(x.clone()) } }
+    fn take() -> Vec<balaur.Variant> { all.with_mutex { mut v => std.mem.replace(mut v, []) } }
+}
+
+/// The number of a severity is an event, and a Boolean the alarm.
+priv fn happen(mut s: balaur_server.Server, x: balaur.Variant) needs { balaur_server.Nodes, std.sys.Clock } fails { balaur_server.EventError } {
+    let now = balaur_server.moment()
+    match x {
+        .UInt16(n) => s.report(now, balaur_server.Event {
+            event_type: balaur.NodeId.text(1, "NumberEventType"), source: balaur.NodeId.text(1, "numbers"), message: "Number $n", severity: n, fields: [("1:Value", x.clone())],
+        })?
+        .Boolean(b) => s.set_alarm(now, balaur.NodeId.text(1, "stuck"), balaur_server.AlarmChange { active: b, severity: 600, message: if b { "It's stuck" } else { "It moves" } })?
+        _ => {}
+    }
+}
+
+priv fn run(port: u16, secured: bool) needs { Pending, balaur.UaCrypto, balaur.Trust, balaur_server.Methods, balaur_server.Nodes, balaur_server.Users, balaur_server.Values, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
     let config = balaur_server.ServerConfig {
         application_uri: URI, product_uri: "urn:balaur", name: "balaur",
         urls: ["opc.tcp://127.0.0.1:$port", "opc.tcp://localhost:$port"], unsecured: true, anonymous: true,
@@ -63,15 +96,21 @@ priv fn run(port: u16, secured: bool) needs { balaur.UaCrypto, balaur.Trust, bal
     config.channel.min_lifetime_ms = 1000
     let nodes = space() catch { _ => fail Broken { why: "address space" } }
     let server = balaur_server.Server.new(balaur_server.moment(), config, nodes) catch { e => fail Broken { why: "configuration: $e" } }
+    server.add_alarm(balaur_server.moment(), balaur_server.AlarmInfo {
+        condition: balaur.NodeId.text(1, "stuck"), name: "Stuck", alarm_type: balaur.NodeId.numeric(0, 10_637), source: balaur.NodeId.text(1, "numbers"), needs_confirm: true,
+    }) catch { e => fail Broken { why: "alarm: $e" } }
     let host = balaur_server.Host.listen(std.sys.SocketAddr.localhost(port), balaur_server.HostConfig {}) catch {
         e => fail Broken { why: "port $port: ${e.kind.message()}" }
     }
     defer host.close(mut server)
     std.sys.Stdio.write_out("ready\n") ?? ()
-    while true { host.turn(mut server, 1_000_000_000) catch { e => fail Broken { why: "sockets: ${e.kind.message()}" } } }
+    while true {
+        host.turn(mut server, 1_000_000_000) catch { e => fail Broken { why: "sockets: ${e.kind.message()}" } }
+        for x in Pending.take() { happen(mut server, x) catch { e => fail Broken { why: "event: $e" } } }
+    }
 }
 
-priv layer Sums: balaur_server.Methods {
+priv layer Sums: balaur_server.Methods needs { Pending } {
     fn call(_caller: balaur_server.Caller, _object: balaur.NodeId, _method: balaur.NodeId, arguments: [balaur.Variant]) -> Vec<balaur.Variant>
         fails { balaur_server.MethodError } {
         if arguments.len() == 2 && arguments[0] is .Int32(a) && arguments[1] is .Int32(b) {
@@ -82,6 +121,11 @@ priv layer Sums: balaur_server.Methods {
         if arguments.len() == 2 && arguments[0] is .Double(a) && arguments[1] is .Double(b) {
             if b == 0.0 { fail .Arguments([balaur.StatusCode {}, balaur.status.BAD_OUT_OF_RANGE]) }
             return [.Double(a / b)]
+        }
+        if arguments.len() == 1 {
+            if arguments[0] is .UInt16(n) && (n == 0 || n > 1000) { fail .Arguments([balaur.status.BAD_OUT_OF_RANGE]) }
+            Pending.add(arguments[0])
+            return []
         }
         fail .Status(balaur.status.BAD_NOT_IMPLEMENTED)
     }
@@ -106,7 +150,7 @@ priv fn load(dir: str) -> balaur_awslc.Identity needs { std.sys.Fs, balaur_awslc
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, balaur_awslc.Sys, balaur_server.Nodes.Memory(), Sums } {
+    provide { std.sys.Host, balaur_awslc.Sys, balaur_server.Nodes.Memory(), Queue(), Sums } {
         let args = std.os.args()
         let port = if args.len() == 1 || args.len() == 2 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
         if port == 0 || port > 65_535 { std.sys.Stdio.eprintln("usage: server PORT [DIR]"); return 2 }

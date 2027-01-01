@@ -1,0 +1,521 @@
+/// Filters for events (Part 4, 7.7 and 7.22.3): which events a client wants, and which fields of them. A filter is checked and translated once, when the
+/// client sends it. Testing an event then takes a time that grows no faster than the filter does.
+namespace balaur_server
+
+/// One field that a filter names.
+priv struct Clause {
+    /// The path, as `key_of` writes it. Empty for the node of the condition itself.
+    priv key: str
+    /// Only events of this type have it.
+    priv of: u64
+    priv range: Option<balaur.NumericRange> = .None
+    /// There's something wrong with it, so that no event can have it.
+    priv dead: bool = false
+}
+
+priv enum Operand {
+    Element(u64)
+    Value(balaur.Variant)
+    Field(Clause)
+}
+
+priv struct Test {
+    priv operator: balaur.ua.FilterOperator
+    priv operands: Vec<Operand>
+}
+
+priv struct Wishes {
+    priv clauses: Vec<Clause> = []
+    priv tests: Vec<Test> = []
+}
+
+/// Where a type of events declares a field.
+@derive(Copy, Eq)
+priv struct Declared {
+    priv of: u64
+    priv node: u64
+}
+
+/// Most bytes of one filter. The server keeps it.
+priv const MAX_FILTER: u64 = 16_384
+/// Work for testing one event with one filter, mostly characters that are compared. Beyond that, no test has a result.
+priv const MAX_TEST_STEPS: u64 = 20_000
+/// More levels than any type of events has.
+priv const MAX_LEVELS: u64 = 6
+
+/// A path as one text that no other path has, whatever the names are.
+priv fn key_of(names: [balaur.QualifiedName]) -> Option<str> {
+    let out = ""
+    for n in names {
+        let name = n.name ?? { return .None }
+        if name.is_empty() { return .None }
+        out.push("${n.namespace_index}:${name.len()}:$name/")
+    }
+    .Some(out)
+}
+
+/// Looks up which types declare which fields, if there are new nodes.
+priv fn learn_fields(mut s: Server) {
+    if s.fields_at == s.space.len() { return }
+    let base = place(s.space, ns0(balaur.ids.BASE_EVENT_TYPE)) ?? { return }
+    let out: Map<str, Vec<Declared>> = Map.new()
+    let types: Vec<u64> = [base]
+    let subtype = place(s.space, ns0(balaur.ids.HAS_SUBTYPE)) ?? { return }
+    let next: u64 = 0
+    while next < types.len() {
+        let t = types[next]
+        next += 1
+        declare(s.space, mut out, t, t, "", 0)
+        for a in s.space.arrows[t] { if a.forward && a.kind == subtype && !types.contains(a.to) { types.push(a.to) } }
+    }
+    s.fields = out
+    s.fields_at = s.space.len()
+}
+
+priv fn declare(s: AddressSpace, mut out: Map<str, Vec<Declared>>, of: u64, node: u64, above: str, level: u64) {
+    if level == MAX_LEVELS { return }
+    for a in s.arrows[node] {
+        if !a.forward || !(s.nodes[a.to].kind is .Object { .. } | .Variable(_)) { continue }
+        if !is_a(s, a.kind, ns0(balaur.ids.HAS_COMPONENT)) && !is_a(s, a.kind, ns0(balaur.ids.HAS_PROPERTY)) { continue }
+        let key = "$above${key_of([s.nodes[a.to].browse_name.clone()]) ?? { continue }}"
+        let list = out.lookup(key) ?? []
+        list.push(Declared { of, node: a.to })
+        out.insert(key.clone(), list)
+        declare(s, mut out, of, a.to, key, level + 1)
+    }
+}
+
+/// The variable that declares a field for events of this type.
+priv fn declared_for(s: Server, kind: u64, key: str) -> Option<u64> {
+    for d in s.fields.lookup(key) ?? [] { if s.space.nodes[d.node].kind is .Variable(_) && is_a(s.space, kind, s.space.nodes[d.of].id) { return .Some(d.node) } }
+    .None
+}
+
+priv fn local(id: balaur.ExpandedNodeId) -> Option<balaur.NodeId> { if id.server_index == 0 && id.namespace_uri is .None { .Some(id.node.clone()) } else { .None } }
+
+priv fn clause_of(s: Server, q: balaur.ua.SimpleAttributeOperand) -> Clause fails { balaur.StatusCode } {
+    let base = ns0(balaur.ids.BASE_EVENT_TYPE)
+    let wanted = if is_null(q.type_definition_id) { base.clone() } else { q.type_definition_id.clone() }
+    let of = place(s.space, wanted) ?? { fail balaur.status.BAD_TYPE_DEFINITION_INVALID }
+    if !is_a(s.space, of, base) { fail balaur.status.BAD_TYPE_DEFINITION_INVALID }
+    let path = q.browse_path ?? []
+    if path.len() == 0 {
+        // Part 9, Table 10. Others have no node.
+        if q.attribute_id == balaur.ids.ATTRIBUTE_NODE_ID { return Clause { key: "", of } }
+        fail balaur.status.BAD_ATTRIBUTE_ID_INVALID
+    }
+    if path.len() > MAX_LEVELS { fail balaur.status.BAD_NODE_ID_UNKNOWN }
+    let key = key_of(path) ?? { fail balaur.status.BAD_BROWSE_NAME_INVALID }
+    // Part 4, 7.7.4.5: with the base type, the path counts alone. Otherwise events of a subtype may have it, too.
+    let fitting = (s.fields.lookup(key) ?? []).filter({ d => wanted == base || is_a(s.space, of, s.space.nodes[d.of].id) || is_a(s.space, d.of, wanted) })
+    if fitting.len() == 0 { fail balaur.status.BAD_NODE_ID_UNKNOWN }
+    if q.attribute_id != balaur.ids.ATTRIBUTE_VALUE { fail balaur.status.BAD_ATTRIBUTE_ID_INVALID }
+    let range: Option<balaur.NumericRange> = .None
+    if q.index_range is .Some(text) && !text.is_empty() { range = .Some(balaur.NumericRange.parse(text) catch { _ => fail balaur.status.BAD_INDEX_RANGE_INVALID }) }
+    let (variable, divisible) = (false, false)
+    for d in fitting {
+        if s.space.nodes[d.node].kind is .Variable(info) {
+            variable = true
+            let t = place(s.space, info.data_type) ?? { continue }
+            if info.value_rank != -1 || info.data_type == ns0(balaur.ids.BASE_DATA_TYPE) || is_a(s.space, t, ns0(TYPE_STRING)) || is_a(s.space, t, ns0(TYPE_BYTE_STRING)) { divisible = true }
+        }
+    }
+    if !variable { fail balaur.status.BAD_ATTRIBUTE_ID_INVALID }
+    if range is .Some(_) && !divisible { fail balaur.status.BAD_TYPE_MISMATCH }
+    Clause { key, of, range }
+}
+
+priv const TYPE_STRING: u32 = 12
+priv const TYPE_BYTE_STRING: u32 = 15
+
+/// Checks a filter. What is wrong with parts of it is in the result; it only fails if it can't work at all, and then the result says why.
+priv fn wishes_of(mut s: Server, x: balaur.ExtensionObject, mut result: balaur.ua.EventFilterResult) -> Wishes fails { balaur.StatusCode } {
+    if !x.holds<balaur.ua.EventFilter>() { fail if is_null(x.type_id) { balaur.status.BAD_MONITORED_ITEM_FILTER_INVALID } else { balaur.status.BAD_FILTER_NOT_ALLOWED } }
+    if x.body is .Binary(b) && b.len() > MAX_FILTER { fail balaur.status.BAD_MONITORED_ITEM_FILTER_UNSUPPORTED }
+    let limits = limits_of(s)
+    let f: balaur.ua.EventFilter = x.decode_as(limits) catch { _ => fail balaur.status.BAD_MONITORED_ITEM_FILTER_INVALID }
+    learn_fields(mut s)
+    let (fields, elements) = (f.select_clauses ?? [], f.where_clause.elements ?? [])
+    let most = s.config.max_filter_elements.to_u64()
+    if fields.len() > most || elements.len() > most { fail balaur.status.BAD_MONITORED_ITEM_FILTER_UNSUPPORTED }
+    let out = Wishes {}
+    let checked: Vec<balaur.StatusCode> = []
+    for q in fields {
+        match (try clause_of(s, q)) {
+            .Ok(c) => { out.clauses.push(c.clone()); checked.push(balaur.StatusCode {}) }
+            .Err(status) => { out.clauses.push(Clause { key: "", of: 0, dead: true }); checked.push(status) }
+        }
+    }
+    let none_good = checked.all({ c => c.is_bad() })
+    result.select_clause_results = .Some(checked)
+    let results: Vec<balaur.ua.ContentFilterElementResult> = []
+    let broken = false
+    for i in 0..elements.len() {
+        let r = balaur.ua.ContentFilterElementResult {}
+        let t = test_of(s, elements[i], i, elements.len(), mut r, limits)
+        if t is .Some(works) { out.tests.push(works.clone()) } else { broken = true }
+        results.push(r)
+    }
+    if results.len() > 0 { result.where_clause_result.element_results = .Some(results) }
+    if broken || none_good { fail balaur.status.BAD_MONITORED_ITEM_FILTER_INVALID }
+    out
+}
+
+/// How many operands an operator takes, at least and at most.
+priv fn operands_for(o: balaur.ua.FilterOperator) -> (u64, u64) fails { balaur.StatusCode } {
+    match o {
+        .Equals | .GreaterThan | .LessThan | .GreaterThanOrEqual | .LessThanOrEqual | .Like | .And | .Or => (2, 2)
+        .IsNull | .Not | .OfType => (1, 1)
+        .Between => (3, 3)
+        .InList => (2, std.u64.MAX)
+        // The last two aren't for events (Part 4, 7.22.3).
+        .Cast | .BitwiseAnd | .BitwiseOr | .InView | .RelatedTo => fail balaur.status.BAD_FILTER_OPERATOR_UNSUPPORTED
+        .Other(_) => fail balaur.status.BAD_FILTER_OPERATOR_INVALID
+    }
+}
+
+/// `.None` if it can't work. A field or type that the server doesn't know is noted in `r`, and counts as null.
+priv fn test_of(s: Server, e: balaur.ua.ContentFilterElement, at: u64, count: u64, mut r: balaur.ua.ContentFilterElementResult, limits: balaur.Limits) -> Option<Test> {
+    let (least, most) = operands_for(e.filter_operator) catch { status => { r.status_code = status; return .None } }
+    let given = e.filter_operands ?? []
+    if given.len() < least || given.len() > most { r.status_code = balaur.status.BAD_FILTER_OPERAND_COUNT_MISMATCH; return .None }
+    let operands: Vec<Operand> = []
+    let codes: Vec<balaur.StatusCode> = []
+    let works = true
+    for x in given {
+        let (operand, status) = operand_of(s, x, at, count, limits) catch { status => { codes.push(status); works = false; continue } }
+        if e.filter_operator == .OfType && operand is .Value(v) { status = type_problem(s, v) }
+        operands.push(operand)
+        codes.push(status)
+    }
+    if codes.any({ c => c.is_bad() }) {
+        r.status_code = (codes.filter({ c => c.is_bad() }))[0]
+        r.operand_status_codes = .Some(codes)
+    }
+    if works { .Some(Test { operator: e.filter_operator, operands }) } else { .None }
+}
+
+priv fn type_problem(s: Server, v: balaur.Variant) -> balaur.StatusCode {
+    let id = node_in(v) ?? { return balaur.status.BAD_FILTER_OPERAND_INVALID }
+    let t = place(s.space, id) ?? { return balaur.status.BAD_NODE_ID_UNKNOWN }
+    if s.space.nodes[t].kind is .ObjectType { .. } | .VariableType { .. } { balaur.StatusCode {} } else { balaur.status.BAD_NOT_TYPE_DEFINITION }
+}
+
+priv fn node_in(v: balaur.Variant) -> Option<balaur.NodeId> {
+    match v {
+        .NodeId(n) => .Some(n.clone())
+        .ExpandedNodeId(n) => local(n)
+        _ => .None
+    }
+}
+
+priv fn operand_of(s: Server, x: balaur.ExtensionObject, at: u64, count: u64, limits: balaur.Limits) -> (Operand, balaur.StatusCode) fails { balaur.StatusCode } {
+    let invalid = balaur.status.BAD_FILTER_OPERAND_INVALID
+    if x.holds<balaur.ua.ElementOperand>() {
+        let e: balaur.ua.ElementOperand = x.decode_as(limits) catch { _ => fail invalid }
+        let index = e.index.to_u64()
+        // Part 4, 7.7.4.2: only to later ones, so there are no circles.
+        if index <= at || index >= count { fail balaur.status.BAD_FILTER_ELEMENT_INVALID }
+        return (.Element(index), balaur.StatusCode {})
+    }
+    if x.holds<balaur.ua.LiteralOperand>() {
+        let l: balaur.ua.LiteralOperand = x.decode_as(limits) catch { _ => fail balaur.status.BAD_FILTER_LITERAL_INVALID }
+        return (.Value(l.value.clone()), balaur.StatusCode {})
+    }
+    if x.holds<balaur.ua.SimpleAttributeOperand>() {
+        let q: balaur.ua.SimpleAttributeOperand = x.decode_as(limits) catch { _ => fail invalid }
+        return match (try clause_of(s, q)) {
+            .Ok(c) => (Operand.Field(c.clone()), balaur.StatusCode {})
+            .Err(status) => (Operand.Field(Clause { key: "", of: 0, dead: true }), status)
+        }
+    }
+    fail invalid
+}
+
+/// The value of a field. `.Empty` if the event doesn't have it, and a status if there's no value now.
+priv fn field_of(s: Server, h: Happening, c: Clause) -> balaur.Variant {
+    if c.dead || !is_a(s.space, h.kind, s.space.nodes[c.of].id) && s.space.nodes[c.of].id != ns0(balaur.ids.BASE_EVENT_TYPE) { return .Empty }
+    if c.key.is_empty() { return if h.condition is .Some(id) { .NodeId(id.clone()) } else { .Empty } }
+    let v = h.fields.lookup(c.key) ?? { return .Empty }
+    if c.range is .Some(r) && v is .Array(_) | .Text(.Some(_)) | .ByteString(.Some(_)) { return r.of(v) catch { status => .StatusCode(status) } }
+    v
+}
+
+/// Whether the event passes the filter. An element gives true, false or neither (Part 4, 7.7.3), and neither doesn't pass.
+priv fn passes(s: Server, h: Happening, tests: [Test]) -> bool {
+    if tests.len() == 0 { return true }
+    let steps = MAX_TEST_STEPS
+    let results: Vec<Option<bool>> = Vec.filled(tests.len(), Option<bool>.None)
+    let i = tests.len()
+    while i > 0 {
+        i -= 1
+        results[i] = outcome(s, h, tests[i], results, mut steps)
+    }
+    results[0] == .Some(true)
+}
+
+priv fn value_of(s: Server, h: Happening, x: Operand, results: [Option<bool>]) -> balaur.Variant {
+    match x {
+        .Element(i) => if results[i] is .Some(b) { .Boolean(b) } else { .Empty }
+        .Value(v) => v.clone()
+        .Field(c) => {
+            let v = field_of(s, h, c)
+            // A status in the place of a value counts as null, but there are fields whose value is one.
+            if v is .StatusCode(_) && c.key != QUALITY { .Empty } else { v }
+        }
+    }
+}
+
+/// What `key_of` gives for the field Quality.
+priv const QUALITY: str = "0:7:Quality/"
+
+priv fn truth(v: balaur.Variant) -> Option<bool> {
+    if v is .Boolean(b) { return .Some(b) }
+    if whole_of(v) is .Some(n) { return .Some(n.size != 0) }
+    .None
+}
+
+priv fn outcome(s: Server, h: Happening, t: Test, results: [Option<bool>], mut steps: u64) -> Option<bool> {
+    let v: Vec<balaur.Variant> = []
+    for x in t.operands { v.push(value_of(s, h, x, results)) }
+    match t.operator {
+        .IsNull => .Some(is_nothing(v[0]))
+        .Not => if truth(v[0]) is .Some(b) { .Some(!b) } else { .None }
+        .And => {
+            let (a, b) = (truth(v[0]), truth(v[1]))
+            if a == .Some(false) || b == .Some(false) { .Some(false) } else if a == .Some(true) && b == .Some(true) { .Some(true) } else { .None }
+        }
+        .Or => {
+            let (a, b) = (truth(v[0]), truth(v[1]))
+            if a == .Some(true) || b == .Some(true) { .Some(true) } else if a == .Some(false) && b == .Some(false) { .Some(false) } else { .None }
+        }
+        .OfType => {
+            let id = node_in(v[0]) ?? { return .Some(false) }
+            .Some(is_a(s.space, h.kind, id))
+        }
+        .Equals => if v[0] is .Empty || v[1] is .Empty { .None } else { .Some(is_equal(v[0], v[1])) }
+        .InList => {
+            if v[0] is .Empty { return .None }
+            for i in 1..v.len() { if !(v[i] is .Empty) && is_equal(v[0], v[i]) { return .Some(true) } }
+            .Some(false)
+        }
+        .GreaterThan => ordered(v[0], v[1], { o => o == .Greater })
+        .LessThan => ordered(v[0], v[1], { o => o == .Less })
+        .GreaterThanOrEqual => ordered(v[0], v[1], { o => o != .Less })
+        .LessThanOrEqual => ordered(v[0], v[1], { o => o != .Greater })
+        .Between => {
+            let (low, high) = (ordered(v[0], v[1], { o => o != .Less }), ordered(v[0], v[2], { o => o != .Greater }))
+            if low == .Some(false) || high == .Some(false) { .Some(false) } else if low is .None || high is .None { .None } else { .Some(true) }
+        }
+        .Like => {
+            if v[0] is .Empty || v[1] is .Empty { return .None }
+            let text = text_of(v[0]) ?? { return .Some(false) }
+            let pattern = text_of(v[1]) ?? { return .Some(false) }
+            is_like(text, pattern, mut steps)
+        }
+        _ => .None
+    }
+}
+
+/// Null in any of its forms.
+priv fn is_nothing(v: balaur.Variant) -> bool {
+    match v {
+        .Empty | .Text(.None) | .ByteString(.None) => true
+        .NodeId(n) => n.is_null()
+        .ExpandedNodeId(n) => n.node.is_null() && n.namespace_uri is .None
+        .LocalizedText(t) => t.text is .None && t.locale is .None
+        .QualifiedName(n) => n.name is .None
+        _ => false
+    }
+}
+
+/// An integer, whatever its type. Zero isn't negative.
+@derive(Copy, Eq)
+priv struct Whole {
+    priv negative: bool
+    priv size: u64
+}
+
+priv fn signed(n: i64) -> Whole { if n >= 0 { Whole { negative: false, size: n.to_u64() } } else { Whole { negative: true, size: (-(n + 1)).to_u64() + 1 } } }
+
+priv fn unsigned(size: u64) -> Whole { Whole { negative: false, size } }
+
+priv fn whole_of(v: balaur.Variant) -> Option<Whole> {
+    match v {
+        .Boolean(b) => .Some(unsigned(if b { 1 } else { 0 }))
+        .SByte(n) => .Some(signed(n.to_i64()))
+        .Byte(n) => .Some(unsigned(n.to_u64()))
+        .Int16(n) => .Some(signed(n.to_i64()))
+        .UInt16(n) => .Some(unsigned(n.to_u64()))
+        .Int32(n) => .Some(signed(n.to_i64()))
+        .UInt32(n) => .Some(unsigned(n.to_u64()))
+        .Int64(n) => .Some(signed(n))
+        .UInt64(n) => .Some(unsigned(n))
+        _ => .None
+    }
+}
+
+/// As a number with a fraction, which a text can be, too.
+priv fn real_of(v: balaur.Variant) -> Option<f64> {
+    if whole_of(v) is .Some(w) { return .Some(if w.negative { -(w.size.to_f64()) } else { w.size.to_f64() }) }
+    match v {
+        .Float(x) => .Some(x.to_f64())
+        .Double(x) => .Some(x)
+        .Text(.Some(t)) => if t.len() <= 40 { if (try std.num.parse_f64(t)) is .Ok(x) { .Some(x) } else { .None } } else { .None }
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Order { Less, Equal, Greater }
+
+/// `.None` if they have no order. Integers are compared as such, whatever their types are, and everything else as Double.
+priv fn order_of(a: balaur.Variant, b: balaur.Variant) -> Option<Order> {
+    if a is .DateTime(x) && b is .DateTime(y) { return .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal }) }
+    if whole_of(a) is .Some(x) && whole_of(b) is .Some(y) {
+        if x == y { return .Some(.Equal) }
+        if x.negative != y.negative { return .Some(if x.negative { .Less } else { .Greater }) }
+        return .Some(if (x.size < y.size) != x.negative { .Less } else { .Greater })
+    }
+    // Two texts have none.
+    if a is .Text(_) && b is .Text(_) { return .None }
+    if real_of(a) is .Some(x) && real_of(b) is .Some(y) {
+        if x < y { return .Some(.Less) }
+        if x > y { return .Some(.Greater) }
+        if x == y { return .Some(.Equal) }
+    }
+    .None
+}
+
+priv fn ordered(a: balaur.Variant, b: balaur.Variant, fits: (Order) -> bool) -> Option<bool> {
+    if a is .Empty || b is .Empty { return .None }
+    let o = order_of(a, b) ?? { return .Some(false) }
+    .Some(fits(o))
+}
+
+priv fn is_equal(a: balaur.Variant, b: balaur.Variant) -> bool {
+    if order_of(a, b) is .Some(o) { return o == .Equal }
+    match (a, b) {
+        // Part 4, 7.7.3: null and empty are equal here.
+        (.Text(x), .Text(y)) => return (x ?? "") == (y ?? "")
+        (.ByteString(x), .ByteString(y)) => return (x ?? []) == (y ?? [])
+        (.Array(x), .Array(y)) => return x.values.len() == 0 && y.values.len() == 0 || a == b
+        (.NodeId(_), .NodeId(_)) | (.ExpandedNodeId(_), .ExpandedNodeId(_)) | (.LocalizedText(_), .LocalizedText(_)) | (.QualifiedName(_), .QualifiedName(_)) => return a == b
+        _ => {}
+    }
+    if node_in(a) is .Some(x) && node_in(b) is .Some(y) { return x == y }
+    // With a Boolean on one side, a text can say it, too.
+    for (flag, other) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+        if flag is .Boolean(x) && other is .Text(.Some(t)) && t.len() == (if x { 4 } else { 5 }) { return t.lower() == (if x { "true" } else { "false" }) }
+    }
+    if text_of(a) is .Some(x) && text_of(b) is .Some(y) { return x == y }
+    a == b
+}
+
+/// A value as a text, where Part 4, Table 121 converts it without being asked.
+priv fn text_of(v: balaur.Variant) -> Option<str> {
+    match v {
+        .Text(t) => t.clone()
+        .LocalizedText(t) => t.text.clone()
+        .QualifiedName(n) => n.name.clone()
+        .NodeId(n) => .Some("$n")
+        .ExpandedNodeId(n) => if local(n) is .Some(id) { .Some("$id") } else { .None }
+        _ => .None
+    }
+}
+
+/// The characters of a text, as numbers.
+priv fn points(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for b in std.bytes.of_str(text) {
+        // All but the first byte of a character start with the bits 10.
+        if b & 0xc0 == 0x80 && out.len() > 0 { let last = out.len() - 1; out[last] = ((out[last] & 0xff_ffff) << 8) | b.to_u32() } else { out.push(b.to_u32()) }
+    }
+    out
+}
+
+/// One place in a pattern of Like.
+@derive(Eq)
+priv enum Mark {
+    /// Any number of characters.
+    Some
+    One
+    Is(u32)
+    In { list: Vec<(u32, u32)>, negated: bool }
+}
+
+priv const MARK_ANY: u32 = '%'
+priv const MARK_ONE: u32 = '_'
+priv const MARK_ESCAPE: u32 = '\\'
+priv const MARK_OPEN: u32 = '['
+priv const MARK_NOT: u32 = '^'
+priv const MARK_CLOSE: u32 = ']'
+priv const MARK_TO: u32 = '-'
+
+/// `.None` if a list has no end, or there's nothing after an escape.
+priv fn marks_of(pattern: str) -> Option<Vec<Mark>> {
+    let p = points(pattern)
+    let out: Vec<Mark> = []
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p[i]
+        i += 1
+        if c == MARK_ANY { out.push(.Some); continue }
+        if c == MARK_ONE { out.push(.One); continue }
+        if c == MARK_ESCAPE {
+            if i == p.len() { return .None }
+            out.push(.Is(p[i]))
+            i += 1
+            continue
+        }
+        if c != MARK_OPEN { out.push(.Is(c)); continue }
+        let negated = i < p.len() && p[i] == MARK_NOT
+        if negated { i += 1 }
+        let list: Vec<(u32, u32)> = []
+        while i < p.len() && p[i] != MARK_CLOSE {
+            let first = p[i]
+            if i + 2 < p.len() && p[i + 1] == MARK_TO && p[i + 2] != MARK_CLOSE { list.push((first, p[i + 2])); i += 3 } else { list.push((first, first)); i += 1 }
+        }
+        if i == p.len() { return .None }
+        i += 1
+        out.push(.In { list, negated })
+    }
+    .Some(out)
+}
+
+/// Part 4, Table 120. It gives up after `steps` comparisons, so that nobody can stop the server with a pattern.
+priv fn is_like(text: str, pattern: str, mut steps: u64) -> Option<bool> {
+    if text.len() + pattern.len() > steps { return .None }
+    steps -= text.len() + pattern.len()
+    let marks = marks_of(pattern) ?? { return .None }
+    let t = points(text)
+    let (i, k): (u64, u64) = (0, 0)
+    // The last `%`, and how far the text was then. Only the last one ever has to be tried again.
+    let back: Option<(u64, u64)> = .None
+    while i < t.len() {
+        if k < marks.len() {
+            if marks[k] is .Some { back = .Some((k, i)); k += 1; continue }
+            let cost: u64 = if marks[k] is .In { list, .. } { list.len() + 1 } else { 1 }
+            if steps < cost { return .None }
+            steps -= cost
+            if fits_mark(marks[k], t[i]) { k += 1; i += 1; continue }
+        }
+        let (mark, from) = back ?? { return .Some(false) }
+        if steps == 0 { return .None }
+        steps -= 1
+        i = from + 1
+        k = mark + 1
+        back = .Some((mark, i))
+    }
+    while k < marks.len() && marks[k] is .Some { k += 1 }
+    .Some(k == marks.len())
+}
+
+priv fn fits_mark(m: Mark, c: u32) -> bool {
+    match m {
+        .Some => true
+        .One => true
+        .Is(x) => x == c
+        .In { list, negated } => list.any({ r => r.0 <= c && c <= r.1 }) != negated
+    }
+}

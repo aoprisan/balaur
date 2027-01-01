@@ -10,6 +10,9 @@ namespace balaur_server
 pub const READ: u8 = 1
 pub const WRITE: u8 = 2
 
+/// Bit of an object's `event_notifier`: clients can watch the events of its sources. `AddressSpace.event_source` sets it.
+pub const EVENTS: u8 = 1
+
 @derive(Eq, Show)
 pub struct VariableInfo {
     /// A built-in type such as `balaur.NodeId.numeric(0, 11)` for Double, or any other data type in this address space.
@@ -88,6 +91,8 @@ pub enum SpaceError {
     WrongClass
     /// A method whose arguments can't be encoded.
     TooLarge
+    /// An object can't be a source of its own events by way of others.
+    Circle
 }
 
 pub struct AddressSpace {
@@ -129,6 +134,7 @@ priv fn read_nodes(mut s: AddressSpace, text: str) {
             "O" => .ObjectType { is_abstract: a[0] == "1" }
             "V" => .VariableType { info, is_abstract: a[2] == "1" }
             "D" => .DataType { is_abstract: a[0] == "1" }
+            "m" => .Method(MethodInfo {})
             _ => .ReferenceType { is_abstract: a[0] == "1", symmetric: a[1] == "1", inverse_name: f[6].clone() }
         }
         let display = if f[3].is_empty() { f[2].clone() } else { f[3].clone() }
@@ -141,6 +147,17 @@ priv fn read_nodes(mut s: AddressSpace, text: str) {
             let texts: Vec<balaur.LocalizedText> = []
             for t in f[6].split(";") { texts.push(balaur.LocalizedText { text: .Some(t.clone()) }) }
             s.fixed.insert(at, balaur.Variant.array(.LocalizedText(.Some(texts))))
+        }
+        if f[2] == "InputArguments" {
+            // It belongs to the method before it.
+            let list: Vec<Parameter> = []
+            for t in f[6].split(";") {
+                let p: Vec<str> = []
+                for part in t.split("=") { p.push(part.clone()) }
+                if p.len() == 3 { list.push(Parameter { name: p[0].clone(), data_type: ns0(number_in(p[1])), description: p[2].clone() }) }
+            }
+            s.fixed.insert(at, arguments_value(list) ?? .Empty)
+            s.nodes[at - 1].kind = .Method(MethodInfo { inputs: list })
         }
         references.push(f[5].clone())
     }
@@ -310,6 +327,61 @@ pub fn AddressSpace.property(mut s: AddressSpace, parent: balaur.NodeId, id: bal
 pub fn AddressSpace.method(mut s: AddressSpace, parent: balaur.NodeId, id: balaur.NodeId, name: str, info: MethodInfo) -> balaur.NodeId
     fails { SpaceError } {
     s.add(named_node(id, name, .Method(info.clone())), parent, ns0(balaur.ids.HAS_COMPONENT), .None)?
+    id.clone()
+}
+
+/// Makes `above`, an object, a notifier for the events of `source`, an object or a variable: who watches `above` gets them, too. This goes over several steps, so areas
+/// can hold machines and these their parts. The Server object (`balaur.ids.SERVER`) reports all events in any case.
+pub fn AddressSpace.event_source(mut s: AddressSpace, above: balaur.NodeId, source: balaur.NodeId) fails { SpaceError } {
+    let from = place(s, above) ?? { fail .Unknown }
+    let to = place(s, source) ?? { fail .Unknown }
+    let .Object { event_notifier } = s.nodes[from].kind else { fail .WrongClass }
+    if !(s.nodes[to].kind is .Object { .. } | .Variable(_)) { fail .WrongClass }
+    if notifiers_of(s, from).contains(to) { fail .Circle }
+    let (plain, strong) = (place(s, ns0(balaur.ids.HAS_EVENT_SOURCE)) ?? 0, place(s, ns0(balaur.ids.HAS_NOTIFIER)) ?? 0)
+    if event_notifier & EVENTS == 0 {
+        s.nodes[from].kind = .Object { event_notifier: event_notifier | EVENTS }
+        // Whoever has it as a source already has a notifier there now.
+        for a in s.arrows[from].clone() { if !a.forward && a.kind == plain { rename_arrow(mut s, a.to, from, plain, strong) } }
+    }
+    let kind = if s.nodes[to].kind is .Object { event_notifier } && event_notifier & EVENTS != 0 { strong } else { plain }
+    if !s.arrows[to].any({ a => !a.forward && a.kind == kind && a.to == from }) { connect(mut s, kind, from, to) }
+}
+
+priv fn rename_arrow(mut s: AddressSpace, from: u64, to: u64, old: u64, new: u64) {
+    for i in 0..s.arrows[from].len() { if s.arrows[from][i].forward && s.arrows[from][i].to == to && s.arrows[from][i].kind == old { s.arrows[from][i].kind = new } }
+    for i in 0..s.arrows[to].len() { if !s.arrows[to][i].forward && s.arrows[to][i].to == from && s.arrows[to][i].kind == old { s.arrows[to][i].kind = new } }
+}
+
+/// The node itself, and all that report its events by reference.
+priv fn notifiers_of(s: AddressSpace, source: u64) -> Vec<u64> {
+    let (plain, strong) = (place(s, ns0(balaur.ids.HAS_EVENT_SOURCE)) ?? 0, place(s, ns0(balaur.ids.HAS_NOTIFIER)) ?? 0)
+    let out: Vec<u64> = [source]
+    let next: u64 = 0
+    while next < out.len() {
+        for a in s.arrows[out[next]] { if !a.forward && (a.kind == plain || a.kind == strong) && !out.contains(a.to) { out.push(a.to) } }
+        next += 1
+    }
+    out
+}
+
+/// Adds a type of events below `parent`, such as `balaur.ids.BASE_EVENT_TYPE` or `balaur.ids.ALARM_CONDITION_TYPE`, and gives its id back. Its events have the
+/// fields of the parent and these, whose names are in the namespace of `id`.
+pub fn AddressSpace.event_type(mut s: AddressSpace, parent: balaur.NodeId, id: balaur.NodeId, name: str, fields: [Parameter]) -> balaur.NodeId fails { SpaceError } {
+    let above = place(s, parent) ?? { fail .Unknown }
+    if !is_a(s, above, ns0(balaur.ids.BASE_EVENT_TYPE)) { fail .WrongClass }
+    for f in fields {
+        check_data_type(s, f.data_type)?
+        if s.has(below(id, f.name)) { fail .Duplicate }
+    }
+    s.add(named_node(id, name, .ObjectType { is_abstract: false }), parent, ns0(balaur.ids.HAS_SUBTYPE), .None)?
+    for f in fields {
+        let field = below(id, f.name)
+        s.property(id, field, f.name, VariableInfo { data_type: f.data_type.clone(), value_rank: f.value_rank, dimensions: f.dimensions.clone(), access: 0 })?
+        let at = place(s, field) ?? { fail .Unknown }
+        if !f.description.is_empty() { s.nodes[at].description = balaur.LocalizedText { text: .Some(f.description.clone()) } }
+        connect(mut s, place(s, ns0(balaur.ids.HAS_MODELLING_RULE)) ?? 0, at, place(s, ns0(balaur.ids.MODELLING_RULE_MANDATORY)) ?? 0)
+    }
     id.clone()
 }
 

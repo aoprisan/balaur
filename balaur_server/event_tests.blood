@@ -1,0 +1,462 @@
+/// Events and alarms with balaur's client.
+namespace balaur_server
+
+/// The nodes of `t_space`, and: Area, which has Mixer and Tank as sources, Tank with a variable Level, Plant above Area, Quiet without events, and the types of events
+/// Started, with a Speed and a Recipe, and Overfull, a limit alarm with a Level.
+priv fn e_space() -> AddressSpace fails { SpaceError } {
+    let s = t_space()?
+    let objects = ns0(balaur.ids.OBJECTS_FOLDER)
+    let plant = s.object(objects, t_id("Plant"), "Plant")?
+    let area = s.object(plant, t_id("Area"), "Area")?
+    let tank = s.object(area, t_id("Tank"), "Tank")?
+    s.object(objects, t_id("Quiet"), "Quiet")?
+    s.variable(tank, t_id("Level"), "Level", VariableInfo { data_type: ns0(11) })?
+    s.event_source(area, t_id("Mixer"))?
+    s.event_source(area, t_id("Level"))?
+    s.event_source(plant, area)?
+    s.event_type(ns0(balaur.ids.BASE_EVENT_TYPE), t_id("Started"), "Started", [
+        Parameter { name: "Speed", data_type: ns0(11), description: "Turns per minute" }, Parameter { name: "Recipe", data_type: ns0(12), value_rank: 1 },
+    ])?
+    s.event_type(ns0(2955), t_id("Overfull"), "Overfull", [Parameter { name: "Level", data_type: ns0(11) }])?
+    s
+}
+
+priv fn e_server(config: ServerConfig) -> Server needs { balaur.UaCrypto, std.sys.Random } fails { ConfigError, SpaceError, EventError } {
+    let now = balaur.Now { ns: 0, wall: balaur.DateTime.from_ticks(1000) }
+    let s = Server.new(now, config, e_space()?)?
+    s.add_alarm(now, AlarmInfo { condition: t_id("High"), name: "High", alarm_type: t_id("Overfull"), source: t_id("Level"), needs_confirm: true })?
+    s.add_alarm(now, AlarmInfo { condition: t_id("Jam"), name: "Jam", source: t_id("Mixer") })?
+    s.add_alarm(now, AlarmInfo { condition: t_id("Alone"), name: "Alone", source: t_id("Name"), source_name: "The name" })?
+    s
+}
+
+priv fn e_server_id() -> balaur.NodeId { ns0(balaur.ids.SERVER) }
+
+priv fn e_started(n: u32, severity: u16 = 100) -> Event {
+    Event { event_type: t_id("Started"), source: t_id("Mixer"), message: "Start $n", severity, fields: [("2:Speed", .Double(n.to_f64())), ("2:Recipe", balaur.Variant.array(.Text(.Some([.Some("a"), .Some("b")]))))] }
+}
+
+/// What arrives within `ms`: of each event the message, of each condition more.
+priv fn e_heard(mut c: balaur.Session, ms: u32, mut book: balaur.AlarmBook) -> str needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { balaur.ClientError } {
+    let out: Vec<str> = []
+    let until = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    while std.sys.Clock.now() < until {
+        let left = ((until - std.sys.Clock.now()) / 1_000_000).to_u32()
+        match c.next_notice(left)? {
+            .None => break
+            .Some(.Events(list)) => for e in list.events {
+                let word = match book.take(e) {
+                    .Alarm(a) => {
+                        "${a.name ?? "?"}:${a.severity}${e_flag(a.active, "!")}${e_flag(a.acknowledged, "a")}${e_flag(a.confirmed, "c")}${if a.retain { "" } else { "-" }}"
+                    }
+                    .RefreshStarts => "("
+                    .RefreshEnds => ")"
+                    .RefreshNeeded => "needed"
+                    .Other => if e.fields.len() > 5 && e.fields[5] is .LocalizedText(t) { (t.text ?? "").clone() } else { "?" }
+                }
+                out.push(word.clone())
+            }
+            .Some(.Data(d)) => for _ in d.values { out.push("value") }
+            .Some(.Ended { status, .. }) => out.push("ended $status")
+            .Some(_) => out.push("lost")
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn e_plain(mut c: balaur.Session, ms: u32) -> str needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { balaur.ClientError } {
+    let book = balaur.AlarmBook.new()
+    e_heard(mut c, ms, mut book)?
+}
+
+priv fn e_but(change: (mut Event) -> ()) -> Event { let e = e_started(1); change(mut e); e }
+
+priv fn e_bad(change: (mut AlarmInfo) -> ()) -> AlarmInfo { let x = AlarmInfo { condition: t_id("New"), name: "New", source: t_id("Tank") }; change(mut x); x }
+
+priv fn e_kinds(s: AddressSpace, from: u64, to: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in s.arrows[from] { if a.forward && a.to == to && s.nodes[a.kind].id.id is .Numeric(n) { out.push(n) } }
+    out
+}
+
+priv fn e_flag(b: Option<bool>, yes: str) -> str { if b is .Some(true) { yes.clone() } else { "" } }
+
+test "a program's mistakes with events are noticed" {
+    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, Nodes.Memory() } {
+        let s = e_server(t_config())?
+        let now = balaur.Now { ns: 0, wall: balaur.DateTime.from_ticks(1000) }
+        let good = e_started(1)
+        assert (try s.report(now, good)) is .Ok(_)
+        let wrong: Vec<(Event, EventError)> = [
+            (e_but { mut e => e.severity = 0 }, .BadSeverity), (e_but { mut e => e.severity = 1001 }, .BadSeverity), (e_but { mut e => e.source = t_id("x") }, .BadSource),
+            (e_but { mut e => e.source = t_id("Mix") }, .BadSource), (e_but { mut e => e.event_type = ns0(58) }, .BadType), (e_but { mut e => e.event_type = t_id("x") }, .BadType),
+            (e_but { mut e => e.event_type = t_id("Overfull") }, .BadType), (e_but { mut e => e.event_type = ns0(2787) }, .BadType),
+            (e_but { mut e => e.fields = [("2:Nothing", .Double(1.0))] }, .BadField("2:Nothing")), (e_but { mut e => e.fields = [("2:Speed", .Int32(1))] }, .BadField("2:Speed")),
+            (e_but { mut e => e.fields = [("Severity", .UInt16(1))] }, .BadField("Severity")), (e_but { mut e => e.fields = [("", .UInt16(1))] }, .BadField("")),
+            (e_but { mut e => e.message = "x".repeat(70_000) }, .TooLarge),
+        ]
+        for (e, wanted) in wrong { assert (try s.report(now, e)) == .Err(wanted.clone()) }
+
+        let info = AlarmInfo { condition: t_id("New"), name: "New", source: t_id("Tank") }
+        for (x, wanted) in [
+            (e_bad { mut x => x.condition = t_id("High") }, EventError.Duplicate), (e_bad { mut x => x.condition = t_id("Tank") }, .Duplicate), (e_bad { mut x => x.condition = ns0(5) }, .BadNamespace),
+            (e_bad { mut x => x.condition = balaur.NodeId.numeric(9, 1) }, .BadNamespace), (e_bad { mut x => x.alarm_type = ns0(2881) }, .BadType), (e_bad { mut x => x.source = balaur.NodeId {} }, .BadSource),
+            (e_bad { mut x => x.class = ns0(58) }, .BadType), (e_bad { mut x => x.input = t_id("x") }, .BadSource),
+        ] { assert (try s.add_alarm(now, x)) == .Err(wanted.clone()) }
+        assert (try s.set_alarm(now, t_id("New"), AlarmChange { active: true })) == .Err(.UnknownAlarm)
+        s.config.max_alarms = 4
+        s.add_alarm(now, info)?
+        info.condition = t_id("New2")
+        assert (try s.add_alarm(now, info)) == .Err(.TooMany)
+        assert (try s.set_alarm(now, t_id("New"), AlarmChange { active: true, severity: 0 })) == .Err(.BadSeverity)
+        assert (try s.set_alarm(now, t_id("New"), AlarmChange { active: true, fields: [("Retain", .Boolean(true))] })) == .Err(.BadField("Retain"))
+        // And nothing came of it.
+        assert s.alarm(t_id("New")) is .Some(a) && !a.active && a.acknowledged
+    }
+}
+
+test "notifiers, and no circles" {
+    let s = e_space()?
+    assert (try s.event_source(t_id("Area"), t_id("Plant"))) == .Err(.Circle) && (try s.event_source(t_id("Area"), t_id("Area"))) == .Err(.Circle)
+    assert (try s.event_source(t_id("Level"), t_id("Mixer"))) == .Err(.WrongClass) && (try s.event_source(t_id("Area"), t_id("Mix"))) == .Err(.WrongClass)
+    assert (try s.event_source(t_id("x"), t_id("Mixer"))) == .Err(.Unknown)
+    let (plant, area, mixer) = (place(s, t_id("Plant")) ?? 0, place(s, t_id("Area")) ?? 0, place(s, t_id("Mixer")) ?? 0)
+    assert e_kinds(s, plant, area) == [47, balaur.ids.HAS_NOTIFIER] && e_kinds(s, area, mixer) == [balaur.ids.HAS_EVENT_SOURCE]
+    // Once the mixer has sources of its own, it's a notifier. Twice is once.
+    s.event_source(t_id("Mixer"), t_id("Speed"))?
+    s.event_source(t_id("Mixer"), t_id("Speed"))?
+    assert e_kinds(s, area, mixer) == [balaur.ids.HAS_NOTIFIER] && notifiers_of(s, place(s, t_id("Speed")) ?? 0).len() == 4
+    assert (try s.event_type(ns0(58), t_id("No"), "No", [])) == .Err(.WrongClass) && (try s.event_type(ns0(2041), t_id("Started"), "No", [])) == .Err(.Duplicate)
+    assert (try s.event_type(ns0(2041), t_id("No"), "No", [Parameter { name: "x", data_type: ns0(58) }])) == .Err(.WrongClass) && !s.has(t_id("No"))
+}
+
+test "events reach those who watch above their source" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
+        provide { ServerLink(e_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            let key = c.subscribe(T_FAST)?
+            let fields = [balaur.event_field("Message")?, balaur.event_field("2:Speed")?, balaur.event_field("SourceName")?, balaur.event_field("2:Recipe")?, balaur.event_field("Nothing")?]
+            let items: Vec<balaur.MonitorItem> = []
+            for name in ["Plant", "Area", "Tank", "Quiet", "Level"] { items.push(balaur.watch_events(t_id(name), fields, .All([]))?) }
+            items.push(balaur.watch_events(e_server_id(), fields, .Compare { field: balaur.event_field("Severity")?, operator: .GreaterThanOrEqual, value: .UInt16(200) })?)
+            let made = c.monitor(key, items)?
+            // Nothing reports to these, and a variable can't.
+            let status = made.map({ m => m.status })
+            assert status == [balaur.StatusCode {}, balaur.StatusCode {}, balaur.status.BAD_NOT_SUPPORTED, balaur.status.BAD_NOT_SUPPORTED, balaur.status.BAD_ATTRIBUTE_ID_INVALID, balaur.StatusCode {}]
+            let found: balaur.ua.EventFilterResult = made[0].filter_result.decode_as(balaur.Limits {})?
+            assert (found.select_clause_results ?? [])[4] == balaur.status.BAD_NODE_ID_UNKNOWN && made[0].queue_size == 1000
+            Peephole.report(e_started(1))?
+            Peephole.report(e_started(2, 500))?
+            // Only the Server object has those without a source.
+            Peephole.report(Event { message: "Nobody's", severity: 1000 })?
+            let got: Vec<str> = []
+            for _ in 0..3 {
+                let .Some(.Events(list)) = c.next_notice(300)? else { break }
+                for e in list.events {
+                    let at = made.find_index({ m => m.handle == e.handle }) ?? 9
+                    let speed = if e.fields[1] is .Double(x) { t_number(x) } else { "-" }
+                    let name = if e.fields[2] is .Text(.Some(t)) { t } else { "?" }
+                    got.push("$at ${if e.fields[0] is .LocalizedText(t) { t.text ?? "" } else { "" }} $speed $name ${e.fields[4] is .Empty}")
+                }
+            }
+            got.sort()
+            assert got == ["0 Start 1 1 Mixer true", "0 Start 2 2 Mixer true", "1 Start 1 1 Mixer true", "1 Start 2 2 Mixer true", "5 Nobody's -  true", "5 Start 2 2 Mixer true"]
+        }
+    }
+}
+
+test "a full queue of events says so" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
+        provide { ServerLink(e_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            for (oldest, wanted) in [(true, "needed Start 3 Start 4 Start 5 Start 6 Start 7 Start 8 Start 9 Start 10 Start 11 Start 12"), (false, "Start 1 Start 2 Start 3 Start 4 Start 5 Start 6 Start 7 Start 8 Start 9 Start 10 needed")] {
+                let slow = T_FAST
+                slow.interval_ms = 1000.0
+                slow.max_per_message = 3
+                let key = c.subscribe(slow)?
+                let item = balaur.watch_alarms(t_id("Area"))?
+                item.queue_size = 1
+                item.discard_oldest = oldest
+                // That every event passes needs another filter.
+                item.filter = f_pack(balaur.ua.EventFilter { select_clauses: .Some(balaur.alarm_fields()) })
+                let made = c.monitor(key, [item])?
+                assert made[0].queue_size == 10
+                assert e_plain(mut c, 1100)? == ""
+                for n in 1..13u32 { Peephole.report(e_started(n))? }
+                // The overflow event isn't limited by the queue, and all of it takes several messages.
+                assert e_plain(mut c, 3000)? == wanted
+                // A disabled item forgets.
+                Peephole.report(e_started(20))?
+                let handle = made[0].handle
+                assert c.set_monitoring(key, [handle], .Disabled)?[0].is_good()
+                Peephole.report(e_started(21))?
+                assert c.set_monitoring(key, [handle], .Reporting)?[0].is_good()
+                assert e_plain(mut c, 2000)? == ""
+                Peephole.report(e_started(22))?
+                assert e_plain(mut c, 2000)? == "Start 22"
+                c.unsubscribe([key])?
+            }
+        }
+    }
+}
+
+priv fn e_high(level: f64, severity: u16 = 700) -> AlarmChange {
+    AlarmChange { active: level > 90.0, severity, message: "Level $level", fields: [("2:Level", .Double(level)), ("HighLimit", .Double(90.0))] }
+}
+
+priv fn e_alarm(b: balaur.AlarmBook, name: str) -> balaur.Alarm fails { std.NotFound } {
+    for a in b.alarms() { if (a.name ?? "") == name { return a.clone() } }
+    fail std.NotFound {}
+}
+
+test "the life of an alarm" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
+        provide { ServerLink(e_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            let high = t_id("High")
+            // Nobody listens yet.
+            Peephole.set_alarm(high, e_high(95.0))?
+            let key = c.subscribe(T_FAST)?
+            c.monitor(key, [balaur.watch_alarms(e_server_id())?])?
+            let book = balaur.AlarmBook.new()
+            assert book.is_incomplete() && e_heard(mut c, 300, mut book)? == ""
+            assert c.refresh_conditions(key)?.is_good()
+            assert e_heard(mut c, 300, mut book)? == "( High:700!c )" && !book.is_incomplete()
+            let first = e_alarm(book, "High")?
+            assert first.condition == high && first.source == t_id("Level") && first.source_name == .Some("Level") && first.event_type == t_id("Overfull") && first.message.text == .Some("Level 95.0")
+
+            // The same again is no news, a new number in the message neither.
+            for level in [95.0f64, 96.0] { Peephole.set_alarm(high, e_high(level))? }
+            assert e_heard(mut c, 300, mut book)? == ""
+            assert c.acknowledge(first, "On my way", "en")?.is_good()
+            assert e_heard(mut c, 300, mut book)? == "High:700!a"
+            let second = e_alarm(book, "High")?
+            assert second.comment.text == .Some("On my way") && second.message.text == .Some("Level 96.0")
+            assert Peephole.alarm(high) == .Some(AlarmStatus { active: true, acknowledged: true, confirmed: false, enabled: true, severity: 700, comment: "On my way", user: "" })
+            // The old event will not do, and twice neither.
+            assert c.acknowledge(first)? == balaur.status.BAD_EVENT_ID_UNKNOWN && c.acknowledge(second)? == balaur.status.BAD_CONDITION_BRANCH_ALREADY_ACKED
+            // It got worse, and that somebody has to see.
+            Peephole.set_alarm(high, e_high(99.0, 900))?
+            assert e_heard(mut c, 300, mut book)? == "High:900!c"
+            assert c.acknowledge(e_alarm(book, "High")?)?.is_good()
+            Peephole.set_alarm(high, e_high(50.0))?
+            assert e_heard(mut c, 300, mut book)? == "High:900!a High:900a"
+            // Without a comment the last one stays.
+            let last = e_alarm(book, "High")?
+            assert last.comment.text == .Some("On my way")
+            assert c.add_comment(last, "It was the valve")?.is_good() && c.confirm(last)? == balaur.status.BAD_EVENT_ID_UNKNOWN
+            assert e_heard(mut c, 300, mut book)? == "High:900a"
+            assert c.confirm(e_alarm(book, "High")?)?.is_good()
+            assert e_heard(mut c, 300, mut book)? == "High:900ac-" && book.alarms().len() == 0
+            assert c.refresh_conditions(key)?.is_good() && e_heard(mut c, 300, mut book)? == "( )"
+
+            // Without a need to confirm, it's over when it was acknowledged and isn't active.
+            Peephole.set_alarm(t_id("Jam"), AlarmChange { active: true, severity: 300 })?
+            Peephole.set_alarm(t_id("Jam"), AlarmChange { active: false })?
+            assert e_heard(mut c, 300, mut book)? == "Jam:300! Jam:300"
+            let jam = e_alarm(book, "Jam")?
+            assert jam.confirmed is .None && c.confirm(jam)? == balaur.status.BAD_METHOD_INVALID
+            assert c.add_comment(jam, "")? == balaur.status.BAD_INVALID_ARGUMENT && c.add_comment(jam, "x".repeat(1001))? == balaur.status.BAD_INVALID_ARGUMENT
+            assert c.acknowledge(jam)?.is_good() && e_heard(mut c, 300, mut book)? == "Jam:300a-"
+            // Nobody has to know about the quality of an alarm that isn't one.
+            Peephole.set_alarm(t_id("Jam"), AlarmChange { active: false, quality: balaur.status.BAD_NO_COMMUNICATION })?
+            assert e_heard(mut c, 300, mut book)? == ""
+        }
+    }
+}
+
+/// Lets clients disable alarms. Nobody hears of `Name`.
+priv layer Strict(): Nodes, Methods {
+    fn read(_caller: Caller, _node: balaur.NodeId) -> balaur.DataValue { balaur.DataValue {} }
+    fn write(_caller: Caller, _node: balaur.NodeId, _value: balaur.DataValue) fails { balaur.StatusCode } { fail balaur.status.BAD_WRITE_NOT_SUPPORTED }
+    fn hears(_caller: Caller, source: balaur.NodeId) -> bool { source != t_id("Name") }
+    fn call(_caller: Caller, _object: balaur.NodeId, _method: balaur.NodeId, _arguments: [balaur.Variant]) -> Vec<balaur.Variant> fails { MethodError } { fail .Status(balaur.status.BAD_INTERNAL_ERROR) }
+    fn handles(_caller: Caller, condition: balaur.NodeId, _action: AlarmAction) -> bool { condition != t_id("Jam") }
+}
+
+test "what a client may do with conditions" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Strict() } {
+        provide { ServerLink(e_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            let other = t_open()?
+            defer other.close()
+            let key = c.subscribe(T_FAST)?
+            c.monitor(key, [balaur.watch_alarms(e_server_id())?, t_item("Speed")])?
+            let values = c.subscribe(T_FAST)?
+            c.monitor(values, [t_item("Speed")])?
+            let book = balaur.AlarmBook.new()
+            for id in ["High", "Jam", "Alone"] { Peephole.set_alarm(t_id(id), AlarmChange { active: true })? }
+            assert e_heard(mut c, 300, mut book)?.replace("value", "").trim() == "High:500!c Jam:500!"
+            let (conditions, refresh, again) = (ns0(2782), ns0(3875), ns0(12912))
+            let (enable, disable, comment, acknowledge) = (ns0(9027), ns0(9028), ns0(9029), ns0(9111))
+            let id = c.terms(key)?.id
+            let none: Vec<balaur.Variant> = []
+            let words: Vec<balaur.Variant> = [.ByteString(.None), .LocalizedText(balaur.LocalizedText.new("x"))]
+            for (object, method, arguments, wanted) in [
+                (conditions.clone(), refresh.clone(), none.clone(), balaur.status.BAD_ARGUMENTS_MISSING), (conditions.clone(), refresh.clone(), [balaur.Variant.Int32(1)], balaur.status.BAD_INVALID_ARGUMENT),
+                (conditions.clone(), refresh.clone(), [.UInt32(id + 77)], balaur.status.BAD_SUBSCRIPTION_ID_INVALID), (e_server_id(), refresh.clone(), [.UInt32(id)], balaur.status.BAD_METHOD_INVALID),
+                (conditions.clone(), refresh.clone(), [.UInt32(c.terms(values)?.id)], balaur.status.BAD_NOTHING_TO_DO), (conditions.clone(), again.clone(), [.UInt32(id), .UInt32(99)], balaur.status.BAD_MONITORED_ITEM_ID_INVALID),
+                // That one watches a value.
+                (conditions.clone(), again.clone(), [.UInt32(id), .UInt32(2)], balaur.status.BAD_MONITORED_ITEM_ID_INVALID), (conditions.clone(), again.clone(), [.UInt32(id), .UInt32(1)], balaur.StatusCode {}),
+                (conditions.clone(), acknowledge.clone(), words.clone(), balaur.status.BAD_NODE_ID_INVALID), (t_id("Mixer"), acknowledge.clone(), words.clone(), balaur.status.BAD_METHOD_INVALID),
+                (t_id("x"), acknowledge.clone(), words.clone(), balaur.status.BAD_NODE_ID_UNKNOWN), (t_id("High"), acknowledge.clone(), words.clone(), balaur.status.BAD_EVENT_ID_UNKNOWN),
+                // This one isn't for them, and that one nobody may touch.
+                (t_id("Alone"), acknowledge.clone(), words.clone(), balaur.status.BAD_NODE_ID_UNKNOWN), (t_id("Jam"), acknowledge.clone(), words.clone(), balaur.status.BAD_USER_ACCESS_DENIED),
+                (t_id("High"), enable.clone(), none.clone(), balaur.status.BAD_CONDITION_ALREADY_ENABLED), (t_id("High"), disable.clone(), none.clone(), balaur.StatusCode {}),
+                (t_id("High"), disable.clone(), none.clone(), balaur.status.BAD_CONDITION_ALREADY_DISABLED), (t_id("High"), comment.clone(), words.clone(), balaur.status.BAD_CONDITION_DISABLED),
+            ] { assert c.call_method(object, method, arguments)?.status_code == wanted }
+            assert other.call_method(conditions, refresh, [.UInt32(id)])?.status_code == balaur.status.BAD_USER_ACCESS_DENIED
+            assert e_heard(mut c, 300, mut book)? == "( High:500!c Jam:500! ) High:0-"
+            // What happens to a disabled alarm shows when it's enabled again.
+            Peephole.set_alarm(t_id("High"), AlarmChange { active: true, severity: 800 })?
+            assert e_heard(mut c, 300, mut book)? == ""
+            assert c.call_method(t_id("High"), enable, none)?.status_code.is_good()
+            assert e_heard(mut c, 300, mut book)? == "High:800!c"
+        }
+    }
+}
+
+test "many alarms come again, a few at a time, and news among them" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
+        let server = e_server(t_config())?
+        let now = balaur.Now { ns: 0, wall: balaur.DateTime.from_ticks(1000) }
+        for n in 0..2500u32 {
+            let id = balaur.NodeId.numeric(T_NS, 10_000 + n)
+            server.add_alarm(now, AlarmInfo { condition: id.clone(), name: "A$n", source: t_id("Mixer") })?
+            server.set_alarm(now, id, AlarmChange { active: true, severity: 400 })?
+        }
+        provide { ServerLink(server) } {
+            let c = t_open()?
+            defer c.close()
+            let key = c.subscribe(T_FAST)?
+            let item = balaur.watch_alarms(t_id("Plant"))?
+            item.queue_size = 100
+            c.monitor(key, [item])?
+            let book = balaur.AlarmBook.new()
+            assert c.refresh_conditions(key)?.is_good() && c.refresh_conditions(key)? == balaur.status.BAD_REFRESH_IN_PROGRESS
+            Peephole.pass(50)
+            Peephole.set_alarm(t_id("High"), AlarmChange { active: true })?
+            let heard = e_heard(mut c, 10_000, mut book)?
+            assert heard.starts_with("( A0:400! A1:400!") && heard.ends_with("A2499:400! )") && !heard.contains("needed") && !book.is_incomplete()
+            assert book.alarms().len() == 2501 && c.refresh_conditions(key)?.is_good()
+            // A client that doesn't come for them misses some, and is told.
+            Peephole.pass(300)
+            for n in 0..200u32 { Peephole.set_alarm(t_id("Jam"), AlarmChange { active: n % 2 == 0 })? }
+            let rest = e_heard(mut c, 10_000, mut book)?
+            assert rest.ends_with("needed") && rest.contains(") needed") && book.is_incomplete()
+            assert c.refresh_conditions(key)?.is_good()
+            assert e_heard(mut c, 10_000, mut book)?.ends_with(")") && !book.is_incomplete() && book.alarms().len() == 2502
+        }
+    }
+}
+
+/// An item for all events, whose filter selects Message, EventType and as often as asked for SourceName.
+priv fn e_watch(mut r: Raw, subscription: u32, extra: u64, queue: u32) -> balaur.ua.MonitoredItemCreateResult needs { Methods, Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+    let fields: Vec<balaur.ua.SimpleAttributeOperand> = [f_field("Message"), f_field("EventType")]
+    for _ in 0..extra { fields.push(f_field("SourceName")) }
+    let item = balaur.ua.MonitoredItemCreateRequest {
+        item_to_monitor: balaur.ua.ReadValueId { node_id: e_server_id(), attribute_id: 12 }, monitoring_mode: .Reporting,
+        requested_parameters: balaur.ua.MonitoringParameters { client_handle: 1, queue_size: queue, discard_oldest: true, filter: f_pack(balaur.ua.EventFilter { select_clauses: .Some(fields) }) },
+    }
+    let q = balaur.ua.CreateMonitoredItemsRequest { request_header: r_header(r), subscription_id: subscription, items_to_create: .Some([item]) }
+    let made: balaur.ua.CreateMonitoredItemsResponse = balaur.decode_message(r_ask(mut r, q)?, balaur.Limits {})?
+    (made.results ?? [])[0].clone()
+}
+
+/// The events in the answers that have come, each as its message, or the number of its type if it's one of the server's own.
+priv fn e_events(mut r: Raw) -> Vec<str> fails { balaur.DecodeError } {
+    let out: Vec<str> = []
+    for a in r_answers(mut r)? {
+        for x in a.notification_message.notification_data ?? [] {
+            let list: balaur.ua.EventNotificationList = x.decode_as(balaur.Limits {})?
+            for e in list.events ?? [] {
+                let f = e.event_fields ?? []
+                let kind = if f[1] is .NodeId(n) { "$n" } else { "?" }
+                out.push(if kind != "i=2041" { kind } else if f[0] is .LocalizedText(t) { (t.text ?? "").clone() } else if f[0] is .StatusCode(status) { "$status" } else { "?" })
+            }
+        }
+    }
+    out
+}
+
+priv fn e_long(n: u32, size: u64) -> Event { Event { message: "$n", severity: 1, source_name: "x".repeat(size) } }
+
+priv fn e_changed(filter: balaur.ua.EventFilter) -> balaur.ua.MonitoredItemModifyRequest {
+    balaur.ua.MonitoredItemModifyRequest {
+        monitored_item_id: 1, requested_parameters: balaur.ua.MonitoringParameters { client_handle: 1, queue_size: 12, discard_oldest: true, filter: f_pack(filter) },
+    }
+}
+
+test "what events may cost" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
+        let config = t_config()
+        config.max_event_items = 2
+        config.max_queued_bytes = 20_000
+        let r = r_new(config)?
+        n_session(mut r)?
+        let id = r_subscribe(mut r, 100.0, 3, 30)?.subscription_id
+        assert e_watch(mut r, id, 190, 1000)?.revised_queue_size == 1000
+        // A field that the filter asks for many times costs as much as that.
+        for n in 0..50u32 { r.s.report(balaur.Now { ns: r.ns }, e_long(n, 20))? }
+        let held = r.s.subscriptions[0].held
+        assert held > 15_000 && held < 30_000 && r.s.subscriptions[0].items[0].told.len() < 10
+        r_publish(mut r, [])?
+        r_pass(mut r, 100)
+        let got = e_events(mut r)?
+        assert got[0] == "i=3035" && got[got.len() - 1] == "49" && r.s.subscriptions[0].held == 0
+        // No room for that even alone: the message stays, but not the long name.
+        r.s.report(balaur.Now { ns: r.ns }, e_long(50, 60_000))?
+        assert r.s.subscriptions[0].held < 400_000
+        r_publish(mut r, [])?
+        r_pass(mut r, 100)
+        assert e_events(mut r)? == ["50"]
+        assert e_watch(mut r, id, 0, 0)?.status_code.is_good() && e_watch(mut r, id, 0, 0)?.status_code == balaur.status.BAD_TOO_MANY_MONITORED_ITEMS
+        // Without room in the whole server, one event each, and without what is long.
+        r.s.config.max_all_bytes = 200
+        for n in 0..5u32 { r.s.report(balaur.Now { ns: r.ns }, e_long(n, 1000))? }
+        for i in 0..2u64 { assert r.s.subscriptions[0].items[i].told.len() - r.s.subscriptions[0].items[i].markers == 1 }
+    }
+}
+
+test "another user gets nothing of what was collected, but that there was something" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
+        let r = r_new(t_config())?
+        n_session(mut r)?
+        r.s.add_alarm(balaur.Now { ns: r.ns }, AlarmInfo { condition: t_id("Hot"), name: "Hot", source: t_id("Speed") })?
+        let id = r_subscribe(mut r, 100.0, 3, 30)?.subscription_id
+        assert e_watch(mut r, id, 0, 0)?.status_code.is_good()
+        r.s.report(balaur.Now { ns: r.ns }, Event { message: "For the one before", severity: 1 })?
+        r.s.set_alarm(balaur.Now { ns: r.ns }, t_id("Hot"), AlarmChange { active: true })?
+        let call = Call { now: balaur.Now { ns: r.ns }, line: 0, request: 0, header: balaur.ua.RequestHeader {} }
+        change_user(mut r.s, call, r.s.sessions.len() - 1)
+        r_publish(mut r, [])?
+        r_pass(mut r, 100)
+        assert e_events(mut r)? == ["i=3035", "i=2789"] && r.s.subscriptions[0].held == 0
+    }
+}
+
+test "a changed filter and a smaller queue" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
+        let r = r_new(t_config())?
+        n_session(mut r)?
+        let id = r_subscribe(mut r, 100.0, 3, 30)?.subscription_id
+        assert e_watch(mut r, id, 0, 0)?.status_code.is_good()
+        for n in 0..20u32 { r.s.report(balaur.Now { ns: r.ns }, Event { message: "$n", severity: 1 })? }
+        for (filter, wanted) in [
+            (balaur.ua.EventFilter {}, balaur.status.BAD_MONITORED_ITEM_FILTER_INVALID),
+            (balaur.ua.EventFilter { select_clauses: .Some([f_field("Message"), f_field("EventType")]), where_clause: f_where([(.Equals, [f_pack(f_field("Severity")), f_number(2)])]) }, balaur.StatusCode {}),
+        ] {
+            let q = balaur.ua.ModifyMonitoredItemsRequest { request_header: r_header(r), subscription_id: id, items_to_modify: .Some([e_changed(filter)]) }
+            let done: balaur.ua.ModifyMonitoredItemsResponse = balaur.decode_message(r_ask(mut r, q)?, balaur.Limits {})?
+            assert (done.results ?? [])[0].status_code == wanted
+        }
+        for n in 20..23u32 { r.s.report(balaur.Now { ns: r.ns }, Event { message: "$n", severity: (n - 19).to_u16() })? }
+        r_publish(mut r, [])?
+        r_pass(mut r, 100)
+        assert e_events(mut r)? == ["i=3035", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "21"]
+    }
+}

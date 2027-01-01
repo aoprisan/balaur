@@ -80,7 +80,7 @@ priv const ROOTS: [str; 72] = [
 ]
 
 /// Well-known nodes, by their name in NodeIds.csv.
-priv const NODES: [str; 94] = [
+priv const NODES: [str; 105] = [
     "References"
     "HierarchicalReferences"
     "NonHierarchicalReferences"
@@ -136,6 +136,17 @@ priv const NODES: [str; 94] = [
     "AcknowledgeableConditionType_Acknowledge"
     "AcknowledgeableConditionType_Confirm"
     "AlarmConditionType"
+    "ConditionType_ConditionRefresh2"
+    "BaseConditionClassType"
+    "ProcessConditionClassType"
+    "SystemEventType"
+    "DeviceFailureEventType"
+    "HasEventSource"
+    "HasNotifier"
+    "HasCondition"
+    "ModellingRule_Mandatory"
+    "Server_ServerCapabilities_MaxSelectClauseParameters"
+    "Server_ServerCapabilities_MaxWhereClauseParameters"
     "FolderType"
     "BaseObjectType"
     "BaseDataVariableType"

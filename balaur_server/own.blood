@@ -87,6 +87,8 @@ priv fn own_now(s: Server, call: Call, id: u32) -> balaur.Variant fails { balaur
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_REGISTER_NODES => .UInt32(c.max_nodes)
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_TRANSLATE_BROWSE_PATHS_TO_NODE_IDS => .UInt32(c.max_nodes)
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_METHOD_CALL => .UInt32(c.max_calls)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_SELECT_CLAUSE_PARAMETERS => .UInt32(c.max_filter_elements)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_WHERE_CLAUSE_PARAMETERS => .UInt32(c.max_filter_elements)
         balaur.ids.SERVER_SERVER_DIAGNOSTICS_ENABLED_FLAG => .Boolean(false)
         // None
         balaur.ids.SERVER_SERVER_REDUNDANCY_REDUNDANCY_SUPPORT => .Int32(0)

@@ -1,0 +1,315 @@
+/// Alarms (Part 9): conditions with a state, which clients acknowledge and which they can ask for again. The program says when one is active, and the server
+/// keeps its state, makes the events and answers the methods. An alarm isn't a node here, as Part 9, 5.5.1 allows: clients know it by its `ConditionId`.
+namespace balaur_server
+
+/// An alarm that can happen. It begins as inactive and acknowledged, and without an event.
+@derive(Eq, Show)
+pub struct AlarmInfo {
+    /// Names the alarm in calls. There's no node with this id.
+    pub condition: balaur.NodeId
+    /// For people, and unique among the alarms of the source.
+    pub name: str
+    /// `balaur.ids.ALARM_CONDITION_TYPE` or one below it.
+    pub alarm_type: balaur.NodeId = balaur.NodeId { id: .Numeric(2915) }
+    /// The object or variable that it's about. If nothing has it as a source of events yet, the Server object gets it as one.
+    pub source: balaur.NodeId
+    /// Without it, it's the display name of the source.
+    pub source_name: str = ""
+    /// The variable whose value decides about the alarm, if there is one.
+    pub input: balaur.NodeId = balaur.NodeId {}
+    /// Whether somebody has to confirm that something was done, after the alarm was acknowledged.
+    pub needs_confirm: bool = false
+    /// What it is for: `balaur.ids.PROCESS_CONDITION_CLASS_TYPE` or another type below `balaur.ids.BASE_CONDITION_CLASS_TYPE`.
+    pub class: balaur.NodeId = balaur.NodeId { id: .Numeric(11164) }
+}
+
+/// How things are with an alarm now.
+@derive(Eq, Show)
+pub struct AlarmChange {
+    pub active: bool
+    /// From 1 to 1000. Without use if it isn't active: then the last one stays.
+    pub severity: u16 = 500
+    pub message: str = ""
+    /// Whether the values behind it can be trusted.
+    pub quality: balaur.StatusCode = balaur.StatusCode {}
+    /// When it changed. Without it, it's now.
+    pub time: balaur.DateTime = balaur.DATE_TIME_MIN
+    /// What alarms of this type have besides, as in `Event.fields`. Those that aren't here stay as they are.
+    pub fields: Vec<(str, balaur.Variant)> = []
+}
+
+@derive(Eq, Show)
+pub struct AlarmStatus {
+    pub active: bool
+    pub acknowledged: bool
+    /// Always true if nobody has to confirm it.
+    pub confirmed: bool
+    pub enabled: bool
+    pub severity: u16
+    /// The last one that a user gave, and who it was.
+    pub comment: str
+    pub user: str
+}
+
+priv struct Alarm {
+    priv info: AlarmInfo
+    /// Places of its type and its source.
+    priv kind: u64
+    priv from: u64
+    priv source_name: str
+    priv class_name: str
+    priv enabled: bool = true
+    priv active: bool = false
+    priv acked: bool = true
+    priv confirmed: bool = true
+    priv severity: u16 = 1
+    priv last_severity: u16 = 1
+    priv message: str = ""
+    priv quality: balaur.StatusCode = balaur.StatusCode {}
+    priv comment: balaur.LocalizedText = balaur.LocalizedText {}
+    priv user: str = ""
+    priv enabled_at: balaur.DateTime
+    priv active_at: balaur.DateTime
+    priv acked_at: balaur.DateTime
+    priv confirmed_at: balaur.DateTime
+    priv severity_at: balaur.DateTime
+    priv quality_at: balaur.DateTime
+    priv comment_at: balaur.DateTime
+    /// By key.
+    priv more: Vec<(str, balaur.Variant)> = []
+    priv last: Option<Happening> = .None
+}
+
+/// Whether clients still have to see it (Part 9, 5.5.2).
+priv fn is_retained(a: Alarm) -> bool { a.enabled && (a.active || !a.acked || !a.confirmed) }
+
+/// A comment of a user can't be longer, in bytes.
+priv const MAX_COMMENT: u64 = 1000
+
+/// Adds an alarm. Its state isn't kept when the program ends; say anew what is active then.
+pub fn Server.add_alarm(mut s: Server, now: balaur.Now, info: AlarmInfo) fails { EventError } {
+    let id = info.condition.clone()
+    if id.namespace_index == 0 || id.namespace_index.to_u64() >= s.space.uris.len() { fail .BadNamespace }
+    if s.space.has(id) || s.alarm_places.lookup(id) is .Some(_) { fail .Duplicate }
+    if s.alarms.len() >= s.config.max_alarms.to_u64() { fail .TooMany }
+    let kind = place(s.space, info.alarm_type) ?? { fail .BadType }
+    if !is_a(s.space, kind, ns0(balaur.ids.ALARM_CONDITION_TYPE)) { fail .BadType }
+    let class = place(s.space, info.class) ?? { fail .BadType }
+    if !is_a(s.space, class, ns0(balaur.ids.BASE_CONDITION_CLASS_TYPE)) { fail .BadType }
+    let from = source_place(s, info.source)? ?? { fail .BadSource }
+    if !is_null(info.input) && !s.space.has(info.input) { fail .BadSource }
+    if notifiers_of(s.space, from).len() == 1 && info.source != ns0(balaur.ids.SERVER) {
+        s.space.event_source(ns0(balaur.ids.SERVER), info.source) catch { _ => fail .BadSource }
+    }
+    // Without a node for the condition, its type stands for it (Part 9, 5.12).
+    let link = place(s.space, ns0(balaur.ids.HAS_CONDITION)) ?? { fail .BadType }
+    if !s.space.arrows[from].any({ a => a.forward && a.kind == link && a.to == kind }) { connect(mut s.space, link, from, kind) }
+    let t = now.wall
+    s.alarm_places.insert(id.clone(), s.alarms.len())
+    s.alarms.push(Alarm {
+        info: info.clone(), kind, from, source_name: source_name(s, .Some(from), info.source_name), class_name: (s.space.nodes[class].browse_name.name ?? "").clone(),
+        enabled_at: t, active_at: t, acked_at: t, confirmed_at: t, severity_at: t, quality_at: t, comment_at: t,
+    })
+}
+
+pub fn Server.alarm(s: Server, condition: balaur.NodeId) -> Option<AlarmStatus> {
+    let n = s.alarm_places.lookup(condition) ?? { return .None }
+    let a = s.alarms[n]
+    .Some(AlarmStatus {
+        active: a.active, acknowledged: a.acked, confirmed: a.confirmed, enabled: a.enabled, severity: a.severity, comment: (a.comment.text ?? "").clone(), user: a.user.clone(),
+    })
+}
+
+/// Says how things are with an alarm. That makes an event if it became active or inactive, or if its quality or, while it's active, its severity changed. So it does
+/// no harm to call this each time around the loop, and a message with a new number in it alone makes no event. An alarm that becomes active, or more severe, has to be
+/// acknowledged anew.
+pub fn Server.set_alarm(mut s: Server, now: balaur.Now, condition: balaur.NodeId, change: AlarmChange) needs { Nodes } fails { EventError } {
+    let n = s.alarm_places.lookup(condition) ?? { fail .UnknownAlarm }
+    if change.active && (change.severity == 0 || change.severity > 1000) { fail .BadSeverity }
+    let a = s.alarms[n].clone()
+    let fresh: Vec<(str, balaur.Variant)> = []
+    if change.fields.len() > 0 {
+        let taken = event_of(mut s, now, a, now.wall)
+        fresh = checked_fields(mut s, taken, change.fields)?
+    }
+    for (key, value) in fresh {
+        if a.more.find_index({ x => x.0 == key }) is .Some(i) { a.more[i] = (key.clone(), value.clone()) } else { a.more.push((key.clone(), value.clone())) }
+    }
+    let time = if change.time == balaur.DATE_TIME_MIN { now.wall } else { change.time }
+    let before = is_retained(a)
+    let news = a.active != change.active || a.quality != change.quality || change.active && a.severity != change.severity
+    if news && change.active && (!a.active || change.severity > a.severity) {
+        if a.acked { a.acked_at = time }
+        if !a.confirmed { a.confirmed_at = time }
+        a.acked = false
+        a.confirmed = true
+    }
+    if a.active != change.active { a.active = change.active; a.active_at = time }
+    if change.active && a.severity != change.severity { a.last_severity = a.severity; a.severity = change.severity; a.severity_at = time }
+    if a.quality != change.quality { a.quality = change.quality; a.quality_at = time }
+    a.message = change.message.clone()
+    // Nobody has to see that an alarm which nobody sees has another quality.
+    let speaks = news && a.enabled && (before || is_retained(a))
+    if !speaks && fresh.len() == 0 { s.alarms[n] = a; return }
+    // Before anything has changed, as it can be too large.
+    let h = event_of(mut s, now, a, time)
+    add_fields(mut h, a.more)?
+    if speaks { a.last = .Some(h.clone()) }
+    s.alarms[n] = a
+    if speaks { spread(mut s, now, h) }
+}
+
+/// An event with the state of an alarm, but for the program's own fields.
+priv fn event_of(mut s: Server, now: balaur.Now, a: Alarm, time: balaur.DateTime) -> Happening {
+    let h = new_event(mut s, now, a.kind, a.info.source, .Some(a.from), a.source_name, a.message, a.severity)
+    h.condition = .Some(a.info.condition.clone())
+    h.fields.insert(TIME.clone(), .DateTime(time))
+    h.fields.insert(key0("ConditionClassId"), .NodeId(a.info.class.clone()))
+    h.fields.insert(key0("ConditionClassName"), .LocalizedText(balaur.LocalizedText.new(a.class_name)))
+    h.fields.insert(key0("ConditionName"), .Text(.Some(a.info.name.clone())))
+    // There are no older states that still have to be acknowledged, only this one.
+    h.fields.insert(key0("BranchId"), .NodeId(balaur.NodeId {}))
+    h.fields.insert(key0("Retain"), .Boolean(is_retained(a)))
+    add_state(mut h, "EnabledState", a.enabled, "Enabled", "Disabled", a.enabled_at)
+    add_state(mut h, "AckedState", a.acked, "Acknowledged", "Unacknowledged", a.acked_at)
+    if a.info.needs_confirm { add_state(mut h, "ConfirmedState", a.confirmed, "Confirmed", "Unconfirmed", a.confirmed_at) }
+    add_state(mut h, "ActiveState", a.active, "Active", "Inactive", a.active_at)
+    h.fields.insert(key0("Quality"), .StatusCode(a.quality))
+    h.fields.insert(key0("Quality/SourceTimestamp"), .DateTime(a.quality_at))
+    h.fields.insert(key0("LastSeverity"), .UInt16(a.last_severity))
+    h.fields.insert(key0("LastSeverity/SourceTimestamp"), .DateTime(a.severity_at))
+    h.fields.insert(key0("Comment"), .LocalizedText(a.comment.clone()))
+    h.fields.insert(key0("Comment/SourceTimestamp"), .DateTime(a.comment_at))
+    h.fields.insert(key0("ClientUserId"), .Text(.Some(a.user.clone())))
+    h.fields.insert(key0("InputNode"), .NodeId(a.info.input.clone()))
+    h.fields.insert(key0("SuppressedOrShelved"), .Boolean(false))
+    h
+}
+
+priv fn add_state(mut h: Happening, name: str, state: bool, yes: str, no: str, since: balaur.DateTime) {
+    h.fields.insert(key0(name), .LocalizedText(balaur.LocalizedText { locale: .Some("en"), text: .Some(if state { yes.clone() } else { no.clone() }) }))
+    h.fields.insert(key0("$name/Id"), .Boolean(state))
+    h.fields.insert(key0("$name/TransitionTime"), .DateTime(since))
+}
+
+/// Of a disabled condition only these say something (Part 9, 5.5.2).
+priv const SAID_WHEN_DISABLED: [str; 12] = [
+    "EventId", "EventType", "SourceNode", "SourceName", "Time", "ReceiveTime", "ConditionName", "BranchId", "Retain", "EnabledState", "EnabledState/Id", "EnabledState/TransitionTime"
+]
+
+/// Tells everybody about a change that a client made.
+priv fn tell_change(mut s: Server, now: balaur.Now, n: u64) needs { Nodes } {
+    let a = s.alarms[n].clone()
+    let h = event_of(mut s, now, a, now.wall)
+    for (key, value) in a.more { h.fields.insert(key.clone(), value.clone()) }
+    if !a.enabled {
+        let said: Vec<str> = []
+        for name in SAID_WHEN_DISABLED { said.push(key0(name)) }
+        for (key, _) in h.fields.entries() { if !said.contains(key) { h.fields.insert(key.clone(), .StatusCode(balaur.status.BAD_CONDITION_DISABLED)) } }
+    }
+    s.alarms[n].last = .Some(h.clone())
+    spread(mut s, now, h)
+}
+
+// ---- what clients do
+
+/// The methods of conditions, which the server itself has.
+@derive(Copy, Eq)
+priv enum Deed {
+    Refresh
+    RefreshItem
+    On(AlarmAction)
+}
+
+priv fn deed_of(method: balaur.NodeId) -> Option<Deed> {
+    if method.namespace_index != 0 { return .None }
+    let .Numeric(id) = method.id else { return .None }
+    match id {
+        balaur.ids.CONDITION_TYPE_CONDITION_REFRESH => .Some(.Refresh)
+        balaur.ids.CONDITION_TYPE_CONDITION_REFRESH2 => .Some(.RefreshItem)
+        balaur.ids.CONDITION_TYPE_ENABLE => .Some(.On(.Enable))
+        balaur.ids.CONDITION_TYPE_DISABLE => .Some(.On(.Disable))
+        balaur.ids.CONDITION_TYPE_ADD_COMMENT => .Some(.On(.Comment))
+        balaur.ids.ACKNOWLEDGEABLE_CONDITION_TYPE_ACKNOWLEDGE => .Some(.On(.Acknowledge))
+        balaur.ids.ACKNOWLEDGEABLE_CONDITION_TYPE_CONFIRM => .Some(.On(.Confirm))
+        _ => .None
+    }
+}
+
+priv fn do_deed(mut s: Server, now: balaur.Now, who: Caller, deed: Deed, q: balaur.ua.CallMethodRequest) -> balaur.ua.CallMethodResult needs { Methods, Nodes } {
+    let at = place(s.space, q.method_id) ?? { return refused(balaur.status.BAD_METHOD_INVALID) }
+    let .Method(info) = s.space.nodes[at].kind else { return refused(balaur.status.BAD_METHOD_INVALID) }
+    let n: u64 = 0
+    if deed is .On(action) {
+        n = condition_at(s, who, q.object_id) catch { status => return refused(status) }
+        if action == .Confirm && !s.alarms[n].info.needs_confirm { return refused(balaur.status.BAD_METHOD_INVALID) }
+        if !Methods.handles(who, q.object_id, action) { return refused(balaur.status.BAD_USER_ACCESS_DENIED) }
+    } else if q.object_id != ns0(balaur.ids.CONDITION_TYPE) {
+        return refused(if s.space.has(q.object_id) { balaur.status.BAD_METHOD_INVALID } else { balaur.status.BAD_NODE_ID_UNKNOWN })
+    }
+    let (arguments, problem) = arguments_for(s, info, q)
+    if problem is .Some(result) { return result }
+    let done = match deed {
+        .Refresh => try refresh(mut s, now, who.session, number_of_argument(arguments[0]), .None)
+        .RefreshItem => try refresh(mut s, now, who.session, number_of_argument(arguments[0]), .Some(number_of_argument(arguments[1])))
+        .On(action) => try act(mut s, now, who, n, action, arguments)
+    }
+    if done is .Err(status) { return refused(status) }
+    balaur.ua.CallMethodResult { output_arguments: .Some([]) }
+}
+
+priv fn number_of_argument(v: balaur.Variant) -> u32 { if v is .UInt32(n) { n } else { 0 } }
+
+/// The alarm, if this user may know about it.
+priv fn condition_at(s: Server, who: Caller, id: balaur.NodeId) -> u64 needs { Nodes } fails { balaur.StatusCode } {
+    if s.alarm_places.lookup(id) is .Some(n) {
+        if !Nodes.hears(who, s.alarms[n].info.source) { fail balaur.status.BAD_NODE_ID_UNKNOWN }
+        return n
+    }
+    let at = place(s.space, id) ?? { fail balaur.status.BAD_NODE_ID_UNKNOWN }
+    // Part 9, 5.5.4: on a type these do nothing.
+    fail if is_a(s.space, at, ns0(balaur.ids.CONDITION_TYPE)) { balaur.status.BAD_NODE_ID_INVALID } else { balaur.status.BAD_METHOD_INVALID }
+}
+
+priv fn act(mut s: Server, now: balaur.Now, who: Caller, n: u64, action: AlarmAction, arguments: [balaur.Variant]) needs { Nodes } fails { balaur.StatusCode } {
+    let was_retained = is_retained(s.alarms[n])
+    if action == .Enable || action == .Disable {
+        let enabled = action == .Enable
+        if s.alarms[n].enabled == enabled { fail if enabled { balaur.status.BAD_CONDITION_ALREADY_ENABLED } else { balaur.status.BAD_CONDITION_ALREADY_DISABLED } }
+        s.alarms[n].enabled = enabled
+        s.alarms[n].enabled_at = now.wall
+        // Part 9, 5.5.2: an alarm that comes back is news only if it's of interest.
+        if !enabled || is_retained(s.alarms[n]) { tell_change(mut s, now, n) }
+        return
+    }
+    if !s.alarms[n].enabled { fail balaur.status.BAD_CONDITION_DISABLED }
+    // Only the newest event will do. So nobody can acknowledge what they haven't seen.
+    let .ByteString(.Some(id)) = arguments[0] else { fail balaur.status.BAD_EVENT_ID_UNKNOWN }
+    let .Some(h) = s.alarms[n].last else { fail balaur.status.BAD_EVENT_ID_UNKNOWN }
+    if h.fields.lookup(key0("EventId")) != .Some(.ByteString(.Some(id.clone()))) { fail balaur.status.BAD_EVENT_ID_UNKNOWN }
+    let .LocalizedText(comment) = arguments[1] else { fail balaur.status.BAD_INVALID_ARGUMENT }
+    let has_comment = comment.text is .Some(_) || comment.locale is .Some(_)
+    if (comment.text ?? "").len() + (comment.locale ?? "").len() > MAX_COMMENT { fail balaur.status.BAD_INVALID_ARGUMENT }
+    match action {
+        .Acknowledge => {
+            if s.alarms[n].acked { fail balaur.status.BAD_CONDITION_BRANCH_ALREADY_ACKED }
+            s.alarms[n].acked = true
+            s.alarms[n].acked_at = now.wall
+            if s.alarms[n].info.needs_confirm { s.alarms[n].confirmed = false; s.alarms[n].confirmed_at = now.wall }
+        }
+        .Confirm => {
+            if s.alarms[n].confirmed { fail balaur.status.BAD_CONDITION_BRANCH_ALREADY_CONFIRMED }
+            s.alarms[n].confirmed = true
+            s.alarms[n].confirmed_at = now.wall
+        }
+        _ => if !has_comment { fail balaur.status.BAD_INVALID_ARGUMENT }
+    }
+    // Part 9, 5.7.3: without a comment the last one stays.
+    if has_comment { s.alarms[n].comment = comment.clone(); s.alarms[n].comment_at = now.wall }
+    s.alarms[n].user = match who.user {
+        .Anonymous => ""
+        .Named(name) => name.clone()
+        .Certificate(raw) => "certificate ${std.enc.hex_str(std.crypto.sha1(raw))}"
+    }
+    if was_retained || is_retained(s.alarms[n]) { tell_change(mut s, now, n) }
+}

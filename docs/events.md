@@ -1,5 +1,7 @@
 # Events and alarms
 
+This is about the client. How a server makes them: S7 in [server.md](server.md).
+
 ## Events
 
 Events arrive like values: an item in a subscription asks for them, and `next_notice` gives them as `Notice.Events`.

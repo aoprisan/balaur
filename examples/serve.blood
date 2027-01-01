@@ -17,7 +17,7 @@ pub struct Failed { pub why: str }
 priv fn tank_id(name: str) -> balaur.NodeId { balaur.NodeId.text(2, name) }
 
 /// Objects/Tank with Level, in litres, two variables that clients can write, Inflow, in litres per second, and Valve, and the method Fill, which pours
-/// some litres in at once and gives the new level.
+/// some litres in at once and gives the new level. Somebody who opens or closes the valve is an event, and a level that is too high an alarm.
 priv fn tank() -> balaur_server.AddressSpace fails { balaur_server.SpaceError } {
     let s = balaur_server.AddressSpace.new(URI)
     // Its index is 2: after the standard's and the server's own.
@@ -33,6 +33,13 @@ priv fn tank() -> balaur_server.AddressSpace fails { balaur_server.SpaceError } 
         inputs: [balaur_server.Parameter { name: "Litres", data_type: balaur.NodeId.numeric(0, 11), description: "0 or more, as long as they fit" }],
         outputs: [balaur_server.Parameter { name: "Level", data_type: balaur.NodeId.numeric(0, 11) }],
     })?
+    // Who watches the events of the tank or of the whole server gets those of its parts.
+    s.event_source(tank, tank_id("Tank.Level"))?
+    s.event_source(tank, tank_id("Tank.Valve"))?
+    s.event_source(balaur.NodeId.numeric(0, balaur.ids.SERVER), tank)?
+    s.event_type(balaur.NodeId.numeric(0, balaur.ids.BASE_EVENT_TYPE), tank_id("ValveEventType"), "ValveEventType", [
+        balaur_server.Parameter { name: "Open", data_type: balaur.NodeId.numeric(0, 1), description: "How it is now" },
+    ])?
     s
 }
 
@@ -48,6 +55,37 @@ priv fn step() needs { balaur_server.Values } {
     let change = number("Tank.Inflow") - (if open { level / 10.0 } else { 0.0 })
     let next = std.num.min<f64>(std.num.max<f64>(level + change * STEP_MS.to_f64() / 1000.0, 0.0), FULL)
     balaur_server.Values.set(tank_id("Tank.Level"), .Double(next))
+}
+
+/// Too high from here on, until it's below `FINE` again. With one limit for both, a level close to it would raise the alarm again and again.
+priv const HIGH: f64 = 80.0
+priv const FINE: f64 = 75.0
+
+priv fn high_alarm() -> balaur_server.AlarmInfo {
+    balaur_server.AlarmInfo {
+        // LimitAlarmType
+        condition: tank_id("Tank.Level.High"), name: "High", alarm_type: balaur.NodeId.numeric(0, 2955), source: tank_id("Tank.Level"), source_name: "Tank/Level",
+        input: tank_id("Tank.Level"),
+    }
+}
+
+/// Tells the clients what has changed since the last step. The server makes an event of the alarm only if that is news.
+priv fn tell(mut s: balaur_server.Server, mut was_open: bool) needs { balaur_server.Nodes, balaur_server.Values, std.sys.Clock } fails { balaur_server.EventError } {
+    let now = balaur_server.moment()
+    let open = balaur_server.Values.get(tank_id("Tank.Valve")) is .Some(v) && v.value == .Boolean(true)
+    if open != was_open {
+        was_open = open
+        s.report(now, balaur_server.Event {
+            event_type: tank_id("ValveEventType"), source: tank_id("Tank.Valve"), source_name: "Tank/Valve", message: if open { "The valve is open" } else { "The valve is closed" },
+            severity: 100, fields: [("2:Open", .Boolean(open))],
+        })?
+    }
+    let condition = tank_id("Tank.Level.High")
+    let level = number("Tank.Level")
+    let before = s.alarm(condition) is .Some(a) && a.active
+    s.set_alarm(now, condition, balaur_server.AlarmChange {
+        active: level >= (if before { FINE } else { HIGH }), severity: if level >= FULL { 900 } else { 600 }, message: "${level.to_i64()} litres", fields: [("HighLimit", .Double(HIGH))],
+    })?
 }
 
 /// What the tank's method does.
@@ -73,15 +111,21 @@ pub fn serve(port: u16, move config: balaur_server.ServerConfig)
         balaur_server.Values.set(tank_id(name), value)
     }
     let server = balaur_server.Server.new(balaur_server.moment(), config, space) catch { e => fail Failed { why: "the configuration: $e" } }
+    server.add_alarm(balaur_server.moment(), high_alarm()) catch { e => fail Failed { why: "the alarm: $e" } }
     let host = balaur_server.Host.listen(std.sys.SocketAddr.localhost(port), balaur_server.HostConfig {}) catch {
         e => fail Failed { why: "port $port: ${e.kind.message()}" }
     }
     defer host.close(mut server)
     std.sys.Stdio.write_out("opc.tcp://localhost:$port\n") ?? ()
     let next = balaur_server.moment().ns
+    let open = true
     while true {
         let now = balaur_server.moment().ns
-        if now >= next { step(); next = now + STEP_MS * 1_000_000 }
+        if now >= next {
+            step()
+            tell(mut server, mut open) catch { e => fail Failed { why: "an event: $e" } }
+            next = now + STEP_MS * 1_000_000
+        }
         host.turn(mut server, std.u64.saturating_sub(next, now)) catch { e => fail Failed { why: "sockets: ${e.kind.message()}" } }
     }
 }
