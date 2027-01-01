@@ -1,0 +1,40 @@
+/// Values from text.
+namespace balaur
+
+priv fn v_parse(text: str, type_id: u32) -> Option<Variant> {
+    match (try TypeBook.new().parse(NodeId.numeric(0, type_id), text)) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+test "a value from text has the type that was asked for" {
+    for (type_id, text, value) in [
+        (1u32, "true", Variant.Boolean(true)), (1, "false", .Boolean(false)), (2, "-128", .SByte(-128)), (3, "255", .Byte(255)),
+        (4, "-32768", .Int16(-32768)), (5, "65535", .UInt16(65535)), (6, "-7", .Int32(-7)), (29, "3", .Int32(3)), (7, "4294967295", .UInt32(std.u32.MAX)),
+        (8, "-9223372036854775808", .Int64(std.i64.MIN)), (9, "18446744073709551615", .UInt64(std.u64.MAX)),
+        (10, "1.5", .Float(1.5)), (11, "-2e3", .Double(-2000.0)), (12, "", .Text(.Some(""))), (12, " a=b ", .Text(.Some(" a=b "))),
+        (13, "1970-01-01T01:00:01.5+01:00", .DateTime(DateTime.from_ticks(116_444_736_015_000_000))), (15, "AQI=", .ByteString(.Some([1, 2]))),
+        (17, "ns=2;s=a", .NodeId(NodeId.text(2, "a"))), (20, "2:a:b", .QualifiedName(QualifiedName.new(2, "a:b"))), (20, "a", .QualifiedName(QualifiedName.new(0, "a"))),
+        (21, "a", .LocalizedText(LocalizedText.new("a"))),
+    ] {
+        assert "$text ${v_parse(text, type_id)}" == "$text ${Option<Variant>.Some(value.clone())}"
+        assert v_parse(text, type_id) == .Some(value.clone())
+        if type_id != 29 { assert value.data_type() == .Some(NodeId.numeric(0, type_id)) }
+    }
+    assert v_parse("72962b91-fa75-4ae6-8d28-b404dc7daf63", 14) is .Some(.Guid(_))
+    assert Variant.Empty.data_type() is .None && Variant.array(.Byte(.None)).data_type() == .Some(NodeId.numeric(0, 3))
+}
+
+test "text that is no value of the type" {
+    for (type_id, text) in [
+        (1u32, "yes"), (1, ""), (2, "128"), (3, "-1"), (3, "256"), (4, "32768"), (5, "65536"), (6, "2147483648"), (6, "1.0"), (6, " 1"), (6, ""), (7, "-1"),
+        (8, "9223372036854775808"), (9, "18446744073709551616"), (10, "1e39"), (10, "x"), (11, "1e309"), (11, "1,5"), (13, "today"), (13, "2027-01-01"), (13, "2300-01-01T00:00:00Z"), (14, "1"), (15, "A"), (17, "i"), (20, "x:a"), (20, "65536:a"),
+        // No single text for these.
+        (16, "a"), (19, "0"), (22, "a"), (24, "1"), (26, "1"), (99, "1"),
+    ] { assert "$type_id $text ${v_parse(text, type_id)}" == "$type_id $text ${Option<Variant>.None}" }
+}
+
+test "enumerations take their names, and types of the server their base" {
+    let b = r_book(r_types()?)
+    assert b.parse(r_id(1), "Green")? == .Int32(1) && b.parse(r_id(1), "1")? == .Int32(1) && b.parse(r_id(2), "1.5")? == .Double(1.5)
+    assert (try b.parse(r_id(1), "green")) is .Err(.WrongText)
+    for n in [10u32, 4, 99] { assert (try b.parse(r_id(n), "1")) == .Err(.NoSimpleType(r_id(n))) }
+}

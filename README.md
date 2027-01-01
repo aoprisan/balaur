@@ -29,6 +29,12 @@ It prints each change for a minute, and reconnects if the connection breaks. Nod
 Structures that only the server knows are shown with their fields by `browse`; [types](docs/types.md) tells how to read and write them.
 
 ```sh
+blood run examples.write.main -- opc.tcp://localhost:4840 /2:Hall/2:Pump Speed=2.5 Mode=Service
+```
+
+It changes two fields of a structure. For other variables, give just the value: it's sent in the type that the variable wants.
+
+```sh
 mkdir me && OPCUA_PASSWORD=... blood run examples.secure.main -- opc.tcp://localhost:4840 me miha
 ```
 

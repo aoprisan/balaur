@@ -1,0 +1,89 @@
+/// Values from text, in the type that a node wants.
+///
+/// Servers refuse a value of another type, even an Int16 for an Int32, so a program that gets its values as text
+/// has to know the type first:
+///
+///     let type = session.read([ReadValueId { attribute_id: balaur.ids.ATTRIBUTE_DATA_TYPE, ..balaur.value_of(node) }])?
+namespace balaur
+
+@derive(Eq, Show)
+pub enum TextError {
+    /// The text isn't a value of this type, or is beyond its range.
+    WrongText
+    /// An abstract type, a structure, or a type that the book doesn't know.
+    NoSimpleType(NodeId)
+}
+
+/// The built-in type of a value, or of an array's elements. `.None` for no value.
+pub fn Variant.data_type(x: Variant) -> Option<NodeId> {
+    let id = if x is .Array(a) { elements_type(a.values) } else { variant_type(x) }
+    if id == 0 { .None } else { .Some(NodeId.numeric(0, id.to_u32())) }
+}
+
+/// Reads a single value of a type: a built-in one, or one that `book` has learned.
+///
+/// Booleans are `true` and `false`, times are RFC 3339 such as `2027-01-31T12:00:00Z`, from 1678 to 2261,
+/// ByteStrings are Base64, node ids
+/// are as in `NodeId.parse`, and a QualifiedName is `2:Pump`, or `Pump` in namespace 0. An enumeration takes the name or
+/// the number. An integer may not have a fraction. Spaces count.
+pub fn TypeBook.parse(book: TypeBook, data_type: NodeId, text: str) -> Variant fails { TextError } {
+    let type_id = match type_kind(book, data_type) {
+        .Some(.Builtin(n)) => n
+        _ => fail .NoSimpleType(data_type.clone())
+    }
+    let parsed: Option<Variant> = try {
+        match type_id {
+            1 => .Some(.Boolean(std.num.parse_bool(text)?))
+            2 => .Some(.SByte(std.num.parse_i8(text)?))
+            3 => .Some(.Byte(std.num.parse_u8(text)?))
+            4 => .Some(.Int16(std.num.parse_i16(text)?))
+            5 => .Some(.UInt16(std.num.parse_u16(text)?))
+            6 => match book.number_of(data_type, text) {
+                .Some(n) => .Some(.Int32(n))
+                .None => .Some(.Int32(std.num.parse_i32(text)?))
+            }
+            7 => .Some(.UInt32(std.num.parse_u32(text)?))
+            8 => .Some(.Int64(std.num.parse_i64(text)?))
+            9 => .Some(.UInt64(std.num.parse_u64(text)?))
+            10 => {
+                let x = std.num.parse_f32(text)?
+                if is_overflow(x.to_f64(), text) { .None } else { .Some(.Float(x)) }
+            }
+            11 => {
+                let x = std.num.parse_f64(text)?
+                if is_overflow(x, text) { .None } else { .Some(.Double(x)) }
+            }
+            12 => .Some(.Text(.Some(text.clone())))
+            13 => .Some(.DateTime(DateTime.from_timestamp(std.time.parse_rfc3339(text)?)))
+            14 => .Some(.Guid(Guid.parse(text)?))
+            15 => .Some(.ByteString(.Some(std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?)))
+            17 => .Some(.NodeId(NodeId.parse(text)?))
+            20 => .Some(.QualifiedName(read_qualified(text)?))
+            21 => .Some(.LocalizedText(LocalizedText.new(text)))
+            _ => fail TextError.NoSimpleType(data_type.clone())
+        }
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+        TextError.NoSimpleType(t) => fail .NoSimpleType(t)
+        TextError.WrongText => .None
+    }
+    parsed ?? { fail .WrongText }
+}
+
+/// True if a number was too large for its type.
+priv fn is_overflow(x: f64, text: str) -> bool { (x > std.f64.MAX || x < -std.f64.MAX) && !std.text.lower(text).contains("inf") }
+
+priv fn TypeBook.number_of(book: TypeBook, data_type: NodeId, name: str) -> Option<i32> {
+    let .Some(entry) = book.entries.get_view(data_type) else { return .None }
+    for f in entry.names {
+        let same = if f.name is .Some(n) { n == name } else { f.display_name.text == .Some(name.clone()) }
+        if same && f.value >= std.i32.MIN.to_i64() && f.value <= std.i32.MAX.to_i64() { return .Some(f.value.to_i32()) }
+    }
+    .None
+}
+
+priv fn read_qualified(text: str) -> QualifiedName fails { std.Malformed, std.Overflow } {
+    let at = text.find(":") ?? { return QualifiedName.new(0, text) }
+    QualifiedName.new(std.num.parse_u16(text[0..at])?, text[at + 1..text.len()].clone())
+}

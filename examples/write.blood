@@ -1,0 +1,81 @@
+/// Writes a value, in the type that the variable wants:
+///
+///     blood run examples.write.main -- opc.tcp://localhost:4840 VARIABLE VALUE
+///     blood run examples.write.main -- opc.tcp://localhost:4840 VARIABLE FIELD=VALUE...
+///
+/// The second form changes fields of a structure and leaves the others as they are. VARIABLE is a node id such as
+/// `ns=2;s=Pump`, or a path from Objects such as `/2:Hall/2:Pump`. The connection has no security: anybody on
+/// the way can read and change what it sends. See `examples/secure.blood` for one that has.
+namespace examples.write
+
+@derive(Eq, Show)
+priv struct Failed { priv why: str }
+
+priv fn failed(e: balaur.ClientError) -> Failed { Failed { why: "$e" } }
+
+priv fn parse(book: balaur.TypeBook, type: balaur.NodeId, text: str) -> balaur.Variant fails { Failed } {
+    book.parse(type, text) catch {
+        balaur.TextError.WrongText => fail Failed { why: "$text: not a value of the type $type" }
+        balaur.TextError.NoSimpleType(t) => fail Failed { why: "the type $t can't be written from text" }
+    }
+}
+
+/// The structure with some fields changed.
+priv fn change(book: balaur.TypeBook, old: balaur.ExtensionObject, changes: [str]) -> balaur.Variant fails { Failed } {
+    let r = book.decode(old, balaur.Limits {}) catch { e => fail Failed { why: "the old value: $e" } }
+    for c in changes {
+        let at = c.find("=") ?? { fail Failed { why: "$c: the value is a structure, so FIELD=VALUE is needed" } }
+        let name = c[0..at].clone()
+        let type = book.field_type(r.data_type, name) ?? { fail Failed { why: "the structure has no field $name" } }
+        let value = parse(book, type, c[at + 1..c.len()])?
+        r.set(name, .Plain(value))
+    }
+    let x = book.encode(r, balaur.Limits {}) catch { e => fail Failed { why: "$e" } }
+    .ExtensionObject(x)
+}
+
+priv fn write(mut s: balaur.Session, variable: str, texts: [str]) -> str
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Failed } {
+    let found = examples.find.nodes(mut s, [variable.clone()]) catch { e => fail Failed { why: e.why } }
+    let node = found[0].clone()
+    let ask = [balaur.value_of(node), balaur.ua.ReadValueId { attribute_id: balaur.ids.ATTRIBUTE_DATA_TYPE, ..balaur.value_of(node) }]
+    let answers = s.read(ask) catch { e => fail failed(e) }
+    let old = answers[0].value.clone()
+    let .NodeId(declared) = answers[1].value else { fail Failed { why: "$variable: ${answers[1].status}" } }
+    let book = balaur.TypeBook.new()
+    s.learn_types(mut book, [declared.clone()]) catch { e => fail failed(e) }
+    s.learn_values(mut book, [old.clone()]) catch { e => fail failed(e) }
+
+    let new = match old {
+        .ExtensionObject(x) => change(book, x, texts)?
+        .Array(_) => fail Failed { why: "the value is an array" }
+        _ => {
+            if texts.len() != 1 { fail Failed { why: "the value isn't a structure, so there can be only one" } }
+            // A variable can leave its type open. Then the old value has to tell it.
+            let type = if (try book.parse(declared, texts[0])) is .Err(.NoSimpleType(_)) { old.data_type() ?? declared.clone() } else { declared.clone() }
+            parse(book, type, texts[0])?
+        }
+    }
+    let status = s.write_value(node, new) catch { e => fail failed(e) }
+    if status.is_bad() { fail Failed { why: "the server refused it: $status" } }
+    let after = s.read_value(node) catch { e => fail failed(e) }
+    if after.value is .ExtensionObject(x) && (try book.decode(x, balaur.Limits {})) is .Ok(r) { return examples.text.record_text(book, r) }
+    examples.text.text_of(after.value)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, balaur.Link.Tcp } {
+        let args = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: write opc.tcp://host:port/path VARIABLE VALUE | FIELD=VALUE...")
+            return 2
+        }
+        try {
+            let s = balaur.Session.open(args[0], .Anonymous, balaur.SessionConfig {}) catch { e => fail failed(e) }
+            let result = try write(mut s, args[1], args[2..args.len()])
+            let _ = s.close()
+            std.sys.Stdio.write_out("${args[1]} = ${examples.text.printable(result?, 500)}\n") ?? ()
+            0
+        } catch { Failed { why } => { std.sys.Stdio.eprintln("${args[0]}: ${examples.text.printable(why, 500)}"); 1 } }
+    }
+}

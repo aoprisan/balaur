@@ -138,7 +138,7 @@ priv fn option_set() -> balaur.ua.StructureDefinition {
     balaur.ua.StructureDefinition { fields: .Some([bytes, valid]) }
 }
 
-priv fn TypeBook.kind_of(b: TypeBook, id: NodeId) -> Option<TypeKind> {
+priv fn type_kind(b: TypeBook, id: NodeId) -> Option<TypeKind> {
     if standard_kind(id) is .Some(k) { return .Some(k.clone()) }
     let .Some(entry) = b.entries.get_view(id) else { return .None }
     entry.kind.clone()
@@ -187,7 +187,7 @@ priv fn is_union(t: balaur.ua.StructureType) -> bool { t == .Union || t == .Unio
 
 /// How a field is encoded.
 priv fn TypeBook.field_kind(b: TypeBook, layout: balaur.ua.StructureDefinition, f: balaur.ua.StructureField) -> TypeKind fails { RecordError } {
-    let kind = b.kind_of(f.data_type)
+    let kind = type_kind(b, f.data_type)
     // `is_optional` means something else here: any subtype may come (Part 6, 5.1.7).
     if allows_subtypes(layout.structure_type) && f.is_optional {
         let structured = match kind {
@@ -201,7 +201,7 @@ priv fn TypeBook.field_kind(b: TypeBook, layout: balaur.ua.StructureDefinition, 
 }
 
 /// True if the book knows how this type is encoded. The types of its fields may still be unknown.
-pub fn TypeBook.knows(b: TypeBook, data_type: NodeId) -> bool { b.kind_of(data_type) is .Some(_) }
+pub fn TypeBook.knows(b: TypeBook, data_type: NodeId) -> bool { type_kind(b, data_type) is .Some(_) }
 
 /// The name of an enumeration's value, or of an option set's bit, counted from 0.
 pub fn TypeBook.name_of(b: TypeBook, data_type: NodeId, value: i64) -> Option<str> {
@@ -231,7 +231,7 @@ pub fn TypeBook.field_type(b: TypeBook, data_type: NodeId, name: str) -> Option<
 pub fn TypeBook.decode(b: TypeBook, x: ExtensionObject, limits: Limits) -> Record fails { RecordError } {
     let data_type = b.encodings.get(x.type_id) ?? { fail .UnknownType(x.type_id.clone()) }
     let .Binary(raw) = x.body else { fail .Decode(DecodeError { fault: .WrongType, at: 0 }) }
-    let id = match b.kind_of(data_type) {
+    let id = match type_kind(b, data_type) {
         .Some(.Structure(id)) => id
         _ => fail .UnknownType(data_type.clone())
     }
@@ -354,7 +354,7 @@ pub fn TypeBook.encode(b: TypeBook, r: Record, limits: Limits) -> ExtensionObjec
     if b.entries.get_view(r.data_type) is .Some(entry) && entry.layout is .Some(layout) { type_id = layout.default_encoding_id.clone() }
     // Option sets have no definition that could say it.
     for (encoding, data_type) in b.encodings.entries() { if type_id.is_null() && data_type == r.data_type { type_id = encoding.clone() } }
-    let id = match b.kind_of(r.data_type) {
+    let id = match type_kind(b, r.data_type) {
         .Some(.Structure(id)) => id
         _ => fail .UnknownType(r.data_type.clone())
     }
