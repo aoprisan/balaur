@@ -2,11 +2,12 @@
  * The second argument is a folder with its certificate and key, server.der and server.key, and with
  * trusted/client.der, the client that it lets in. It knows one user: user, with password1, or with the
  * certificate trusted/user.der.
- * Under Objects it has 1:Numbers with the Int32 variable 1:Level, which can be written. Its limits
- * are low, so that a client has to split its requests. */
+ * Under Objects it has 1:Numbers with the Int32 variable 1:Level and the structure 1:Pump, of a type that
+ * only this server has, without a node for its encoding. Both can be written. Its limits are low, so that a client has to split its requests. */
 #include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -20,6 +21,59 @@ static UA_ByteString load(const char *folder, const char *name) {
     if(status == UA_STATUSCODE_GOOD) out.length = fread(out.data, 1, out.length, f);
     fclose(f);
     return out;
+}
+
+typedef struct {
+    UA_String name;
+    UA_Double speed;
+    UA_ServerState mode;
+    UA_Range limits;
+    size_t readings_size;
+    UA_Float *readings;
+    UA_String *note;
+    UA_UInt32 *serial;
+} Pump;
+
+#define AFTER(field, before, type) (UA_Byte)(offsetof(Pump, field) - offsetof(Pump, before) - sizeof(type))
+
+static UA_DataTypeMember pump_members[7];
+static UA_DataType pump_type;
+static UA_DataTypeArray pump_types = {NULL, 1, &pump_type, false};
+
+static void describe_pump(void) {
+    const UA_DataTypeMember members[7] = {
+        {UA_TYPENAME("Name") &UA_TYPES[UA_TYPES_STRING], 0, false, false},
+        {UA_TYPENAME("Speed") &UA_TYPES[UA_TYPES_DOUBLE], AFTER(speed, name, UA_String), false, false},
+        {UA_TYPENAME("Mode") &UA_TYPES[UA_TYPES_SERVERSTATE], AFTER(mode, speed, UA_Double), false, false},
+        {UA_TYPENAME("Limits") &UA_TYPES[UA_TYPES_RANGE], AFTER(limits, mode, UA_ServerState), false, false},
+        {UA_TYPENAME("Readings") &UA_TYPES[UA_TYPES_FLOAT], AFTER(readings_size, limits, UA_Range), true, false},
+        {UA_TYPENAME("Note") &UA_TYPES[UA_TYPES_STRING], AFTER(note, readings, void *), false, true},
+        {UA_TYPENAME("Serial") &UA_TYPES[UA_TYPES_UINT32], AFTER(serial, note, void *), false, true},
+    };
+    memcpy(pump_members, members, sizeof(members));
+    pump_type = (UA_DataType){
+        UA_TYPENAME("PumpType") {1, UA_NODEIDTYPE_NUMERIC, {3000}}, {1, UA_NODEIDTYPE_NUMERIC, {3001}},
+        {1, UA_NODEIDTYPE_NUMERIC, {3002}}, sizeof(Pump), UA_DATATYPEKIND_OPTSTRUCT, false, false, 7, pump_members};
+}
+
+static UA_StatusCode add_pump(UA_Server *server, UA_NodeId folder) {
+    UA_DataTypeAttributes type = UA_DataTypeAttributes_default;
+    type.displayName = UA_LOCALIZEDTEXT("", "PumpType");
+    UA_StatusCode status = UA_Server_addDataTypeNode(
+        server, pump_type.typeId, UA_NS0ID(STRUCTURE), UA_NS0ID(HASSUBTYPE), UA_QUALIFIEDNAME(1, "PumpType"), type, NULL, NULL);
+    if(status != UA_STATUSCODE_GOOD) return status;
+    UA_Float readings[2] = {1.0f, 2.0f};
+    UA_UInt32 serial = 7;
+    Pump value = {UA_STRING("P1"), 1.5, UA_SERVERSTATE_FAILED, {0.0, 9.0}, 2, readings, NULL, &serial};
+    UA_VariableAttributes pump = UA_VariableAttributes_default;
+    pump.displayName = UA_LOCALIZEDTEXT("", "Pump");
+    pump.dataType = pump_type.typeId;
+    pump.valueRank = UA_VALUERANK_SCALAR;
+    pump.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    UA_Variant_setScalar(&pump.value, &value, &pump_type);
+    return UA_Server_addVariableNode(
+        server, UA_NODEID_STRING(1, "Pump"), folder, UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Pump"),
+        UA_NS0ID(BASEDATAVARIABLETYPE), pump, NULL, NULL);
 }
 
 static UA_StatusCode add_nodes(UA_Server *server) {
@@ -36,9 +90,10 @@ static UA_StatusCode add_nodes(UA_Server *server) {
     level.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
     level.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
     UA_Variant_setScalar(&level.value, &zero, &UA_TYPES[UA_TYPES_INT32]);
-    return UA_Server_addVariableNode(
+    status = UA_Server_addVariableNode(
         server, UA_NODEID_STRING(1, "Level"), folder, UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Level"),
         UA_NS0ID(BASEDATAVARIABLETYPE), level, NULL, NULL);
+    return status == UA_STATUSCODE_GOOD ? add_pump(server, folder) : status;
 }
 
 int main(int argc, char **argv) {
@@ -63,6 +118,8 @@ int main(int argc, char **argv) {
     config->maxNodesPerBrowse = 3;
     config->maxNodesPerTranslateBrowsePathsToNodeIds = 2;
     config->maxReferencesPerNode = 4;
+    describe_pump();
+    config->customDataTypes = &pump_types;
     status = add_nodes(server);
     if(status == UA_STATUSCODE_GOOD) status = UA_Server_runUntilInterrupt(server);
     UA_Server_delete(server);

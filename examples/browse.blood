@@ -6,6 +6,7 @@ namespace examples.browse
 /// Most nodes to show, in case the server is large.
 priv const MAX_NODES: u64 = 2000
 priv const MAX_VALUE: u64 = 80
+priv const MAX_RECORD: u64 = 200
 
 priv struct Entry {
     priv node: balaur.NodeId
@@ -14,6 +15,8 @@ priv struct Entry {
     /// Where its children are in the list.
     priv children: Vec<u64>
     priv value: Option<balaur.DataValue>
+    /// The value, if it's a structure that the server describes.
+    priv record: Option<str> = .None
 }
 
 /// The nodes below Objects, down to `depth` levels. Each level takes as few requests as possible.
@@ -46,7 +49,7 @@ priv fn collect(mut s: balaur.Session, depth: u64) -> Vec<Entry>
     all
 }
 
-/// One Read for all variables. A value that can't be read has its own status.
+/// One Read for all variables, and some more if there are structures among the values. A value that can't be read has its own status.
 priv fn read_values(mut s: balaur.Session, mut all: Vec<Entry>)
     needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { balaur.ClientError } {
     let variables: Vec<u64> = []
@@ -58,7 +61,27 @@ priv fn read_values(mut s: balaur.Session, mut all: Vec<Entry>)
         }
     }
     let values = s.read(ask)?
-    for k in 0..variables.len() { all[variables[k]].value = .Some(values[k].clone()) }
+    let all_values: Vec<balaur.Variant> = []
+    let structured: Vec<balaur.NodeId> = []
+    for k in 0..values.len() {
+        if values[k].value is .ExtensionObject(_) { structured.push(ask[k].node_id.clone()) }
+        all_values.push(values[k].value.clone())
+    }
+    let book = balaur.TypeBook.new()
+    s.learn_values(mut book, all_values)?
+    // For servers without nodes for their encodings.
+    s.learn_variables(mut book, structured)?
+    for k in 0..variables.len() {
+        all[variables[k]].value = .Some(values[k].clone())
+        if values[k].value is .ExtensionObject(x) && (try book.decode(x, balaur.Limits {})) is .Ok(r) {
+            all[variables[k]].record = .Some(examples.text.record_text(book, r))
+        }
+    }
+}
+
+priv fn shown(e: Entry, v: balaur.DataValue) -> str {
+    if e.record is .Some(r) { return examples.text.printable(r, MAX_RECORD) }
+    examples.text.printable(examples.text.text_of(v.value), MAX_VALUE)
 }
 
 priv fn print(all: [Entry], i: u64, depth: u64, mut out: str) {
@@ -66,7 +89,7 @@ priv fn print(all: [Entry], i: u64, depth: u64, mut out: str) {
     for _ in 0..depth { out.push("  ") }
     out.push("${examples.text.printable(e.name, MAX_VALUE)}  [${examples.text.printable("${e.node}", MAX_VALUE)}]")
     if e.value is .Some(v) {
-        if !v.status.is_bad() { out.push(" = ${examples.text.printable(examples.text.text_of(v.value), MAX_VALUE)}") }
+        if !v.status.is_bad() { out.push(" = ${shown(e, v)}") }
         if !v.status.is_good() { out.push("  (${v.status})") }
     }
     out.push("\n")

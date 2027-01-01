@@ -2741,3 +2741,155 @@ impl balaur.Codec for DataChangeFilter {
 impl balaur.Structure for DataChangeFilter {
     fn binary_id() -> u32 { 724 }
 }
+
+@derive(Copy, Eq, Show)
+pub enum StructureType {
+    Structure
+    StructureWithOptionalFields
+    Union
+    StructureWithSubtypedValues
+    UnionWithSubtypedValues
+    /// A value that the schema doesn't define, kept as it came.
+    Other(i32)
+}
+
+impl balaur.Codec for StructureType {
+    fn encode(x: StructureType, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        let value: i32 = match x {
+            .Structure => 0
+            .StructureWithOptionalFields => 1
+            .Union => 2
+            .StructureWithSubtypedValues => 3
+            .UnionWithSubtypedValues => 4
+            .Other(n) => n
+        }
+        balaur.Codec.encode(value, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> StructureType fails { balaur.DecodeError } {
+        let value: i32 = balaur.Codec.decode(mut d)?
+        match value {
+            0 => .Structure
+            1 => .StructureWithOptionalFields
+            2 => .Union
+            3 => .StructureWithSubtypedValues
+            4 => .UnionWithSubtypedValues
+            n => .Other(n)
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct StructureField {
+    pub name: Option<str> = .None
+    pub description: balaur.LocalizedText = balaur.LocalizedText {}
+    pub data_type: balaur.NodeId = balaur.NodeId {}
+    pub value_rank: i32 = 0
+    pub array_dimensions: Option<Vec<u32>> = .None
+    pub max_string_length: u32 = 0
+    pub is_optional: bool = false
+}
+
+impl balaur.Codec for StructureField {
+    fn encode(x: StructureField, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.name, mut e)?
+        balaur.Codec.encode(x.description, mut e)?
+        balaur.Codec.encode(x.data_type, mut e)?
+        balaur.Codec.encode(x.value_rank, mut e)?
+        e.array(x.array_dimensions)?
+        balaur.Codec.encode(x.max_string_length, mut e)?
+        balaur.Codec.encode(x.is_optional, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> StructureField fails { balaur.DecodeError } {
+        let out = StructureField {}
+        out.name = balaur.Codec.decode(mut d)?
+        out.description = balaur.Codec.decode(mut d)?
+        out.data_type = balaur.Codec.decode(mut d)?
+        out.value_rank = balaur.Codec.decode(mut d)?
+        out.array_dimensions = d.array()?
+        out.max_string_length = balaur.Codec.decode(mut d)?
+        out.is_optional = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for StructureField {
+    fn binary_id() -> u32 { 14844 }
+}
+
+@derive(Eq, Show)
+pub struct StructureDefinition {
+    pub default_encoding_id: balaur.NodeId = balaur.NodeId {}
+    pub base_data_type: balaur.NodeId = balaur.NodeId {}
+    pub structure_type: StructureType = .Structure
+    pub fields: Option<Vec<StructureField>> = .None
+}
+
+impl balaur.Codec for StructureDefinition {
+    fn encode(x: StructureDefinition, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.default_encoding_id, mut e)?
+        balaur.Codec.encode(x.base_data_type, mut e)?
+        balaur.Codec.encode(x.structure_type, mut e)?
+        e.array(x.fields)?
+    }
+    fn decode(mut d: balaur.Decoder) -> StructureDefinition fails { balaur.DecodeError } {
+        let out = StructureDefinition {}
+        out.default_encoding_id = balaur.Codec.decode(mut d)?
+        out.base_data_type = balaur.Codec.decode(mut d)?
+        out.structure_type = balaur.Codec.decode(mut d)?
+        out.fields = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for StructureDefinition {
+    fn binary_id() -> u32 { 122 }
+}
+
+@derive(Eq, Show)
+pub struct EnumField {
+    pub value: i64 = 0
+    pub display_name: balaur.LocalizedText = balaur.LocalizedText {}
+    pub description: balaur.LocalizedText = balaur.LocalizedText {}
+    pub name: Option<str> = .None
+}
+
+impl balaur.Codec for EnumField {
+    fn encode(x: EnumField, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.value, mut e)?
+        balaur.Codec.encode(x.display_name, mut e)?
+        balaur.Codec.encode(x.description, mut e)?
+        balaur.Codec.encode(x.name, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> EnumField fails { balaur.DecodeError } {
+        let out = EnumField {}
+        out.value = balaur.Codec.decode(mut d)?
+        out.display_name = balaur.Codec.decode(mut d)?
+        out.description = balaur.Codec.decode(mut d)?
+        out.name = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for EnumField {
+    fn binary_id() -> u32 { 14845 }
+}
+
+@derive(Eq, Show)
+pub struct EnumDefinition {
+    pub fields: Option<Vec<EnumField>> = .None
+}
+
+impl balaur.Codec for EnumDefinition {
+    fn encode(x: EnumDefinition, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        e.array(x.fields)?
+    }
+    fn decode(mut d: balaur.Decoder) -> EnumDefinition fails { balaur.DecodeError } {
+        let out = EnumDefinition {}
+        out.fields = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for EnumDefinition {
+    fn binary_id() -> u32 { 123 }
+}

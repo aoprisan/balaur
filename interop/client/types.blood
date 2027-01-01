@@ -1,0 +1,94 @@
+/// Structures that the server defines itself.
+namespace interop_client
+
+/// The structured values below Objects.
+priv fn structures_in(mut s: balaur.Session) -> Vec<(str, balaur.NodeId, balaur.ExtensionObject)>
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
+    let names: Vec<str> = []
+    let nodes: Vec<balaur.NodeId> = []
+    let seen: Set<balaur.NodeId> = Set.new()
+    let level = [objects()].to_vec()
+    while level.len() > 0 {
+        let ask: Vec<balaur.ua.BrowseDescription> = []
+        for n in level { ask.push(balaur.children_of(n)) }
+        level = []
+        for found in s.browse(ask) catch { e => fail broken("types", "$e") } {
+            for r in found.references {
+                if seen.contains(r.node_id.node) { continue }
+                seen.insert(r.node_id.node.clone())
+                level.push(r.node_id.node.clone())
+                if r.node_class == .Variable { names.push(r.browse_name.name.clone() ?? ""); nodes.push(r.node_id.node.clone()) }
+            }
+        }
+    }
+    let ask: Vec<balaur.ua.ReadValueId> = []
+    for n in nodes { ask.push(balaur.value_of(n)) }
+    let values = s.read(ask) catch { e => fail broken("types", "$e") }
+    let out: Vec<(str, balaur.NodeId, balaur.ExtensionObject)> = []
+    for i in 0..values.len() {
+        match values[i].value {
+            .ExtensionObject(x) => out.push((names[i].clone(), nodes[i].clone(), x.clone()))
+            .Array(a) => if a.values is .ExtensionObject(items) { for x in items ?? [] { out.push((names[i].clone(), nodes[i].clone(), x.clone())) } }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The structure to change, one of its fields, and the next value of that.
+priv fn changed(r: balaur.Record) -> Option<balaur.Record> {
+    let out = r.clone()
+    if r.get("Speed") is .Some(.Plain(.Double(x))) { out.set("Speed", .Plain(.Double(x + 1.0))); return .Some(out) }
+    if r.get("foo") is .Some(.Plain(.Text(x))) { out.set("foo", .Plain(.Text(.Some("${x ?? ""}!")))); return .Some(out) }
+    .None
+}
+
+/// Every structure that the server shows is read, and written from its fields again: it has to be the same bytes.
+/// Then a field of one that only this server knows is changed.
+priv fn exercise_types(mut s: balaur.Session) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let found = structures_in(mut s)?
+    let limits = balaur.Limits {}
+    let book = balaur.TypeBook.new()
+    let nodes: Vec<balaur.NodeId> = []
+    let values: Vec<balaur.Variant> = []
+    for (_, node, x) in found { nodes.push(node.clone()); values.push(.ExtensionObject(x.clone())) }
+    s.learn_values(mut book, values) catch { e => fail broken("types", "$e") }
+    // open62541 makes no nodes for encodings by itself, but the variable says its type.
+    s.learn_variables(mut book, nodes) catch { e => fail broken("types", "$e") }
+    let same: u64 = 0
+    let unknown: Vec<str> = []
+    let own: Option<(str, balaur.NodeId, balaur.Record)> = .None
+    for (name, node, x) in found {
+        let r = book.decode(x, limits) catch {
+            balaur.RecordError.UnknownType(id) => { unknown.push("$name ($id)"); continue }
+            e => fail broken("types", "$name: $e")
+        }
+        let back = book.encode(r, limits) catch { e => fail broken("types", "$name: $e") }
+        if back != x { fail broken("types", "$name: $back instead of $x") }
+        same += 1
+        if r.data_type.namespace_index != 0 && own is .None && changed(r) is .Some(_) { own = .Some((name.clone(), node.clone(), r.clone())) }
+    }
+    let (name, node, r) = own ?? { fail broken("types", "none of the server's own; unknown: $unknown") }
+    let next = changed(r) ?? r.clone()
+    let raw = book.encode(next, limits) catch { e => fail broken("types", "$e") }
+    let status = s.write_value(node, .ExtensionObject(raw)) catch { e => fail broken("types", "$e") }
+    let after = s.read_value(node) catch { e => fail broken("types", "$e") }
+    let .ExtensionObject(x) = after.value else { fail broken("types", "$after") }
+    let read = book.decode(x, limits) catch { e => fail broken("types", "$e") }
+    if !status.is_good() || read != next || read == r { fail broken("types", "$name: wrote $next, $status, read $read") }
+    let named: Vec<str> = []
+    for f in read.fields {
+        let .Some(t) = book.field_type(read.data_type, f.name) else { continue }
+        if f.value is .Plain(.Int32(n)) && book.name_of(t, n.to_i64()) is .Some(text) { named.push("${f.name} is $text") }
+    }
+    if named.len() == 0 { fail broken("types", "$name: no enumeration") }
+    let strange = if unknown.len() == 0 { "" } else { "; not described by the server: ${unknown.len()}, such as ${unknown[0]}" }
+    say("types: ok, $same structures written again as the same bytes$strange; $name changed, its ${named[0]}")
+}
+
+priv fn exercise_types_at(url: str) needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let s = balaur.Session.open(url, .Anonymous, balaur.SessionConfig {}) catch { e => fail broken("types", "$e") }
+    let result = try exercise_types(mut s)
+    let _ = s.close()
+    result?
+}

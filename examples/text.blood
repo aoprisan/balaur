@@ -39,3 +39,24 @@ pub fn text_of(v: balaur.Variant) -> str {
         _ => "$v"
     }
 }
+
+/// A structure as `{Name: P1, Mode: On}`, with the names that the server gave its enumerations.
+pub fn record_text(book: balaur.TypeBook, r: balaur.Record) -> str {
+    let out = "{"
+    for i in 0..r.fields.len() {
+        let f = r.fields[i]
+        if i > 0 { out.push(", ") }
+        out.push("${f.name}: ")
+        match f.value {
+            .Nested(x) => out.push(record_text(book, x))
+            .NestedArray(a) => out.push("(array of ${(a.items ?? []).len()})")
+            .Plain(v) => {
+                let named: Option<str> = .None
+                if v is .Int32(n) && book.field_type(r.data_type, f.name) is .Some(t) { named = book.name_of(t, n.to_i64()) }
+                out.push(named ?? text_of(v))
+            }
+        }
+    }
+    out.push("}")
+    out
+}

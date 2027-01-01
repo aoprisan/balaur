@@ -26,6 +26,7 @@ blood run examples.subscribe.main -- opc.tcp://localhost:4840 60 /0:Server/0:Ser
 ```
 
 It prints each change for a minute, and reconnects if the connection breaks. Node ids such as `"ns=2;s=Pump"` work, too.
+Structures that only the server knows are shown with their fields by `browse`; [types](docs/types.md) tells how to read and write them.
 
 ```sh
 mkdir me && OPCUA_PASSWORD=... blood run examples.secure.main -- opc.tcp://localhost:4840 me miha

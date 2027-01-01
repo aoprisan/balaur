@@ -45,6 +45,8 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - `Session` owns a `Connection`. Services use `exchange`, which adds the request header and turns
   faults into errors. Test them against `ToyLink` in `toy_server_tests.blood` and `toy_subscriptions_tests.blood`.
   `toy_socket_tests.blood` puts that server behind a socket. It stays test code: a real server would be a package of its own.
+- `TypeBook` in `records.blood` decodes structures that the server defines. Decoding is pure; `Session.learn_*` asks.
+  Definitions are hostile input, too: every structure and field counts against `Limits.max_elements` (`docs/types.md`).
 - `Feed` in `subscription.blood` holds a session's subscriptions, and `Sequencer` (pure) the order of their
   messages. Every sequence number leaves it as a message or as lost.
 
@@ -53,6 +55,7 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - Continuation points never reach the caller, and every path out of a browse releases them, late
   answers included.
 - Null (length -1) and empty are different values; keep them distinct.
+- In a `StructureField`, `is_optional` means "may be a subtype" if the structure type is one of the two with subtyped values.
 - Numeric ids come from `NodeIds.csv` through codegen, never from memory. Generated files are
   committed, marked as generated, and never edited by hand.
 - `priv fn Type.method` is visible only in its own file. Helpers that several files share are free

@@ -5,7 +5,7 @@ namespace codegen
 ///
 /// Events and alarms are out of scope, so an EventNotificationList stays an undecoded
 /// ExtensionObject.
-priv const ROOTS: [str; 49] = [
+priv const ROOTS: [str; 51] = [
     "ServiceFault"
     "OpenSecureChannelRequest"
     "OpenSecureChannelResponse"
@@ -55,10 +55,12 @@ priv const ROOTS: [str; 49] = [
     "DataChangeNotification"
     "StatusChangeNotification"
     "DataChangeFilter"
+    "StructureDefinition"
+    "EnumDefinition"
 ]
 
 /// Well-known nodes, by their name in NodeIds.csv.
-priv const NODES: [str; 26] = [
+priv const NODES: [str; 35] = [
     "References"
     "HierarchicalReferences"
     "NonHierarchicalReferences"
@@ -69,6 +71,15 @@ priv const NODES: [str; 26] = [
     "HasProperty"
     "HasComponent"
     "Aggregates"
+    "HasEncoding"
+    "Structure"
+    "BaseDataType"
+    "Number"
+    "UInteger"
+    "Enumeration"
+    "Decimal"
+    "OptionSet"
+    "Union"
     "RootFolder"
     "ObjectsFolder"
     "TypesFolder"

@@ -42,6 +42,9 @@ After the steps of phase 2, in a session with an anonymous login:
 8. Do nothing but `poll` for 4.5 s, with a session timeout of 2 s on open62541 and 5 s on the others,
    then read.
 
+9. Read every structure below Objects, learn the types, and write each again from its fields: the bytes have to be the
+   same. Then change a field of a structure that only this server knows, and read it back. See [types](types.md).
+
 The browse example was run against all three.
 
 ## What phase 4 runs
@@ -84,6 +87,9 @@ lists. The servers' keys have 2048 bits, open62541's 4096.
 
 ## What differs between servers
 
+- **asyncua doesn't describe the standard's own structures**, such as `Argument` or `ServerStatusDataType`: they have
+  no DataTypeDefinition there. `x.decode_as<balaur.ua.Argument>(..)` reads those. open62541 and Milo describe them.
+- open62541 makes no node for the encoding of a type that an application adds, so only `learn_variables` finds that type.
 - **A percent deadband needs a variable with an `EURange`, and asyncua doesn't say so**: it accepts the filter for
   any variable with `Good`. open62541 answers `BadMonitoredItemFilterUnsupported`.
 - **asyncua doesn't mark a queue overflow**: it kept 3 of 10 values and never sets the bit. Its source
