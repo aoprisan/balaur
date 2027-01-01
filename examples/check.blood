@@ -93,7 +93,7 @@ priv fn changes(mut s: balaur.Session) needs { balaur.Link, balaur.UaCrypto, std
     let until = std.sys.Clock.now() + 3_000_000_000
     while std.sys.Clock.now() < until { if s.next_notice(500)? is .Some(.Data(d)) { n += d.values.len() } }
     say("changes of the clock in 3 s: $n")
-    let item = balaur.watch_alarms(balaur.NodeId.numeric(0, balaur.ids.SERVER)) catch { _ => return }
+    let item = balaur.watch_alarms(balaur.NodeId.numeric(0, balaur.ids.SERVER)) catch { e => fail balaur.ClientError.Channel(.Encode(e)) }
     let made = s.monitor(key, [item]) catch { balaur.MonitorError { error, .. } => fail error }
     say("events and alarms: ${made[0].status}")
 }
