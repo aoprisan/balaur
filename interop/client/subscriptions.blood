@@ -68,6 +68,23 @@ priv fn values_to(mut s: balaur.Session, last: i32) -> str needs { balaur.Link, 
 
 priv fn expect(step: str, got: str, wanted: str) fails { Broken } { if got != wanted { fail broken(step, "got $got, not $wanted") } }
 
+/// A disabled item says nothing, and then begins with the current value.
+priv fn pause(mut p: Pair, key: balaur.Subscription, handle: u32, node: balaur.NodeId)
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
+    let off = p.watcher.set_monitoring(key, [handle, 4_000_000_000], .Disabled) catch { e => fail broken("pause", "$e") }
+    if !off[0].is_good() || !off[1].is_bad() { fail broken("pause", "$off") }
+    for n in 20..23i32 { put(mut p.writer, node, n)? }
+    if (p.watcher.next_notice(2500) catch { e => fail broken("pause", "$e") }) is .Some(n) { fail broken("pause", "$n") }
+    let on = p.watcher.set_monitoring(key, [handle], .Reporting) catch { e => fail broken("go on", "$e") }
+    if !on[0].is_good() { fail broken("go on", "$on") }
+    // Milo sometimes begins with its last sample from before the pause.
+    let got = values_to(mut p.watcher, 22)?
+    if got != "19 22 " { expect("after the pause", got, "22 ")? }
+    // The next steps count from here.
+    put(mut p.writer, node, 19)?
+    expect("after the pause", values_to(mut p.watcher, 19)?, "19 ")?
+}
+
 priv fn use_pair(mut p: Pair, level: str, who: balaur.Identity) -> balaur.Fate
     needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
     let node = find(mut p.writer, level)?
@@ -123,10 +140,11 @@ priv fn use_pair(mut p: Pair, level: str, who: balaur.Identity) -> balaur.Fate
     else { say("queue overflow: ok, $got") }
     let changed = p.watcher.modify_items(key, [balaur.ItemChange { handle: made[0].handle, queue_size: 5 }]) catch { e => fail broken("modify item", "$e") }
     if !changed[0].status.is_good() || changed[0].queue_size != 5 { fail broken("modify item", "$changed") }
+    pause(mut p, key, made[0].handle, node)?
     let gone = p.watcher.unmonitor(key, [made[0].handle, made[1].handle]) catch { e => fail broken("unmonitor", "$e") }
     if !gone[0].is_good() || !gone[1].is_bad() { fail broken("unmonitor", "$gone") }
     p.watcher.unsubscribe([key]) catch { e => fail broken("unsubscribe", "$e") }
-    say("modify, stop and delete: ok; a missing node is ${made[1].status}")
+    say("modify, pause, stop and delete: ok; a missing node is ${made[1].status}")
 
     // Only changes of more than 5.
     let key = p.watcher.subscribe(FAST) catch { e => fail broken("subscribe", "$e") }

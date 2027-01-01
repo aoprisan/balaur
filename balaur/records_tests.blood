@@ -262,6 +262,24 @@ test "property: random bytes never trap, and what decodes encodes" {
     }
 }
 
+test "learning that breaks off leaves nothing half known" {
+    // Each request of learning in turn: references to encodings, then definitions and supertypes, level by level.
+    for k in 0..5u64 {
+        let config = ToyConfig { types: r_types()?, mischief: .Some((3 + k, .Fault(balaur.status.BAD_TIMEOUT.code))) }
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config) } {
+            let value = r_book(r_types()?).encode(r_outer(), Limits {})?
+            let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+            let book = TypeBook.new()
+            let first = try s.learn_values(mut book, [.ExtensionObject(value.clone())])
+            let between = book.entries.len()
+            let second = try s.learn_values(mut book, [.ExtensionObject(value.clone())])
+            let _ = s.close()
+            assert first is .Err(.Fault(_)) && between == 1 && second == .Ok(())
+            assert book.decode(value, Limits {})? == r_outer()
+        }
+    }
+}
+
 test "a session learns the types of a value, and what's inside them" {
     provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { types: r_types()? }) } {
         let value = r_book(r_types()?).encode(r_outer(), Limits {})?

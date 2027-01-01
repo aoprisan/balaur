@@ -557,7 +557,19 @@ pub fn Session.learn_variables(mut s: Session, mut book: TypeBook, variables: [N
 }
 
 /// Learns types by their own ids, such as a variable's DataType attribute, and the types of their fields.
+/// If it fails, the book knows what it knew before.
 pub fn Session.learn_types(mut s: Session, mut book: TypeBook, types: [NodeId]) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let fresh: Vec<NodeId> = []
+    learn(mut s, mut book, types, mut fresh) catch { e => {
+        // Otherwise nobody would ask for their fields and supertypes again.
+        for t in fresh { book.entries.remove(t) ?? { continue } }
+        for (encoding, t) in book.encodings.entries() { if fresh.contains(t) { book.encodings.remove(encoding) ?? { continue } } }
+        fail e
+    } }
+    settle(mut book)
+}
+
+priv fn learn(mut s: Session, mut book: TypeBook, types: [NodeId], mut fresh: Vec<NodeId>) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let wanted = Wanted.new()
     for t in types { want(t, book, mut wanted) }
     while wanted.list.len() > 0 {
@@ -583,7 +595,10 @@ pub fn Session.learn_types(mut s: Session, mut book: TypeBook, types: [NodeId]) 
                 entries[i].parent = parents[next].clone()
                 next += 1
             }
-            if book.entries.len() < MAX_TYPES { book.entries.insert(batch[i].clone(), entries[i].clone()) }
+            if book.entries.len() < MAX_TYPES {
+                book.entries.insert(batch[i].clone(), entries[i].clone())
+                fresh.push(batch[i].clone())
+            }
         }
         if book.entries.len() >= MAX_TYPES { break }
         for e in entries {
@@ -591,7 +606,6 @@ pub fn Session.learn_types(mut s: Session, mut book: TypeBook, types: [NodeId]) 
             if e.layout is .Some(layout) { for f in layout.fields ?? [] { want(f.data_type, book, mut wanted) } }
         }
     }
-    settle(mut book)
 }
 
 priv fn want(t: NodeId, book: TypeBook, mut wanted: Wanted) {

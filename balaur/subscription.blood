@@ -409,6 +409,35 @@ priv fn remote_id(x: SubscriptionState, handle: u32) -> u32 {
     x.items[at].id ?? 0
 }
 
+/// Pauses items or lets them go on, one result for each. `.Sampling` goes on filling the queue without sending
+/// anything, as `set_publishing` does for a whole subscription. `.Disabled` stops looking at the value, too, and the server
+/// deletes what is still in the queue. Coming back from there, the first value is sent at once. A subscription
+/// that has to be created anew keeps the mode.
+pub fn Session.set_monitoring(mut s: Session, subscription: Subscription, handles: [u32], mode: balaur.ua.MonitoringMode) -> Vec<StatusCode>
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let size = batch_size(s, s.limits.monitored_items)
+    let out: Vec<StatusCode> = []
+    while out.len() < handles.len() {
+        let from = out.len()
+        let end = std.num.min<u64>(handles.len(), from + size)
+        let i = state_of(s, subscription)?
+        let ids: Vec<u32> = []
+        for h in handles[from..end] { ids.push(remote_id(s.feed.all[i], h)) }
+        let a: balaur.ua.SetMonitoringModeResponse = exchange(mut s, balaur.ua.SetMonitoringModeRequest {
+            subscription_id: s.feed.all[i].terms.id, monitoring_mode: mode, monitored_item_ids: .Some(ids),
+        })?
+        let results = a.results ?? []
+        if results.len() != end - from { fail .BadResponse }
+        let i = state_of(s, subscription)?
+        for k in 0..results.len() {
+            if results[k].is_bad() { continue }
+            if s.feed.all[i].items.find_index({ x => x.handle == handles[from + k] }) is .Some(at) { s.feed.all[i].items[at].item.mode = mode }
+        }
+        out.append_move(results)
+    }
+    out
+}
+
 /// Stops watching items, one result for each. Values that the server has already sent can still come.
 pub fn Session.unmonitor(mut s: Session, subscription: Subscription, handles: [u32]) -> Vec<StatusCode>
     needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {

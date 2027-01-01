@@ -59,7 +59,9 @@ One session writes a variable, another watches it, with an interval of 100 ms:
 1. Five changes, one after the other, then three seconds without any.
 2. Three changes while nobody listens, then `reconnect`. The session has to be the same, the first message
    has to come by Republish, and no value may be missing.
-3. Publishing off and on, new settings, and a second subscription with an item that doesn't exist.
+3. Publishing off and on, new settings, and a second subscription with an item that doesn't exist. One item is paused while
+   its value changes three times: then only the newest value arrives.
+   Milo sometimes sent its last sample from before the pause once more, and then the newest.
 4. Ten changes in one interval with a queue of three. open62541 marked the overflow.
 5. Six changes with an absolute deadband of 5, of which only the three larger ones may arrive.
 6. Changes for 9 s without a sign of life from the watching session, longer than its timeout, then
