@@ -2,8 +2,8 @@
  * The second argument is a folder with its certificate and key, server.der and server.key, and with
  * trusted/client.der, the client that it lets in. It knows one user: user, with password1, or with the
  * certificate trusted/user.der.
- * Under Objects it has 1:Numbers with the Int32 variable 1:Level and the structure 1:Pump, of a type that
- * only this server has, without a node for its encoding. Both can be written. Its limits are low, so that a client has to split its requests. */
+ * Under Objects it has 1:Numbers with the Int32 variable 1:Level, the array 1:Series and the structure 1:Pump, of a
+ * type that only this server has, without a node for its encoding. All can be written. Its limits are low, so that a client has to split its requests. */
 #include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
@@ -93,6 +93,18 @@ static UA_StatusCode add_nodes(UA_Server *server) {
     status = UA_Server_addVariableNode(
         server, UA_NODEID_STRING(1, "Level"), folder, UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Level"),
         UA_NS0ID(BASEDATAVARIABLETYPE), level, NULL, NULL);
+    if(status != UA_STATUSCODE_GOOD) return status;
+    UA_Int32 numbers[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    UA_UInt32 length = 10;
+    UA_VariableAttributes series = level;
+    series.displayName = UA_LOCALIZEDTEXT("", "Series");
+    series.valueRank = UA_VALUERANK_ONE_DIMENSION;
+    series.arrayDimensions = &length;
+    series.arrayDimensionsSize = 1;
+    UA_Variant_setArray(&series.value, numbers, 10, &UA_TYPES[UA_TYPES_INT32]);
+    status = UA_Server_addVariableNode(
+        server, UA_NODEID_STRING(1, "Series"), folder, UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Series"),
+        UA_NS0ID(BASEDATAVARIABLETYPE), series, NULL, NULL);
     return status == UA_STATUSCODE_GOOD ? add_pump(server, folder) : status;
 }
 
@@ -118,6 +130,7 @@ int main(int argc, char **argv) {
     config->maxNodesPerBrowse = 3;
     config->maxNodesPerTranslateBrowsePathsToNodeIds = 2;
     config->maxReferencesPerNode = 4;
+    config->maxNodesPerRegisterNodes = 2;
     describe_pump();
     config->customDataTypes = &pump_types;
     status = add_nodes(server);

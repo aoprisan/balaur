@@ -3,8 +3,8 @@
 The second argument is a folder with its certificate and key, server.pem and server.key, and with
 trusted/, the clients that it lets in. It knows one user: user, with password1, or with the
 certificate trusted/user.der.
-Under Objects it has 1:Numbers with the Int32 variable 1:Level, and the structure 1:Pump, of a type
-that only this server has. Both can be written.
+Under Objects it has 1:Numbers with the Int32 variable 1:Level, the array 1:Series and the structure 1:Pump, of a type
+that only this server has. All can be written.
 """
 
 import asyncio
@@ -70,6 +70,8 @@ async def main():
     numbers = await server.nodes.objects.add_folder(1, "Numbers")
     level = await numbers.add_variable(1, "Level", 0, ua.VariantType.Int32)
     await level.set_writable()
+    series = await numbers.add_variable(1, "Series", list(range(10)), ua.VariantType.Int32)
+    await series.set_writable()
     await add_pump(server, numbers)
     async with server:
         await asyncio.Event().wait()

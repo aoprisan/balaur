@@ -9,6 +9,23 @@ pub fn value_of(node: NodeId) -> balaur.ua.ReadValueId {
     balaur.ua.ReadValueId { node_id: node.clone(), attribute_id: balaur.ids.ATTRIBUTE_VALUE }
 }
 
+/// Part of an array, for the `index_range` of a `ReadValueId` or a `WriteValue`: for each dimension the first
+/// and the last index, counted from 0. Strings and ByteStrings count as arrays, too. `.None` if a last index
+/// is below its first one, or if there are no dimensions.
+///
+///     let some = ReadValueId { index_range: balaur.index_range([(0, 9)]), ..balaur.value_of(node) }
+///
+/// A server gives what there is if the last index is too high, and `BadIndexRangeNoData` if the first one is.
+pub fn index_range(dimensions: [(u32, u32)]) -> Option<str> {
+    let parts: Vec<str> = []
+    for (first, last) in dimensions {
+        if last < first { return .None }
+        // "5:5" isn't allowed (Part 4, 7.27).
+        parts.push(if first == last { "$first" } else { "$first:$last" })
+    }
+    if parts.len() == 0 { .None } else { .Some(std.text.join(parts, ",")) }
+}
+
 @derive(Copy, Eq, Show)
 pub struct ReadOptions {
     /// Which times to ask for. They come with Value attributes only.
