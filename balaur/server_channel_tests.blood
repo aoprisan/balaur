@@ -33,17 +33,20 @@ priv fn v_client(mut p: Pair, move e: Event) {
 /// Carries bytes both ways, at most `piece` at once, until there are none.
 priv fn v_carry(mut p: Pair, piece: u64 = 100_000) {
     while p.up.len() + p.down.len() > 0 {
-        if p.up.len() > 0 {
-            let n = std.num.min<u64>(piece, p.up.len())
-            let part = p.up[0..n].to_vec()
-            p.up.drop_front(n)
-            v_serve(mut p, .Received(part))
+        // All that is there now, piece by piece. Taking each from the front of the rest would take time by the square of it.
+        let up = std.mem.replace(mut p.up, [])
+        let at: u64 = 0
+        while at < up.len() {
+            let n = std.num.min<u64>(piece, up.len() - at)
+            v_serve(mut p, .Received(up[at..at + n].to_vec()))
+            at += n
         }
-        if p.down.len() > 0 {
-            let n = std.num.min<u64>(piece, p.down.len())
-            let part = p.down[0..n].to_vec()
-            p.down.drop_front(n)
-            v_client(mut p, .Received(part))
+        let down = std.mem.replace(mut p.down, [])
+        at = 0
+        while at < down.len() {
+            let n = std.num.min<u64>(piece, down.len() - at)
+            v_client(mut p, .Received(down[at..at + n].to_vec()))
+            at += n
         }
     }
 }
