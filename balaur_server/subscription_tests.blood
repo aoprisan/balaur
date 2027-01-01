@@ -226,7 +226,7 @@ test "a subscription outlives its session, for the same user" {
     }
 }
 
-test "without security nobody takes over an anonymous subscription, and it ends by itself" {
+test "without security nobody could take over an anonymous subscription, so it ends with its session" {
     provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         let server_config = t_config()
         server_config.min_session_timeout_ms = 1000
@@ -240,12 +240,10 @@ test "without security nobody takes over an anonymous subscription, and it ends 
             assert t_heard(mut c, 300)? == "1" && Peephole.subscriptions() == 1
             Peephole.cut()
             Peephole.pass(1500)
-            assert Peephole.sessions() == 0 && Peephole.subscriptions() == 1
+            assert Peephole.sessions() == 0 && Peephole.subscriptions() == 0
             let report = c.reconnect(.Anonymous)?
-            assert report.subscriptions[0].fate == .Recreated && Peephole.subscriptions() == 2
+            assert report.subscriptions[0].fate == .Recreated && Peephole.subscriptions() == 1
             assert t_heard(mut c, 300)? == "recreated 1"
-            // 50 cycles of 100 ms after the last request.
-            assert t_heard(mut c, 5000)? == "" && Peephole.subscriptions() == 1
         }
     }
 }
@@ -456,6 +454,8 @@ test "no response is longer than the session's client takes" {
     provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
         let r = r_new(t_config())?
         r.s.sessions[0].max_response = 9000
+        // Another session on the same connection has nothing to do with it.
+        r_ask(mut r, balaur.ua.CreateSessionRequest { max_response_message_size: 1 })?
         let id = r_subscribe(mut r, 1000.0, 10, 100)?.subscription_id
         r_watch(mut r, id, "Any")?
         for n in [4000u64, 4001, 4002, 4003, 20_000] { Values.set(t_id("Any"), t_bytes(n)); r_pass(mut r, 100) }

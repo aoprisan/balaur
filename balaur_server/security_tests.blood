@@ -77,7 +77,7 @@ test "a client has to be known, and to be who it says" {
     }
 }
 
-test "wrong logins are answered late, and five of them lock the client out for a while" {
+test "wrong logins are answered late, and five of them lock that user out for a while" {
     provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
         provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
             provide { ServerLink(t_secure_server(t_secure_config())?) } {
@@ -92,7 +92,9 @@ test "wrong logins are answered late, and five of them lock the client out for a
                     }
                     // The right one starts the count anew.
                     assert t_try(t_miha("balaur"), config).0 == .Some(balaur.StatusCode {})
-                    for _ in 0..4 { assert t_try(.Certificate, config).0 == .Some(denied) }
+                    for _ in 0..4 { assert t_try(t_miha("no"), config).0 == .Some(denied) }
+                    // Of somebody else, so it doesn't count.
+                    assert t_try(.Certificate, config).0 == .Some(denied)
                     assert t_try(t_miha(""), config).0 == .Some(denied)
                     let (status, ms) = t_try(t_miha("balaur"), config)
                     assert status == .Some(denied) && ms >= 1000

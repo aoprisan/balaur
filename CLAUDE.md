@@ -1,6 +1,6 @@
 # balaur
 
-OPC UA client library in Blood (blood-lang.org), and a server on top of it, in progress (`docs/server.md`). `solomonar` is a
+OPC UA client library in Blood (blood-lang.org), and a server on top of it (`docs/server.md`). `solomonar` is a
 separate SOAP library; don't mix them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
 override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocation.md`. For security: `docs/audit.md`.
@@ -77,6 +77,9 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
   list that can't be used is an error, never ignored (`docs/revocation.md`).
 - A package's `caps` have to list everything it `needs`, and dependents pass that on. The workspace doesn't notice when one is missing; `just outside` does.
 - Work and memory for what a server sends have a limit and grow no faster than its size: take from a `VecDeque`, not with `remove(0)` from a long list.
+- The server answers one request at a time: `ServerChannel` rests after each, and goes on with `.Continue` only while there's room for answers. What a client can make the server keep has to be counted
+  somewhere (`limits_tests.blood`), and what it can make it do needs a budget.
+- `Poll` refuses an empty interest with EINVAL: deregister instead.
 - Closures that capture can't be stored: notifications are pull-based, not callbacks.
 
 ## Out of scope

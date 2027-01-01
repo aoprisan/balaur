@@ -2,7 +2,7 @@
 /// the declarations in `sys.blood` with AWS-LC's own headers.
 Package {
     name: "balaur_awslc"
-    version: "0.4.0"
+    version: "0.5.0"
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Env, .Net, .Process, .Stdio]
     deps: [

@@ -1,6 +1,6 @@
 # balaur
 
-An OPC UA (IEC 62541) client library in [Blood](https://github.com/anomalyco/blood).
+An OPC UA (IEC 62541) client library and server in [Blood](https://github.com/anomalyco/blood).
 In Romanian folklore a balaur is a many-headed dragon, ridden by those who learned the right words.
 
 > [!WARNING]
@@ -12,6 +12,9 @@ subscribes, calls methods, follows events and alarms, and reconnects. Unknown se
 [docs/PLAN.md](docs/PLAN.md) for the plan, and [phase0](docs/phase0.md), [phase1](docs/phase1.md),
 [phase2](docs/phase2.md), [phase3](docs/phase3.md), [phase4](docs/phase4.md),
 [phase5](docs/phase5.md) and [phase6](docs/phase6.md) for what was found on the way.
+
+The server is new: sessions, browsing, reading, writing and subscriptions, unsecured or signed and encrypted, with logins. It has no methods, events
+or history. [docs/server.md](docs/server.md) has what it does and what it doesn't.
 
 ## Try it
 
@@ -51,15 +54,24 @@ blood run examples.check.main -- opc.tcp://localhost:4840
 The first calls a method; without its values it says what the method wants. The second shows what is wrong on the server, and every change
 for a minute. The third tries a device without changing anything, and prints a report.
 
+### The server
+
+```sh
+blood run examples.serve.main -- 4840
+```
+
+A tank that fills and empties, for everybody on this computer: watch it with `examples.subscribe.main -- opc.tcp://localhost:4840 60 "ns=2;s=Tank.Level"`.
+`examples/guarded.blood` is the same with security, a trust list and a password. A program makes an `AddressSpace`, sets values, and calls `Host.turn` in a loop.
+
 ## Use it in your project
 
 Without security, `balaur` is enough:
 
 ```sh
-blood pkg add github:aoprisan/balaur@v0.4.0 --path=balaur --caps Clock,Net,Random
+blood pkg add github:aoprisan/balaur@v0.5.0 --path=balaur --caps Clock,Net,Random
 ```
 
-For encrypted connections, write the packages into `package.blood` and run `blood pkg lock`:
+For encrypted connections, or a server, write the packages into `package.blood` and run `blood pkg lock`:
 
 ```blood
 Package {
@@ -68,15 +80,23 @@ Package {
     // Lets functions outside of `main` provide `balaur_awslc.AwsLc`.
     ffi: Ffi { symbols: [] }
     deps: [
-        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.4.0", path: "balaur" }, caps: [.Clock, .Net, .Random] },
-        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.4.0", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
-        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.4.0", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
+        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.5.0", path: "balaur" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_server", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.5.0", path: "balaur_server" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.5.0", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.5.0", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
     ]
     grants: [Grant { via: ["balaur_certs", "tls"], source: .Blood, caps: [.Fs] }]
 }
 ```
 
 v0.1.0 doesn't work as a dependency: it didn't declare the capabilities that it needs.
+
+New in 0.5.0:
+
+- A server, `balaur_server`, and the examples `serve` and `guarded`: [server](docs/server.md).
+- `balaur_certs.Application.server` makes a self-signed certificate that is also good for a server.
+
+Clients need no changes. A `Trust` layer of your own that is to be used for a server has to look at `role` in the question.
 
 New in 0.4.0:
 
@@ -126,6 +146,9 @@ Structures that only the server knows: all three, with and without security, pas
 Alarms, with refreshing: asyncua and open62541, passed; acknowledging and confirming: open62541, passed.
 A restart after which the namespaces have other indices: asyncua, passed.
 
+balaur's server, with asyncua 3.0.1, open62541 1.5.11, Eclipse Milo 1.1.8 and balaur as clients: session, browse, read, write, subscribe, all three policies
+in both modes, anonymously, with a password and with a user's certificate: passed. The official Compliance Test Tool has never seen it.
+
 What exactly was tested: [docs/interop.md](docs/interop.md).
 
 The cryptography is AWS-LC's. `balaur_experimental_crypto` does the same in pure Blood, as an
@@ -141,6 +164,7 @@ just check-bindings   # only the C declarations, against the AWS-LC headers
 just check-timing   # the experimental cryptography under Valgrind
 just gen    # regenerate balaur/ua/ from the official schemas
 just outside   # build the examples in a project of their own, from the last commit, which has to be on GitHub
+just interop-server   # run the foreign clients against balaur's server
 just interop asyncua   # run against a real server; without a name, against all of them
 ```
 

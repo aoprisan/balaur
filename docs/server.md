@@ -84,7 +84,7 @@ channels, renew one-second tokens for some seconds, and get endpoints and server
 
 - `Server` is pure and numbers its lines itself; `Host` is the loop, and the program owns it: `while !done { host.turn(..)? }`. Between two turns
   the program can do what it likes with the server.
-- A client that doesn't take its answers isn't read any more after 1 MiB, and is given up after 10 s without progress.
+- A client that doesn't take its answers isn't served any more when 1 MiB waits for it, and is given up after 10 s without progress.
 - Before closing, the host waits up to one second for the client to close first. Otherwise TCP can destroy the Error message that the client is to read.
 - The server goes on *sending* with the old token until the client has used the new one (Part 4, 5.6.2.1). The model in
   `server_channel_tests.blood` has that, too.
@@ -132,8 +132,13 @@ client certificate. A client with a certificate from a CA was refused without a 
 - `CertificateQuestion.role` says whose certificate it is. The same list asks servers for the host and the URI, clients for the URI, and users for neither.
 - On a channel without security a password is still encrypted, for the server's key. Who can change what is sent there can still take over the session afterwards.
 - **Wrong logins:** the refusal comes after `login_delay_ms`, one second, whatever was wrong. While it waits, other logins on that connection aren't looked at, and
-  get the same refusal. After five in a row a client certificate has to wait for `lockout_ms`. Who comes without a certificate can only be slowed down per
-  connection, so `HostConfig`'s limit for connections is what limits guessing there. Short passwords aren't safe on a server that lets in unsecured channels.
+  are refused at once. After five in a row with one user name, a client certificate has to wait for `lockout_ms` before it can try that name again, and after fifty with
+  any names, before it can log in at all. Who comes without a certificate can't be told from others: there, as many wrong logins as `max_connections` can wait at
+  once, also of clients that hung up, and until one is done no other login without a certificate is looked at. So guessing stays possible, at that rate, and can keep others
+  from logging in. Short passwords aren't safe on a server that lets in unsecured channels.
+- When another user takes over a session, its subscriptions stay, but what was collected for the one before is thrown away, and marked as lost.
+- A client's certificate is checked again at each renewal of the channel, at most `max_lifetime_ms` later. A user's is only checked at the login.
+- If the folder for users trusts a CA, every certificate from that CA is a login, those of applications included.
 - A broken or wrongly encrypted password is always `Bad_IdentityTokenInvalid`, with the same delay.
 - An anonymous session can't move to another channel with mode Sign, because everybody on the way could have read its token (Part 4, 5.7.3.1).
 - Asking for anything else before ActivateSession ends the session, as the same section says.
@@ -166,10 +171,24 @@ balaur's client also stayed away until its session had ended, and took the subsc
 
 ### S5: hardening, then a release
 
-- [ ] Hostile input like in `hostile_tests.blood`, for every request
-- [ ] Load: many clients, slow ones, and ones that never read their answers
+- [x] Hostile input like in `hostile_tests.blood`, for every request
+- [x] Load: many clients, slow ones, and ones that never read their answers
 - [ ] The UA Compliance Test Tool, if somebody has access to it; it isn't free
-- [ ] `docs/audit.md` for the server
+- [x] `docs/audit.md` for the server
+
+Done, except for the Compliance Test Tool, which nobody here has. So whether the server conforms is only known as far as the tests and the four foreign clients go.
+
+- `balaur_server/hostile_tests.blood` sends each of the 24 requests cut short at every byte, then 6,000 damaged ones, and checks after each that what the server keeps is
+  within its limits. That found a response limit that was taken from the wrong session.
+- Two reviews by AI models, one of logins and trust and one of the network side, found 23 defects, none of them a trap. They're in [audit.md](audit.md), and
+  `review_tests.blood` and `limits_tests.blood` have the tests.
+- While these were fixed, a test with real sockets showed that the server ended when it had no file descriptors left. `interop/clients/descriptors.py` tries that now.
+- `interop/clients/load.py`: 60 clients with 12,000 items that change five times a second, 300 connections that say nothing, and 10 clients that ask for 800 MB and read nothing. Others
+  waited 9, 1 and 253 ms at most, and the server had 37 MB at most when it was measured. That was on one machine, over the loopback.
+- Requests are worked off one at a time, and only as long as no more than 256 KiB of answers come out of one turn and no more than `max_unsent` wait. `Server.is_behind` and `resume` are for programs
+  with a loop of their own.
+- Values have a budget: an item whose value has no room in `max_value_bytes` or `max_all_bytes` gets `Bad_OutOfMemory` and is tried again at each look. Beyond 16 MB of values in
+  one turn the others have to wait for 50 ms, so with many large values sampling gets slower than asked for.
 
 Later, if wanted: methods, events and alarms, structures of the program's own, loading a node set from a file.
 

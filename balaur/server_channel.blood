@@ -36,7 +36,10 @@ pub struct ServerChannelConfig {
 }
 
 pub enum ChannelInput {
+    /// Comes to rest at the first complete request; `ServerChannel.is_behind` says if there may be more.
     Received(Vec<u8>)
+    /// Go on with what was received.
+    Continue
     /// Time went by; `ServerChannel.next_deadline` says when this is needed.
     Tick
     /// The answer to the request with this id: an encoded message.
@@ -115,6 +118,7 @@ pub struct ServerChannel {
     priv last_sent: u32
     priv last_received: Option<u32>
     priv in_flight: u64
+    priv behind: bool
 }
 
 /// `id` has to be different from 0 and from that of all other channels of the server.
@@ -123,7 +127,7 @@ pub fn ServerChannel.new(id: u32, now: Now, config: ServerChannelConfig) -> Serv
         config: config.clone(), id, phase: .Connected, deadline: after_ms(now.ns, config.open_timeout_ms),
         reader: FrameReader { held: [] }, partial: .None, stranger: true, send_buffer: MIN_BUFFER, peer_max_message: 0, peer_max_chunks: 0,
         security: ChannelSecurity { policy: .None }, peers: .None, chain: [], last_token: 0, current: .None, previous: .None, keys: [],
-        last_sent: 0, last_received: .None, in_flight: 0,
+        last_sent: 0, last_received: .None, in_flight: 0, behind: false,
     }
 }
 
@@ -137,6 +141,9 @@ pub fn ServerChannelConfig.is_valid(c: ServerChannelConfig) -> bool {
 
 pub fn ServerChannel.is_open(c: ServerChannel) -> bool { c.phase == .Open }
 pub fn ServerChannel.is_closed(c: ServerChannel) -> bool { c.phase == .Closed }
+/// Bytes that were received may hold another request, for which there has to be a `.Continue`. Whoever waits with it until the answers so far are sent keeps the client
+/// from asking for more than it takes.
+pub fn ServerChannel.is_behind(c: ServerChannel) -> bool { c.behind && c.phase != .Closed }
 pub fn ServerChannel.id(c: ServerChannel) -> u32 { c.id }
 
 /// What the client chose. Only means something while the channel is open.
@@ -183,11 +190,9 @@ pub fn ServerChannel.step(mut c: ServerChannel, now: Now, move event: ChannelInp
             }
             .Received(bytes) => {
                 feed_frames(mut c.reader, move bytes)
-                while true {
-                    let found = next_frame(mut c.reader, c.config.receive_buffer) catch { e => fail refusal(e) }
-                    take_frame(mut c, now, found ?? { break }, mut out)?
-                }
+                take_frames(mut c, now, mut out)?
             }
+            .Continue => take_frames(mut c, now, mut out)?
         }
     } catch { e => end_server_channel(mut c, e, mut out) }
     out
@@ -268,6 +273,15 @@ priv fn drop_server_keys(mut c: ServerChannel) {
 
 // ---- receiving
 
+/// Up to the first complete request.
+priv fn take_frames(mut c: ServerChannel, now: Now, mut out: Vec<ChannelOutput>) needs { UaCrypto, Trust } fails { ServerChannelEnd } {
+    c.behind = false
+    while !c.behind {
+        let found = next_frame(mut c.reader, c.config.receive_buffer) catch { e => fail refusal(e) }
+        take_frame(mut c, now, found ?? { break }, mut out)?
+    }
+}
+
 priv fn take_frame(mut c: ServerChannel, now: Now, move frame: Frame, mut out: Vec<ChannelOutput>)
     needs { UaCrypto, Trust } fails { ServerChannelEnd } {
     match frame.kind {
@@ -328,6 +342,12 @@ priv fn take_open(mut c: ServerChannel, now: Now, frame: Frame, mut out: Vec<Cha
         c.peers = .Some(meet(policy, chain) catch { _ => fail insecure() })
         c.chain = chain
     }
+    if policy != .None && renewing {
+        // It may have been revoked, or taken off the list, since the channel was opened (Part 4, 6.1.7).
+        Trust.check(CertificateQuestion {
+            certificate: c.chain.clone(), policy, application_uri: .None, host: "", now: now.wall, role: .Client,
+        }) catch { e => fail .Distrusted(e) }
+    }
     let chunk: OpenChunk = match c.peers {
         .None => read_open(frame.rest) catch { _ => fail insecure() }
         // Also compares the certificate: a renewal has to come with the same one (6.7.4).
@@ -335,7 +355,10 @@ priv fn take_open(mut c: ServerChannel, now: Now, frame: Frame, mut out: Vec<Cha
     }
     if c.partial is .Some(_) { fail insecure() }
     server_sequence(mut c, chunk.sequence.number)?
-    let q = decode_message<balaur.ua.OpenSecureChannelRequest>(chunk.body, c.config.limits) catch { _ => fail insecure() }
+    let decoded = try decode_message<balaur.ua.OpenSecureChannelRequest>(chunk.body.clone(), c.config.limits)
+    // The client's nonce is in there, and the keys come from it.
+    wipe(mut chunk.body)
+    let q: balaur.ua.OpenSecureChannelRequest = match move decoded { .Ok(x) => x, .Err(_) => fail insecure() }
     if (q.request_type == .Renew) != renewing || !(q.request_type is .Issue | .Renew) { fail insecure() }
     let mode: SecurityMode = .SignAndEncrypt
     if policy == .None {
@@ -362,7 +385,7 @@ priv fn give_token(mut c: ServerChannel, now: Now, mut q: balaur.ua.OpenSecureCh
     let nonce: Option<Vec<u8>> = .None
     if policy != .None {
         let theirs = q.client_nonce.take() ?? []
-        if theirs.len() != NONCE_LEN { fail insecure() }
+        if theirs.len() != NONCE_LEN { wipe(mut theirs); fail insecure() }
         let own = UaCrypto.random(NONCE_LEN) catch { _ => fail refuse(balaur.status.BAD_TCP_INTERNAL_ERROR) }
         if own.len() != NONCE_LEN { fail refuse(balaur.status.BAD_TCP_INTERNAL_ERROR) }
         c.keys.push(TokenKeys { token: c.last_token, send: derive_keys(policy, theirs, own), receive: derive_keys(policy, own, theirs) })
@@ -438,6 +461,7 @@ priv fn take_chunk(mut c: ServerChannel, frame: Frame, mut out: Vec<ChannelOutpu
     c.in_flight += 1
     let Partial { request_id, body: whole, .. } = move held
     out.push(.Request { id: request_id, body: whole })
+    c.behind = c.reader.held.len() > 0
 }
 
 // ---- sending

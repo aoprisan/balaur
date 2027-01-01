@@ -286,6 +286,9 @@ priv fn seal_open(p: SecurityPolicy, peers: Peers, channel_id: u32, s: Sequence,
     out.into_vec()
 }
 
+/// Far more than either side of an OPN exchange needs: that's about 700 bytes with the longest signature, and a block has at least 190.
+priv const MAX_OPEN_BLOCKS: u64 = 16
+
 /// Checks an OPN message from the other side. It has to be signed with the certificate that this side
 /// encrypts for (Part 6, 6.7.4).
 priv fn open_open(p: SecurityPolicy, peers: Peers, rest: [u8]) -> OpenChunk needs { UaCrypto } fails { CryptoError } {
@@ -295,6 +298,8 @@ priv fn open_open(p: SecurityPolicy, peers: Peers, rest: [u8]) -> OpenChunk need
     if rest[h.thumbprint.0..h.thumbprint.1] != std.crypto.sha1(peers.own) { fail .Failed }
     let sealed = rest[h.end..rest.len()]
     if sealed.len() == 0 || sealed.len() % peers.own_bytes != 0 { fail .Failed }
+    // Each block is work with the private key, and whoever has seen the certificates can send them.
+    if sealed.len() / peers.own_bytes > MAX_OPEN_BLOCKS { fail .Failed }
     let plain = UaCrypto.asymmetric_decrypt(p, sealed)?
     if plain.len() < peers.other_bytes { fail .Failed }
     let signed = plain.len() - peers.other_bytes

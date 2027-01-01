@@ -58,8 +58,11 @@ sign=(openssl ca -config "$ca/ca.cnf" -cert "$ca/ca.pem" -keyfile "$ca/ca.key")
 server=$!
 "$work/server" "$safe_port" "$host" > "$work/server-safe.log" 2>&1 &
 guarded=$!
-trap 'kill "$server" "$guarded" 2> /dev/null || true' EXIT
-for _ in $(seq 50); do grep -q ready "$work/server.log" && grep -q ready "$work/server-safe.log" && break; sleep 0.1; done
+# This one may have only so many files open.
+(ulimit -n 40; exec "$work/server" 24812) > "$work/server-few.log" 2>&1 &
+few=$!
+trap 'kill "$server" "$guarded" "$few" 2> /dev/null || true' EXIT
+for _ in $(seq 50); do grep -q ready "$work/server.log" && grep -q ready "$work/server-safe.log" && grep -q ready "$work/server-few.log" && break; sleep 0.1; done
 
 failed=0
 step() { # name command...
@@ -82,6 +85,9 @@ step subscriptions-asyncua "$work/venv/bin/python" interop/clients/asyncua_subsc
 step subscriptions-open62541 "$work/open62541_subscriptions" "$url"
 step subscriptions-milo java -cp "$work/milo-lib/*" interop/clients/MiloSubscriptions.java "$url"
 
+step load "$work/venv/bin/python" interop/clients/load.py "$url" "$server"
+step descriptors "$work/venv/bin/python" interop/clients/descriptors.py opc.tcp://127.0.0.1:24812 "$few"
+
 step secure-balaur "$work/client" "$safe" secure-services 1:Numbers/1:Level "$guest"
 step secure-asyncua "$work/venv/bin/python" interop/clients/asyncua_secure.py "$safe" "$guest"
 step secure-open62541 "$work/open62541_secure" "$safe" "$guest"
@@ -99,5 +105,6 @@ cp "$ca/revoked.crl" "$host/pki/crl/ca.crl"
 login revoked 0
 
 kill -0 "$guarded" || { echo "the server with security has died"; cat "$work/server-safe.log"; failed=1; }
+kill -0 "$few" || { echo "the server with few files has died"; cat "$work/server-few.log"; failed=1; }
 kill -0 "$server" || { echo "the server has died"; cat "$work/server.log"; failed=1; }
 exit $failed

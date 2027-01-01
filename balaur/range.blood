@@ -40,7 +40,8 @@ priv fn read_index(raw: [u8], from: u64) -> (u32, u64) fails { std.Malformed } {
         if n > std.u32.MAX.to_u64() { fail std.Malformed { at } }
         at += 1
     }
-    if at == from { fail std.Malformed { at } }
+    // No number that fits is longer. Zeros in front would make a text of any length mean something, and a server keeps it.
+    if at == from || at - from > 10 { fail std.Malformed { at } }
     (n.to_u32(), at)
 }
 

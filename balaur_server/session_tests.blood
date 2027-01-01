@@ -103,7 +103,8 @@ test "the Server object has a value or a reason everywhere" {
             let node = s.space.nodes[i]
             let .Variable(info) = node.kind else { continue }
             if node.id.namespace_index != 0 { continue }
-            let got = try value_at(s, call, who, i, .None)
+            let looked: u64 = 0
+            let got = try value_at(s, call, who, i, .None, mut looked)
             match got {
                 // What it says about its type is true.
                 .Ok(v) => { values += 1; check_type(s, info, v.value)? }
@@ -286,7 +287,7 @@ test "requests that ask for too much, for nothing or for nonsense" {
         next.continuation_points = .Some([second[0].continuation_point.clone(), more[1].continuation_point.clone()])
         next.release_continuation_points = true
         let last = (balaur.decode_message<balaur.ua.BrowseNextResponse>(t_ask(mut s, 0, next)?, balaur.Limits {})?.results ?? []).clone()
-        assert last[0].status_code == invalid && last[1].status_code.is_good() && last[1].references is .None
+        assert last.len() == 0
         assert s.sessions[0].points.len() == 1
     }
 }

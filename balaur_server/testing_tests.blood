@@ -128,6 +128,7 @@ priv layer ServerLink(move server: Server): balaur.Link, Peephole
         let (got, ended, next) = state.with_mutex { mut h =>
             let done: Vec<Output> = []
             if sent.len() > 0 { h.server.receive(now, line, sent.clone(), mut done) }
+            while h.server.is_behind(line) { h.server.resume(now, line, mut done) }
             h.server.tick(now, mut done)
             route(mut h, move done)
             let got: Vec<u8> = []

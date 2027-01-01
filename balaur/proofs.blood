@@ -24,6 +24,9 @@ pub fn check_proof(policy: SecurityPolicy, signer: [u8], server_certificate: [u8
     UaCrypto.asymmetric_verify(policy, key, proof_data(server_certificate, server_nonce), signature)?
 }
 
+/// The certificate itself, without the issuers that may follow it. Empty if there's none.
+pub fn leaf_certificate(chain: [u8]) -> Vec<u8> { leaf_of(chain) ?? [] }
+
 /// Whether two certificates, each perhaps followed by its issuers, are the same one.
 pub fn same_certificate(a: [u8], b: [u8]) -> bool {
     let x = leaf_of(a) ?? { return false }

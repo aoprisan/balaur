@@ -28,14 +28,23 @@ pub layer Folder(move dir: str, strict: Strictness): balaur.Trust needs { std.sy
         for name in ["trusted", "issuers", "crl", "rejected"] { make_folder("$dir/$name")? }
         let trusted = read_folder("$dir/trusted")?
         let issuers = read_folder("$dir/issuers")?
-        let lists: Vec<RevocationList> = if from_ca(question.certificate) { read_lists("$dir/crl")? } else { [] }
-        check(question, trusted, issuers, lists, strict) catch {
+        judge(question, trusted, issuers, "$dir/crl", strict) catch {
             e => {
                 if e == .Untrusted || e == .ChainIncomplete { reject("$dir/rejected", question.certificate)? }
                 fail e
             }
         }
     }
+}
+
+/// Reads the revocation lists only for a certificate that is good apart from them: it's work that anybody could cause.
+priv fn judge(q: balaur.CertificateQuestion, trusted: [Certificate], issuers: [Certificate], lists: str, strict: Strictness)
+    needs { std.sys.Fs } fails { balaur.TrustError } {
+    if !from_ca(q.certificate) { return check(q, trusted, issuers, [], strict)? }
+    let lenient = strict
+    lenient.revocation = false
+    check(q, trusted, issuers, [], lenient)?
+    check(q, trusted, issuers, read_lists(lists)?, strict)?
 }
 
 priv fn make_folder(path: str) needs { std.sys.Fs } fails { balaur.TrustError } {

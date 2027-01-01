@@ -63,3 +63,10 @@ test "proofs: signatures are of the right key, over the right certificate and no
         assert same_certificate(chain, toy_server()) && !same_certificate(chain, toy_client()) && !same_certificate([], [])
     }
 }
+
+test "only the certificate itself counts, whatever follows it" {
+    let own: Vec<u8> = [0x30, 2, 5, 6]
+    let chain = own.clone()
+    chain.append_copy([0x30u8, 1, 9])
+    assert leaf_certificate(chain) == own && leaf_certificate(own) == own && leaf_certificate([]).len() == 0
+}

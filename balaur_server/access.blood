@@ -3,6 +3,7 @@ namespace balaur_server
 
 priv const TYPE_ENUMERATION: u32 = 29
 priv const TYPE_INT32: u32 = 6
+priv const TYPE_BYTE: u32 = 3
 priv const TYPE_STRUCTURE: u32 = 22
 
 /// The bit of a class in a mask, which is also its number (Part 3, 8.29).
@@ -40,20 +41,54 @@ priv fn read(mut s: Server, call: Call, q: balaur.ua.ReadRequest) -> Vec<u8> nee
     if !(q.max_age >= 0.0) { fail balaur.status.BAD_MAX_AGE_INVALID }
     if q.timestamps_to_return is .Other(_) | .Invalid { fail balaur.status.BAD_TIMESTAMPS_TO_RETURN_INVALID }
     let results: Vec<balaur.DataValue> = []
-    for item in q.nodes_to_read ?? [] { results.push(read_item(s, call, who, item, q.timestamps_to_return)) }
+    // Many small requests for a large value would otherwise build far more than can be sent.
+    let most = std.num.min<u64>(s.config.channel.limits.max_message, most_for_call(s, call))
+    let (size, looked): (u64, u64) = (0, 0)
+    for item in q.nodes_to_read ?? [] {
+        let v = read_item(s, call, who, item, q.timestamps_to_return, mut looked)
+        size += weight(v.value, limits_of(s))
+        if size > most { fail balaur.status.BAD_RESPONSE_TOO_LARGE }
+        if looked > MAX_READ { fail balaur.status.BAD_TOO_MANY_OPERATIONS }
+        results.push(v)
+    }
     answer(s, balaur.ua.ReadResponse { response_header: good(call), results: .Some(results) })?
 }
 
-priv fn read_item(s: Server, call: Call, who: Caller, item: balaur.ua.ReadValueId, times: balaur.ua.TimestampsToReturn) -> balaur.DataValue
+/// Most bytes of values to get for one request, also if it only wants small parts of them.
+priv const MAX_READ: u64 = 268_435_456
+
+/// The encoded size of a value, and never more. That of one that can't be encoded is the limit for messages.
+priv fn weight(v: balaur.Variant, limits: balaur.Limits) -> u64 {
+    match v {
+        .Empty => return 1
+        .Boolean(_) | .Byte(_) | .Int16(_) | .UInt16(_) | .Int32(_) | .UInt32(_) | .Int64(_) | .UInt64(_) | .Float(_) | .Double(_) | .DateTime(_) => return 2
+        .Text(.Some(t)) => return t.len()
+        .ByteString(.Some(b)) => return b.len()
+        .Array(a) => match a.values {
+            .Byte(.Some(x)) => return x.len()
+            .Float(.Some(x)) => return 4 * x.len()
+            .Double(.Some(x)) => return 8 * x.len()
+            .Int32(.Some(x)) => return 4 * x.len()
+            _ => {}
+        }
+        _ => {}
+    }
+    let e = balaur.Encoder.new(limits)
+    if (try balaur.Codec.encode(v, mut e)) is .Err(_) { return limits.max_message }
+    e.len()
+}
+
+priv fn read_item(s: Server, call: Call, who: Caller, item: balaur.ua.ReadValueId, times: balaur.ua.TimestampsToReturn, mut looked: u64) -> balaur.DataValue
     needs { Nodes } {
-    let v = attribute(s, call, who, item) catch { status => balaur.DataValue { status } }
+    let v = attribute(s, call, who, item, mut looked) catch { status => balaur.DataValue { status } }
     let is_value = item.attribute_id == balaur.ids.ATTRIBUTE_VALUE
     if v.server_timestamp == balaur.DATE_TIME_MIN { v.server_timestamp = call.now.wall }
     trim_times(mut v, is_value, times)
     v
 }
 
-priv fn attribute(s: Server, call: Call, who: Caller, item: balaur.ua.ReadValueId) -> balaur.DataValue needs { Nodes } fails { balaur.StatusCode } {
+/// Adds the size of what it had to get to `looked`.
+priv fn attribute(s: Server, call: Call, who: Caller, item: balaur.ua.ReadValueId, mut looked: u64) -> balaur.DataValue needs { Nodes } fails { balaur.StatusCode } {
     let range = range_of(item.index_range)?
     let at = place(s.space, item.node_id) ?? { fail balaur.status.BAD_NODE_ID_UNKNOWN }
     let is_value = item.attribute_id == balaur.ids.ATTRIBUTE_VALUE
@@ -62,7 +97,7 @@ priv fn attribute(s: Server, call: Call, who: Caller, item: balaur.ua.ReadValueI
         if !is_value || !is_structure(s, at) { fail balaur.status.BAD_DATA_ENCODING_INVALID }
         if item.data_encoding.namespace_index != 0 || name != "Default Binary" { fail balaur.status.BAD_DATA_ENCODING_UNSUPPORTED }
     }
-    if is_value { return value_at(s, call, who, at, range)? }
+    if is_value { return value_at(s, call, who, at, range, mut looked)? }
     balaur.DataValue { value: descriptive(s, who, at, item.attribute_id)? }
 }
 
@@ -78,7 +113,7 @@ priv fn is_structure(s: Server, at: u64) -> bool {
     is_a(s.space, t, ns0(TYPE_STRUCTURE))
 }
 
-priv fn value_at(s: Server, call: Call, who: Caller, at: u64, range: Option<balaur.NumericRange>) -> balaur.DataValue
+priv fn value_at(s: Server, call: Call, who: Caller, at: u64, range: Option<balaur.NumericRange>, mut looked: u64) -> balaur.DataValue
     needs { Nodes } fails { balaur.StatusCode } {
     let node = s.space.nodes[at]
     let info = match node.kind {
@@ -93,6 +128,7 @@ priv fn value_at(s: Server, call: Call, who: Caller, at: u64, range: Option<bala
         if Nodes.access(who, node.id, info.access) & READ == 0 { fail balaur.status.BAD_USER_ACCESS_DENIED }
         v = Nodes.read(who, node.id)
     }
+    looked += weight(v.value, limits_of(s))
     if range is .Some(r) && !v.status.is_bad() { v.value = r.of(v.value)? }
     v
 }
@@ -167,8 +203,11 @@ priv fn write_item(s: Server, call: Call, who: Caller, item: balaur.ua.WriteValu
     if info.access & WRITE == 0 || node.id.namespace_index == 0 { fail balaur.status.BAD_NOT_WRITABLE }
     if Nodes.access(who, node.id, info.access) & WRITE == 0 { fail balaur.status.BAD_USER_ACCESS_DENIED }
     let v = item.value.clone()
+    // Part 4, 5.11.4.1: a ByteString is as good as an array of Byte.
+    if info.data_type == ns0(TYPE_BYTE) && info.value_rank != -1 && v.value is .ByteString(.Some(b)) { v.value = balaur.Variant.array(.Byte(.Some(b.clone()))) }
     if range is .Some(r) {
-        let old = value_at(s, call, who, at, .None)?
+        let looked: u64 = 0
+        let old = value_at(s, call, who, at, .None, mut looked)?
         if old.status.is_bad() { fail balaur.status.BAD_INDEX_RANGE_NO_DATA }
         r.put(mut old.value, v.value)?
         v.value = old.value.clone()

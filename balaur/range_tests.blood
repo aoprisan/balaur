@@ -64,3 +64,8 @@ test "a range is written as a whole or not at all" {
     t_range("0:1")?.put(mut b, .ByteString(.Some([8, 9])))?
     assert b == Variant.ByteString(.Some([8, 9, 3]))
 }
+
+test "a number with more digits than any index has is refused, zeros or not" {
+    assert (try NumericRange.parse("0000000007")) is .Ok(_)
+    for text in ["00000000007", "1:00000000007"] { assert (try NumericRange.parse(text)) is .Err(_) }
+}

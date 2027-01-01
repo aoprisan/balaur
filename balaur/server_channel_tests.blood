@@ -19,6 +19,9 @@ priv const V_ID: u32 = 31
 /// For servers that know everybody.
 priv fn v_serve(mut p: Pair, move e: ChannelInput) {
     let out = provide { ToyCrypto(toy_server()), Trust.DangerouslyAcceptEverybody } { p.s.step(Now { ns: p.ns }, move e) }
+    while p.s.is_behind() {
+        out.append_move(provide { ToyCrypto(toy_server()), Trust.DangerouslyAcceptEverybody } { p.s.step(Now { ns: p.ns }, .Continue) })
+    }
     for x in out { if x is .Transmit(bytes) { p.down.append_copy(bytes) } else { p.server.push(x.clone()) } }
 }
 

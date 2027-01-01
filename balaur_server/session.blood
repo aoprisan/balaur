@@ -42,11 +42,14 @@ priv fn secret(n: u64) -> Vec<u8> needs { std.sys.Random } fails { balaur.Status
     std.sys.Random.bytes(n) catch { _ => fail balaur.status.BAD_INTERNAL_ERROR }
 }
 
-/// The longest response for the session on this line.
-priv fn most_for(s: Server, line: u64) -> u64 {
-    let id = s.lines[line].channel.id()
-    let i = s.sessions.find_index({ x => x.line == id }) ?? { return std.u64.MAX }
-    if s.sessions[i].max_response == 0 { std.u64.MAX } else { s.sessions[i].max_response }
+/// The longest response that a session's client takes.
+priv fn most_for(x: Session) -> u64 { if x.max_response == 0 { std.u64.MAX } else { x.max_response } }
+
+/// The same for whichever session a request names. There can be several on one line.
+priv fn most_for_call(s: Server, call: Call) -> u64 {
+    let .Opaque(.Some(token)) = call.header.authentication_token.id else { return std.u64.MAX }
+    let i = s.sessions.find_index({ x => same_bytes(x.token, token) }) ?? { return std.u64.MAX }
+    most_for(s.sessions[i])
 }
 
 /// The session that a request names.
@@ -79,9 +82,15 @@ priv fn create_session(mut s: Server, call: Call, q: balaur.ua.CreateSessionRequ
     needs { balaur.UaCrypto, balaur.Trust, std.sys.Random } fails { balaur.StatusCode } {
     offered(s, call)?
     let proof = meet_client(s, call, q)?
+    let here = s.lines[call.line].channel.id()
+    let mine: u64 = 0
+    for x in s.sessions { if x.line == here { mine += 1 } }
+    if mine >= s.config.max_sessions_per_connection { fail balaur.status.BAD_TOO_MANY_SESSIONS }
     if s.sessions.len() >= s.config.max_sessions {
-        // Part 4, 5.7.2.1: one that was never used makes room.
-        let oldest = s.sessions.find_index({ x => !x.active }) ?? { fail balaur.status.BAD_TOO_MANY_SESSIONS }
+        // Part 4, 5.7.2.1: one that was never used makes room. Then one that anybody could have made, and whose client has gone.
+        let oldest = s.sessions.find_index({ x => !x.active })
+            ?? s.sessions.find_index({ x => x.user == .Anonymous && !s.lines.any({ l => l.channel.id() == x.line }) })
+            ?? { fail balaur.status.BAD_TOO_MANY_SESSIONS }
         end_session(mut s, call.now, oldest, true)
     }
     let asked = q.requested_session_timeout
@@ -151,9 +160,9 @@ priv fn activate_session(mut s: Server, call: Call, q: balaur.ua.ActivateSession
         }
     }
     let guess = !(is_null(q.user_identity_token.type_id) || q.user_identity_token.holds<balaur.ua.AnonymousIdentityToken>())
-    if guess && is_locked(s, call) { punish(mut s, call); fail balaur.status.BAD_USER_ACCESS_DENIED }
-    let user = log_in(s, call, nonce, q) catch { status => { if guess { punish(mut s, call) }; fail status } }
-    if guess { forgive(mut s, call) }
+    if guess { hold_back(mut s, call, q.user_identity_token)? }
+    let user = log_in(s, call, nonce, q) catch { status => { if guess { punish(mut s, call, q.user_identity_token) }; fail status } }
+    if guess { forgive(mut s, call, q.user_identity_token) }
     if moving {
         if s.sessions[i].user != user { fail balaur.status.BAD_IDENTITY_CHANGE_NOT_SUPPORTED }
         // Everybody on the way could have read the session's token.
@@ -161,7 +170,9 @@ priv fn activate_session(mut s: Server, call: Call, q: balaur.ua.ActivateSession
     }
     let next = secret(TOKEN_LEN)?
     s.sessions[i].nonce = next.clone()
+    let changed = s.sessions[i].active && s.sessions[i].user != user
     s.sessions[i].user = user
+    if changed { change_user(mut s, call, i) }
     // Requests from the old channel can't be answered there any more.
     if moving { release_all(mut s, call, i, balaur.status.BAD_SECURE_CHANNEL_CLOSED) }
     s.sessions[i].line = channel

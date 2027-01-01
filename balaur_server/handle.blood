@@ -58,7 +58,7 @@ priv fn handle(mut s: Server, now: balaur.Now, line: u64, move body: Vec<u8>, re
     let bytes = serve(mut s, call, number, move body) catch { status => { if s.fate == .Later { s.fate = .Now }; return fault(call, status) } }
     if s.fate == .Later { return bytes }
     // Better a fault than an aborted message, because it has the handle of the request.
-    if !s.lines[line].channel.fits(bytes.len()) || bytes.len() > most_for(s, line) { return fault(call, balaur.status.BAD_RESPONSE_TOO_LARGE) }
+    if !s.lines[line].channel.fits(bytes.len()) || bytes.len() > most_for_call(s, call) { return fault(call, balaur.status.BAD_RESPONSE_TOO_LARGE) }
     bytes
 }
 

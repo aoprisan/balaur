@@ -132,10 +132,12 @@ priv fn browse_next(mut s: Server, call: Call, q: balaur.ua.BrowseNextRequest) -
             results.push(balaur.ua.BrowseResult { status_code: balaur.status.BAD_CONTINUATION_POINT_INVALID })
             continue
         }
-        if q.release_continuation_points { results.push(balaur.ua.BrowseResult {}); continue }
+        if q.release_continuation_points { continue }
         let Point { query, next, .. } = move point
         results.push(page_result(mut s, session, query, next, mut left))
     }
+    // Part 4, 5.9.3.2: nothing to say about points that were only to go.
+    if q.release_continuation_points { results = [] }
     answer(s, balaur.ua.BrowseNextResponse { response_header: good(call), results: .Some(results) })?
 }
 
@@ -154,6 +156,8 @@ priv fn take_point(mut s: Server, session: u64, bytes: [u8]) -> Option<Point> {
 
 /// Most steps of all paths of one request together, because each can look at many references.
 priv const MAX_STEPS: u64 = 10_000
+/// Most references to look at for one request. When they're used up, the rest of its paths fails.
+priv const MAX_LOOKS: u64 = 5_000_000
 /// Most nodes that one step of a path can lead to.
 priv const MAX_TARGETS: u64 = 1000
 
@@ -164,8 +168,9 @@ priv fn translate(mut s: Server, call: Call, q: balaur.ua.TranslateBrowsePathsTo
     for x in q.browse_paths ?? [] { steps += (x.relative_path.elements ?? []).len() }
     if steps > MAX_STEPS { fail balaur.status.BAD_TOO_MANY_OPERATIONS }
     let results: Vec<balaur.ua.BrowsePathResult> = []
+    let budget = MAX_LOOKS
     for x in q.browse_paths ?? [] {
-        results.push(match move (try follow(s, x)) {
+        results.push(match move (try follow(s, x, mut budget)) {
             .Ok(targets) => balaur.ua.BrowsePathResult { targets: .Some(targets) }
             .Err(status) => balaur.ua.BrowsePathResult { status_code: status }
         })
@@ -173,22 +178,22 @@ priv fn translate(mut s: Server, call: Call, q: balaur.ua.TranslateBrowsePathsTo
     answer(s, balaur.ua.TranslateBrowsePathsToNodeIdsResponse { response_header: good(call), results: .Some(results) })?
 }
 
-priv fn follow(s: Server, path: balaur.ua.BrowsePath) -> Vec<balaur.ua.BrowsePathTarget> fails { balaur.StatusCode } {
+priv fn follow(s: Server, path: balaur.ua.BrowsePath, mut budget: u64) -> Vec<balaur.ua.BrowsePathTarget> fails { balaur.StatusCode } {
     let here: Vec<u64> = [place(s.space, path.starting_node) ?? { fail balaur.status.BAD_NODE_ID_UNKNOWN }]
     let elements = path.relative_path.elements ?? []
     if elements.len() == 0 { fail balaur.status.BAD_NOTHING_TO_DO }
     for i in 0..elements.len() {
         let e = elements[i]
-        let last = i + 1 == elements.len()
-        if e.target_name.name is .None && !last { fail balaur.status.BAD_BROWSE_NAME_INVALID }
+        if e.target_name.name is .None { fail balaur.status.BAD_BROWSE_NAME_INVALID }
         let kinds = kinds_of(s, e.reference_type_id, e.include_subtypes)?
         let query = Query { at: 0, forward: !e.is_inverse, inverse: e.is_inverse, kinds, classes: 0, fields: 0, max: 0 }
         let next: Vec<u64> = []
         let seen: Map<u64, bool> = Map.new()
         for at in here {
             for a in s.space.arrows[at] {
-                // No name matches every one (Part 4, 7.30).
-                if e.target_name.name is .Some(_) && s.space.nodes[a.to].browse_name != e.target_name { continue }
+                budget -= 1
+                if budget == 0 { fail balaur.status.BAD_TOO_MANY_OPERATIONS }
+                if s.space.nodes[a.to].browse_name != e.target_name { continue }
                 if !matches(s, query, a) || seen.contains(a.to) { continue }
                 if next.len() == MAX_TARGETS { fail balaur.status.BAD_TOO_MANY_MATCHES }
                 seen.insert(a.to, true)

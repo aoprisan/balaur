@@ -22,18 +22,23 @@ priv struct Late {
     priv line: u32
     priv request: u32
     priv body: Vec<u8>
+    /// The refusal of a login that was looked at, from a client without a certificate. It keeps its place until it's due, even if the client hangs up,
+    /// or hanging up would be the way to guess without waiting.
+    priv guess: bool
 }
 
-/// A client that failed to log in, by its certificate.
+/// Failed logins of one client, by its certificate: with one user name, or with any.
 priv struct Strike {
-    priv client: Vec<u8>
+    priv who: Vec<u8>
     priv count: u32
     priv until: u64
 }
 
-/// After so many wrong logins in a row, a client has to wait (Part 4, 7.40.2.1).
+/// After so many wrong logins in a row as the same user, a client has to wait before it can try that one again (Part 4, 7.40.2.1).
 priv const MAX_STRIKES: u32 = 5
-/// Most clients to remember. They all have certificates that are trusted, so there aren't many.
+/// And after so many as anybody, before it can log in at all. A login that works doesn't take these back.
+priv const MAX_TRIES: u32 = 50
+/// Most to remember. The clients all have certificates that are trusted, and each can add no more than `MAX_TRIES`.
 priv const MAX_CULPRITS: u64 = 1000
 
 priv const ANONYMOUS: str = "anonymous"
@@ -91,7 +96,10 @@ priv fn log_in(s: Server, call: Call, nonce: [u8], q: balaur.ua.ActivateSessionR
         let certificate = (login.certificate_data ?? []).clone()
         if certificate.len() == 0 || certificate.len() > MAX_CERTIFICATE { fail invalid }
         if !Users.certificate(certificate) { fail balaur.status.BAD_USER_ACCESS_DENIED }
-        balaur.check_proof(policy, certificate, s.certificate, nonce, q.user_token_signature) catch { _ => fail balaur.status.BAD_USER_SIGNATURE_INVALID }
+        balaur.check_proof(policy, certificate, s.certificate, nonce, q.user_token_signature) catch {
+            // Not Bad_UserSignatureInvalid: that would tell everybody whether this certificate is a login.
+            _ => fail balaur.status.BAD_USER_ACCESS_DENIED
+        }
         return .Certificate(certificate)
     }
     // No token at all means anonymous, too (Part 4, 5.7.3.2).
@@ -102,37 +110,62 @@ priv fn log_in(s: Server, call: Call, nonce: [u8], q: balaur.ua.ActivateSessionR
 
 priv const MAX_CERTIFICATE: u64 = 16_384
 
-/// The client on this line, if it has proven who it is.
+/// The client on this line, if it has proven who it is. Only its own certificate counts: what else it sends along can be anything.
 priv fn client_of(s: Server, line: u64) -> Option<Vec<u8>> {
-    let c = s.lines[line].channel.client_certificate()
+    let c = balaur.leaf_certificate(s.lines[line].channel.client_certificate())
     if c.len() == 0 { .None } else { .Some(std.crypto.sha256(c).to_vec()) }
 }
 
-/// Whether nobody may try a login here now.
-priv fn is_locked(s: Server, call: Call) -> bool {
+/// That client, with whom it wants to log in as. Nothing here is checked yet.
+priv fn client_as(s: Server, client: [u8], token: balaur.ExtensionObject) -> Vec<u8> {
+    let all = client.to_vec()
+    if (try token.decode_as<balaur.ua.UserNameIdentityToken>(limits_of(s))) is .Ok(x) { all.append_move(std.bytes.of_str(x.user_name ?? "")) }
+    if (try token.decode_as<balaur.ua.X509IdentityToken>(limits_of(s))) is .Ok(x) { all.append_move(balaur.leaf_certificate(x.certificate_data ?? [])) }
+    std.crypto.sha256(all).to_vec()
+}
+
+priv fn due_time(s: Server, call: Call) -> u64 { std.u64.saturating_add(call.now.ns, s.config.login_delay_ms.to_u64() * 1_000_000) }
+
+/// Refuses a login without looking at it, if this client has to wait.
+priv fn hold_back(mut s: Server, call: Call, token: balaur.ExtensionObject) fails { balaur.StatusCode } {
     let line = s.lines[call.line].channel.id()
-    // One guess after the other: while a refusal waits, the next one isn't even looked at.
-    if s.late.any({ x => x.line == line }) { return true }
-    let who = client_of(s, call.line) ?? { return false }
-    s.strikes.any({ x => x.client == who && x.count >= MAX_STRIKES && call.now.ns < x.until })
-}
-
-/// Makes the answer to this request wait, and remembers who it was.
-priv fn punish(mut s: Server, call: Call) {
-    s.fate = .At(std.u64.saturating_add(call.now.ns, s.config.login_delay_ms.to_u64() * 1_000_000))
-    let who = client_of(s, call.line) ?? { return }
-    let until = std.u64.saturating_add(call.now.ns, s.config.lockout_ms.to_u64() * 1_000_000)
-    let i = s.strikes.find_index({ x => x.client == who }) ?? {
-        if s.strikes.len() == MAX_CULPRITS { s.strikes.remove(0) ?? { return } }
-        s.strikes.push(Strike { client: who, count: 1, until })
-        return
+    // One guess after the other. This answer says nothing about the login, so it needn't wait, and can't pile up.
+    if s.late.any({ x => x.line == line }) { fail balaur.status.BAD_USER_ACCESS_DENIED }
+    let locked = if client_of(s, call.line) is .Some(c) {
+        let named = client_as(s, c, token)
+        s.strikes.any({ x => call.now.ns < x.until && (x.who == named && x.count >= MAX_STRIKES || x.who == c && x.count >= MAX_TRIES) })
+    } else {
+        let guesses: u64 = 0
+        for x in s.late { if x.guess { guesses += 1 } }
+        guesses >= s.config.max_connections
     }
-    // After the time it starts from the beginning.
-    s.strikes[i].count = if call.now.ns >= s.strikes[i].until { 1 } else { std.num.min<u32>(s.strikes[i].count + 1, MAX_STRIKES) }
-    s.strikes[i].until = until
+    if !locked { return }
+    // As slow as any other refusal. It doesn't make the time longer: otherwise a client that keeps trying would never get in again.
+    s.fate = .At(due_time(s, call))
+    fail balaur.status.BAD_USER_ACCESS_DENIED
 }
 
-priv fn forgive(mut s: Server, call: Call) {
-    let who = client_of(s, call.line) ?? { return }
-    s.strikes.retain({ x => x.client != who })
+/// Makes the refusal of this login wait, and remembers who it was.
+priv fn punish(mut s: Server, call: Call, token: balaur.ExtensionObject) {
+    s.fate = .At(due_time(s, call))
+    let c = client_of(s, call.line) ?? { s.fate = .Guess(due_time(s, call)); return }
+    let named = client_as(s, c, token)
+    let until = std.u64.saturating_add(call.now.ns, s.config.lockout_ms.to_u64() * 1_000_000)
+    s.strikes.retain({ x => call.now.ns < x.until })
+    for who in [named, c] {
+        let i = s.strikes.find_index({ x => x.who == who }) ?? {
+            if s.strikes.len() >= MAX_CULPRITS { s.strikes.remove(0) ?? { return } }
+            s.strikes.push(Strike { who: who.clone(), count: 1, until })
+            continue
+        }
+        s.strikes[i].count = std.num.min<u32>(s.strikes[i].count + 1, MAX_TRIES)
+        s.strikes[i].until = until
+    }
+}
+
+/// Only for the user that this was.
+priv fn forgive(mut s: Server, call: Call, token: balaur.ExtensionObject) {
+    let c = client_of(s, call.line) ?? { return }
+    let named = client_as(s, c, token)
+    s.strikes.retain({ x => x.who != named })
 }
