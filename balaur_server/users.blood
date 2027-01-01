@@ -1,0 +1,171 @@
+/// Who may log in: the service that the program provides, and what happens to those who guess.
+namespace balaur_server
+
+/// Knows the users. It's only asked about logins that `ServerConfig` offers. Both run in the server's only thread, so a slow hash of
+/// passwords holds everybody up for as long as it takes.
+pub shareable service Users default Users.Nobody {
+    /// Should take as long for a name that doesn't exist as for a wrong password.
+    fn password(name: str, password: balaur.Password) -> bool
+    /// Whether the certificate, in DER, belongs to a user who may log in. That the other side has its key is checked after this.
+    /// `balaur_certs` can check it against a folder, with `role: .User` in the question.
+    fn certificate(certificate: [u8]) -> bool
+}
+
+pub layer Users.Nobody: Users {
+    fn password(_name: str, _password: balaur.Password) -> bool { false }
+    fn certificate(_certificate: [u8]) -> bool { false }
+}
+
+/// An answer that has to wait.
+priv struct Late {
+    priv due: u64
+    priv line: u32
+    priv request: u32
+    priv body: Vec<u8>
+    /// The refusal of a login that was looked at, from a client without a certificate. It keeps its place until it's due, even if the client hangs up,
+    /// or hanging up would be the way to guess without waiting.
+    priv guess: bool
+}
+
+/// Failed logins of one client, by its certificate: with one user name, or with any.
+priv struct Strike {
+    priv who: Vec<u8>
+    priv count: u32
+    priv until: u64
+}
+
+/// After so many wrong logins in a row as the same user, a client has to wait before it can try that one again (Part 4, 7.40.2.1).
+priv const MAX_STRIKES: u32 = 5
+/// And after so many as anybody, before it can log in at all. A login that works doesn't take these back.
+priv const MAX_TRIES: u32 = 50
+/// Most to remember. The clients all have certificates that are trusted, and each can add no more than `MAX_TRIES`.
+priv const MAX_CULPRITS: u64 = 1000
+
+priv const ANONYMOUS: str = "anonymous"
+
+/// The policy that protects a login on this channel. A channel without security can still carry an encrypted password.
+priv fn login_policy(s: Server, x: balaur.ChannelSecurity) -> balaur.SecurityPolicy {
+    if x.policy != .None { return x.policy }
+    let all = s.config.securities
+    if all.any({ y => y.policy == .Basic256Sha256 }) { return .Basic256Sha256 }
+    if all.len() > 0 { all[0].policy } else { .None }
+}
+
+/// The logins on an endpoint. Each id stands for one kind with one policy.
+priv fn logins(s: Server, x: balaur.ChannelSecurity) -> Vec<balaur.ua.UserTokenPolicy> {
+    let out: Vec<balaur.ua.UserTokenPolicy> = []
+    if s.config.anonymous { out.push(balaur.ua.UserTokenPolicy { policy_id: .Some(ANONYMOUS), token_type: .Anonymous }) }
+    let policy = login_policy(s, x)
+    if policy == .None { return out }
+    let uri = policy.uri()
+    let name = uri[(uri.find("#") ?? 0) + 1..].clone()
+    // Without a URI it's the channel's policy.
+    let named: Option<str> = if x.policy == .None { .Some(uri) } else { .None }
+    if s.config.passwords {
+        out.push(balaur.ua.UserTokenPolicy { policy_id: .Some("password_$name"), token_type: .UserName, security_policy_uri: named.clone() })
+    }
+    if s.config.certificates {
+        out.push(balaur.ua.UserTokenPolicy { policy_id: .Some("certificate_$name"), token_type: .Certificate, security_policy_uri: named })
+    }
+    out
+}
+
+priv fn is_login(s: Server, x: balaur.ChannelSecurity, kind: balaur.ua.UserTokenType, id: Option<str>) -> bool {
+    logins(s, x).any({ p => p.token_type == kind && (p.policy_id ?? "") == (id ?? "") })
+}
+
+/// Who it is, or why not. Whatever fails here may be somebody who tries out passwords.
+priv fn log_in(s: Server, call: Call, nonce: [u8], q: balaur.ua.ActivateSessionRequest) -> User needs { balaur.UaCrypto, Users } fails { balaur.StatusCode } {
+    let invalid = balaur.status.BAD_IDENTITY_TOKEN_INVALID
+    let x = s.lines[call.line].channel.security()
+    let policy = login_policy(s, x)
+    let token = q.user_identity_token
+    if token.holds<balaur.ua.UserNameIdentityToken>() {
+        let login: balaur.ua.UserNameIdentityToken = token.decode_as(limits_of(s)) catch { _ => fail invalid }
+        if !is_login(s, x, .UserName, login.policy_id) { fail invalid }
+        let name = login.user_name ?? ""
+        let password = balaur.reveal_password(policy, login, nonce) ?? { fail invalid }
+        let known = !name.is_empty() && Users.password(name, password)
+        password.wipe()
+        if !known { fail balaur.status.BAD_USER_ACCESS_DENIED }
+        return .Named(name.clone())
+    }
+    if token.holds<balaur.ua.X509IdentityToken>() {
+        let login: balaur.ua.X509IdentityToken = token.decode_as(limits_of(s)) catch { _ => fail invalid }
+        if !is_login(s, x, .Certificate, login.policy_id) { fail invalid }
+        let certificate = (login.certificate_data ?? []).clone()
+        if certificate.len() == 0 || certificate.len() > MAX_CERTIFICATE { fail invalid }
+        if !Users.certificate(certificate) { fail balaur.status.BAD_USER_ACCESS_DENIED }
+        balaur.check_proof(policy, certificate, s.certificate, nonce, q.user_token_signature) catch {
+            // Not Bad_UserSignatureInvalid: that would tell everybody whether this certificate is a login.
+            _ => fail balaur.status.BAD_USER_ACCESS_DENIED
+        }
+        return .Certificate(certificate)
+    }
+    // No token at all means anonymous, too (Part 4, 5.7.3.2).
+    if !is_null(token.type_id) && !token.holds<balaur.ua.AnonymousIdentityToken>() { fail invalid }
+    if !s.config.anonymous { fail balaur.status.BAD_IDENTITY_TOKEN_REJECTED }
+    .Anonymous
+}
+
+priv const MAX_CERTIFICATE: u64 = 16_384
+
+/// The client on this line, if it has proven who it is. Only its own certificate counts: what else it sends along can be anything.
+priv fn client_of(s: Server, line: u64) -> Option<Vec<u8>> {
+    let c = balaur.leaf_certificate(s.lines[line].channel.client_certificate())
+    if c.len() == 0 { .None } else { .Some(std.crypto.sha256(c).to_vec()) }
+}
+
+/// That client, with whom it wants to log in as. Nothing here is checked yet.
+priv fn client_as(s: Server, client: [u8], token: balaur.ExtensionObject) -> Vec<u8> {
+    let all = client.to_vec()
+    if (try token.decode_as<balaur.ua.UserNameIdentityToken>(limits_of(s))) is .Ok(x) { all.append_move(std.bytes.of_str(x.user_name ?? "")) }
+    if (try token.decode_as<balaur.ua.X509IdentityToken>(limits_of(s))) is .Ok(x) { all.append_move(balaur.leaf_certificate(x.certificate_data ?? [])) }
+    std.crypto.sha256(all).to_vec()
+}
+
+priv fn due_time(s: Server, call: Call) -> u64 { std.u64.saturating_add(call.now.ns, s.config.login_delay_ms.to_u64() * 1_000_000) }
+
+/// Refuses a login without looking at it, if this client has to wait.
+priv fn hold_back(mut s: Server, call: Call, token: balaur.ExtensionObject) fails { balaur.StatusCode } {
+    let line = s.lines[call.line].channel.id()
+    // One guess after the other. This answer says nothing about the login, so it needn't wait, and can't pile up.
+    if s.late.any({ x => x.line == line }) { fail balaur.status.BAD_USER_ACCESS_DENIED }
+    let locked = if client_of(s, call.line) is .Some(c) {
+        let named = client_as(s, c, token)
+        s.strikes.any({ x => call.now.ns < x.until && (x.who == named && x.count >= MAX_STRIKES || x.who == c && x.count >= MAX_TRIES) })
+    } else {
+        let guesses: u64 = 0
+        for x in s.late { if x.guess { guesses += 1 } }
+        guesses >= s.config.max_connections
+    }
+    if !locked { return }
+    // As slow as any other refusal. It doesn't make the time longer: otherwise a client that keeps trying would never get in again.
+    s.fate = .At(due_time(s, call))
+    fail balaur.status.BAD_USER_ACCESS_DENIED
+}
+
+/// Makes the refusal of this login wait, and remembers who it was.
+priv fn punish(mut s: Server, call: Call, token: balaur.ExtensionObject) {
+    s.fate = .At(due_time(s, call))
+    let c = client_of(s, call.line) ?? { s.fate = .Guess(due_time(s, call)); return }
+    let named = client_as(s, c, token)
+    let until = std.u64.saturating_add(call.now.ns, s.config.lockout_ms.to_u64() * 1_000_000)
+    s.strikes.retain({ x => call.now.ns < x.until })
+    for who in [named, c] {
+        let i = s.strikes.find_index({ x => x.who == who }) ?? {
+            if s.strikes.len() >= MAX_CULPRITS { s.strikes.remove(0) ?? { return } }
+            s.strikes.push(Strike { who: who.clone(), count: 1, until })
+            continue
+        }
+        s.strikes[i].count = std.num.min<u32>(s.strikes[i].count + 1, MAX_TRIES)
+        s.strikes[i].until = until
+    }
+}
+
+/// Only for the user that this was.
+priv fn forgive(mut s: Server, call: Call, token: balaur.ExtensionObject) {
+    let c = client_of(s, call.line) ?? { return }
+    let named = client_as(s, c, token)
+    s.strikes.retain({ x => x.who != named })
+}

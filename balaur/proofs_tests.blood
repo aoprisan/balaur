@@ -1,0 +1,72 @@
+/// What a server checks in sessions, with toy cryptography.
+namespace balaur
+
+priv fn t_sealed(policy: SecurityPolicy, plain: [u8]) -> balaur.ua.UserNameIdentityToken needs { UaCrypto } fails { CryptoError } {
+    let cipher = UaCrypto.asymmetric_encrypt(policy, toy_server(), plain)?
+    balaur.ua.UserNameIdentityToken { password: .Some(cipher), encryption_algorithm: .Some(encryption_uri(policy)) }
+}
+
+/// The form of Part 4, table 182, with a nonce of 32 sevens and the length `n`.
+priv fn t_plain(secret: [u8], n: u64, tail: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u32..4 { out.push((n >> (8 * i)).to_u8()) }
+    out.append_copy(secret.to_vec())
+    out.append_copy(Vec.filled(32, 7u8))
+    out.append_copy(tail.to_vec())
+    out
+}
+
+test "proofs: a password is revealed only if everything about it is right" {
+    provide { ToyCrypto(toy_server()) } {
+        let nonce = Vec.filled(32, 7u8)
+        let policy = SecurityPolicy.Aes256Sha256RsaPss
+        for secret in [std.bytes.of_str(""), std.bytes.of_str("balaur"), Vec.filled(64, 1u8)] {
+            for tail in [Vec.filled(0, 0u8), Vec.filled(5, 0u8)] {
+                let p = reveal_password(policy, t_sealed(policy, t_plain(secret, secret.len() + 32, tail))?, nonce) ?? { assert false; return }
+                assert p.matches(secret) && p.expose() == secret && !p.matches([9u8])
+            }
+        }
+        let good = t_plain([1u8, 2], 34, [])
+        for wrong in [
+            t_plain([1u8, 2], 33, []), t_plain([1u8, 2], 35, [0u8]), t_plain([1u8, 2], 31, []), t_plain([1u8, 2], 1000, []), t_plain([1u8, 2], 34, [0u8, 1]),
+            t_plain(Vec.filled(65, 1u8), 97, []), t_plain([1u8, 2], 0xffff_ffff, []), [1u8, 2, 3], [], [0u8, 0, 0, 0],
+        ] { assert reveal_password(policy, t_sealed(policy, wrong)?, nonce) is .None }
+        assert reveal_password(policy, t_sealed(policy, good)?, Vec.filled(32, 8u8)) is .None
+        // Never in clear, never with another policy than the one that was offered.
+        assert reveal_password(.None, t_sealed(policy, good)?, nonce) is .None
+        assert reveal_password(.Basic256Sha256, t_sealed(policy, good)?, nonce) is .None
+        let clear = balaur.ua.UserNameIdentityToken { password: .Some(std.bytes.of_str("balaur")) }
+        assert reveal_password(policy, clear, nonce) is .None
+        let long = t_sealed(policy, good)?
+        long.password = .Some(Vec.filled(4096, 1u8))
+        assert reveal_password(policy, long, nonce) is .None
+    }
+}
+
+test "proofs: signatures are of the right key, over the right certificate and nonce" {
+    let nonce = Vec.filled(32, 7u8)
+    let policy = SecurityPolicy.Basic256Sha256
+    let chain = toy_server()
+    chain.append_copy(toy_certificate("ca", 256))
+    provide { ToyCrypto(toy_client()) } {
+        for signed in [toy_server(), chain.clone()] {
+            let signature = UaCrypto.asymmetric_sign(policy, proof_data(signed, nonce))?
+            let proof = balaur.ua.SignatureData { signature: .Some(signature) }
+            check_proof(policy, toy_client(), chain, nonce, proof)?
+            assert (try check_proof(policy, toy_user(), chain, nonce, proof)) is .Err(_)
+            assert (try check_proof(policy, toy_client(), toy_user(), nonce, proof)) is .Err(_)
+            assert (try check_proof(policy, toy_client(), chain, Vec.filled(32, 8u8), proof)) is .Err(_)
+            assert (try check_proof(.Aes256Sha256RsaPss, toy_client(), chain, nonce, proof)) is .Err(_)
+        }
+        assert (try check_proof(policy, toy_client(), chain, nonce, balaur.ua.SignatureData {})) is .Err(_)
+        assert (try check_proof(policy, [1u8, 2], chain, nonce, balaur.ua.SignatureData {})) is .Err(_)
+        assert same_certificate(chain, toy_server()) && !same_certificate(chain, toy_client()) && !same_certificate([], [])
+    }
+}
+
+test "only the certificate itself counts, whatever follows it" {
+    let own: Vec<u8> = [0x30, 2, 5, 6]
+    let chain = own.clone()
+    chain.append_copy([0x30u8, 1, 9])
+    assert leaf_certificate(chain) == own && leaf_certificate(own) == own && leaf_certificate([]).len() == 0
+}

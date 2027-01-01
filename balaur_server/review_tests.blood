@@ -1,0 +1,115 @@
+/// What the security reviews found, so that it doesn't come back.
+namespace balaur_server
+
+/// Trusts the client until the clock says 30 s.
+priv layer ShortTrust(): balaur.Trust needs { std.sys.Clock } {
+    fn check(q: balaur.CertificateQuestion) fails { balaur.TrustError } {
+        if q.certificate != toy_certificate("client") || std.sys.Clock.now() > 30_000_000_000 { fail .Revoked }
+    }
+}
+
+/// Only who has a name may see anything.
+priv layer OnlyNamed(): Nodes {
+    fn read(_caller: Caller, _node: balaur.NodeId) -> balaur.DataValue { balaur.DataValue { value: .Double(42.0) } }
+    fn write(_caller: Caller, _node: balaur.NodeId, _value: balaur.DataValue) fails { balaur.StatusCode } {}
+    fn access(caller: Caller, _node: balaur.NodeId, level: u8) -> u8 { if caller.user is .Named(_) { level } else { 0 } }
+}
+
+test "another user of the session sees nothing of what the one before could" {
+    provide { std.sys.Clock.Test, t_random(), OnlyNamed() } {
+        let r = r_new(t_config())?
+        // As if somebody had logged in.
+        r.s.sessions[0].user = .Named("miha")
+        let id = r_subscribe(mut r, 100.0, 1, 1000)?.subscription_id
+        r_watch(mut r, id, "Speed")?
+        r_publish(mut r, [])?
+        r_pass(mut r, 200)
+        assert r_answers(mut r)?.len() == 1 && available(r.s.subscriptions[0]) == [1]
+        r_watch(mut r, id, "Speed")?
+        r_pass(mut r, 100)
+        assert r.s.subscriptions[0].held > 0
+        let _: balaur.ua.ActivateSessionResponse = balaur.decode_message(r_ask(mut r, balaur.ua.ActivateSessionRequest { request_header: r_header(r) })?, balaur.Limits {})?
+        assert r.s.subscriptions[0].held == 0 && r.s.subscriptions[0].who.user == .Anonymous
+        let q = balaur.ua.RepublishRequest { request_header: r_header(r), subscription_id: id, retransmit_sequence_number: 1 }
+        assert r_status(r_ask(mut r, q)?)? == balaur.status.BAD_MESSAGE_NOT_AVAILABLE
+        r_watch(mut r, id, "Speed")?
+        r_pass(mut r, 200)
+        r_publish(mut r, [])?
+        let data = (r_answers(mut r)?[0].notification_message.notification_data ?? [])[0].clone()
+        let x: balaur.ua.DataChangeNotification = data.decode_as(balaur.Limits {})?
+        let values = x.monitored_items ?? []
+        assert values.len() == 3
+        for v in values { assert v.value.status.base() == balaur.status.BAD_USER_ACCESS_DENIED && v.value.value == .Empty }
+        // The second one had a value waiting, which is gone.
+        assert !values[0].value.status.has_overflow() && values[1].value.status.has_overflow()
+    }
+}
+
+test "hanging up doesn't make guessing faster" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+        provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
+            let sc = t_secure_config()
+            sc.unsecured = true
+            sc.max_connections = 10
+            provide { ServerLink(t_secure_server(sc)?) } {
+                provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {
+                    let config = balaur.SessionConfig { application_uri: "urn:client", request_timeout_ms: 20 }
+                    for _ in 0..30 { assert t_try(t_miha("no"), config).0 is .None }
+                    // The right one isn't even looked at.
+                    assert t_try(t_miha("balaur"), config).0 is .None
+                    std.sys.Clock.sleep(std.time.seconds(2))
+                    assert t_try(t_miha("balaur"), config).0 == .Some(balaur.StatusCode {})
+                }
+            }
+        }
+    }
+}
+
+test "a login of one's own doesn't buy more guesses at somebody else" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+        provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
+            provide { ServerLink(t_secure_server(t_secure_config())?) } {
+                provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {
+                    let config = t_client(.Aes256Sha256RsaPss, .SignAndEncrypt)
+                    let (good, denied) = (Option.Some(balaur.StatusCode {}), Option.Some(balaur.status.BAD_USER_ACCESS_DENIED))
+                    for _ in 0..4 { assert t_try(t_miha("no"), config).0 == denied }
+                    assert t_try(.Certificate, config).0 == good
+                    assert t_try(t_miha("no"), config).0 == denied
+                    // Locked, but only as miha.
+                    assert t_try(t_miha("balaur"), config).0 == denied
+                    assert t_try(.Certificate, config).0 == good
+                    // Trying again doesn't make it longer.
+                    for _ in 0..3 { std.sys.Clock.sleep(std.time.seconds(15)); assert t_try(t_miha("balaur"), config).0 == denied }
+                    std.sys.Clock.sleep(std.time.seconds(15))
+                    assert t_try(t_miha("balaur"), config).0 == good
+                    // Many names, one guess for each.
+                    for n in 0..50u32 { assert t_try(.UserName { name: "user$n", password: balaur.Password.new(std.bytes.of_str("no")) }, config).0 == denied }
+                    assert t_try(.Certificate, config).0 == denied
+                    std.sys.Clock.sleep(std.time.seconds(61))
+                    assert t_try(.Certificate, config).0 == good
+                }
+            }
+        }
+    }
+}
+
+test "a client whose certificate is revoked loses its channel at the next renewal" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+        provide { ToyCrypto(toy_certificate("server"), []), ShortTrust(), ToyUsers() } {
+            provide { ServerLink(t_secure_server(t_secure_config())?) } {
+                provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {
+                    let config = t_client(.Basic256Sha256, .SignAndEncrypt)
+                    config.channel.lifetime_ms = 10_000
+                    let c = balaur.Session.open(T_URL, t_miha("balaur"), config)?
+                    while (try t_write(mut c, t_id("Speed"), .Double(1.0))) is .Ok(_) && std.sys.Clock.now() < 120_000_000_000 {
+                        if (try c.poll(1000)) is .Err(_) { break }
+                        std.sys.Clock.sleep(std.time.millis(100))
+                    }
+                    let _ = c.close()
+                    let end = std.sys.Clock.now() / 1_000_000_000
+                    assert end >= 30 && end <= 90
+                }
+            }
+        }
+    }
+}

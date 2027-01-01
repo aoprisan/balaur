@@ -3619,3 +3619,223 @@ impl balaur.Codec for LiteralOperand {
 impl balaur.Structure for LiteralOperand {
     fn binary_id() -> u32 { 597 }
 }
+
+@derive(Copy, Eq, Show)
+pub enum ServerState {
+    Running
+    Failed
+    NoConfiguration
+    Suspended
+    Shutdown
+    Test
+    CommunicationFault
+    Unknown
+    /// A value that the schema doesn't define, kept as it came.
+    Other(i32)
+}
+
+impl balaur.Codec for ServerState {
+    fn encode(x: ServerState, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        let value: i32 = match x {
+            .Running => 0
+            .Failed => 1
+            .NoConfiguration => 2
+            .Suspended => 3
+            .Shutdown => 4
+            .Test => 5
+            .CommunicationFault => 6
+            .Unknown => 7
+            .Other(n) => n
+        }
+        balaur.Codec.encode(value, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> ServerState fails { balaur.DecodeError } {
+        let value: i32 = balaur.Codec.decode(mut d)?
+        match value {
+            0 => .Running
+            1 => .Failed
+            2 => .NoConfiguration
+            3 => .Suspended
+            4 => .Shutdown
+            5 => .Test
+            6 => .CommunicationFault
+            7 => .Unknown
+            n => .Other(n)
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct BuildInfo {
+    pub product_uri: Option<str> = .None
+    pub manufacturer_name: Option<str> = .None
+    pub product_name: Option<str> = .None
+    pub software_version: Option<str> = .None
+    pub build_number: Option<str> = .None
+    pub build_date: balaur.DateTime = balaur.DATE_TIME_MIN
+}
+
+impl balaur.Codec for BuildInfo {
+    fn encode(x: BuildInfo, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.product_uri, mut e)?
+        balaur.Codec.encode(x.manufacturer_name, mut e)?
+        balaur.Codec.encode(x.product_name, mut e)?
+        balaur.Codec.encode(x.software_version, mut e)?
+        balaur.Codec.encode(x.build_number, mut e)?
+        balaur.Codec.encode(x.build_date, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> BuildInfo fails { balaur.DecodeError } {
+        let out = BuildInfo {}
+        out.product_uri = balaur.Codec.decode(mut d)?
+        out.manufacturer_name = balaur.Codec.decode(mut d)?
+        out.product_name = balaur.Codec.decode(mut d)?
+        out.software_version = balaur.Codec.decode(mut d)?
+        out.build_number = balaur.Codec.decode(mut d)?
+        out.build_date = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for BuildInfo {
+    fn binary_id() -> u32 { 340 }
+}
+
+@derive(Eq, Show)
+pub struct ServerStatusDataType {
+    pub start_time: balaur.DateTime = balaur.DATE_TIME_MIN
+    pub current_time: balaur.DateTime = balaur.DATE_TIME_MIN
+    pub state: ServerState = .Running
+    pub build_info: BuildInfo = BuildInfo {}
+    pub seconds_till_shutdown: u32 = 0
+    pub shutdown_reason: balaur.LocalizedText = balaur.LocalizedText {}
+}
+
+impl balaur.Codec for ServerStatusDataType {
+    fn encode(x: ServerStatusDataType, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.start_time, mut e)?
+        balaur.Codec.encode(x.current_time, mut e)?
+        balaur.Codec.encode(x.state, mut e)?
+        balaur.Codec.encode(x.build_info, mut e)?
+        balaur.Codec.encode(x.seconds_till_shutdown, mut e)?
+        balaur.Codec.encode(x.shutdown_reason, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> ServerStatusDataType fails { balaur.DecodeError } {
+        let out = ServerStatusDataType {}
+        out.start_time = balaur.Codec.decode(mut d)?
+        out.current_time = balaur.Codec.decode(mut d)?
+        out.state = balaur.Codec.decode(mut d)?
+        out.build_info = balaur.Codec.decode(mut d)?
+        out.seconds_till_shutdown = balaur.Codec.decode(mut d)?
+        out.shutdown_reason = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for ServerStatusDataType {
+    fn binary_id() -> u32 { 864 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServerDiagnosticsSummaryDataType {
+    pub server_view_count: u32 = 0
+    pub current_session_count: u32 = 0
+    pub cumulated_session_count: u32 = 0
+    pub security_rejected_session_count: u32 = 0
+    pub rejected_session_count: u32 = 0
+    pub session_timeout_count: u32 = 0
+    pub session_abort_count: u32 = 0
+    pub current_subscription_count: u32 = 0
+    pub cumulated_subscription_count: u32 = 0
+    pub publishing_interval_count: u32 = 0
+    pub security_rejected_requests_count: u32 = 0
+    pub rejected_requests_count: u32 = 0
+}
+
+impl balaur.Codec for ServerDiagnosticsSummaryDataType {
+    fn encode(x: ServerDiagnosticsSummaryDataType, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.server_view_count, mut e)?
+        balaur.Codec.encode(x.current_session_count, mut e)?
+        balaur.Codec.encode(x.cumulated_session_count, mut e)?
+        balaur.Codec.encode(x.security_rejected_session_count, mut e)?
+        balaur.Codec.encode(x.rejected_session_count, mut e)?
+        balaur.Codec.encode(x.session_timeout_count, mut e)?
+        balaur.Codec.encode(x.session_abort_count, mut e)?
+        balaur.Codec.encode(x.current_subscription_count, mut e)?
+        balaur.Codec.encode(x.cumulated_subscription_count, mut e)?
+        balaur.Codec.encode(x.publishing_interval_count, mut e)?
+        balaur.Codec.encode(x.security_rejected_requests_count, mut e)?
+        balaur.Codec.encode(x.rejected_requests_count, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> ServerDiagnosticsSummaryDataType fails { balaur.DecodeError } {
+        let out = ServerDiagnosticsSummaryDataType {}
+        out.server_view_count = balaur.Codec.decode(mut d)?
+        out.current_session_count = balaur.Codec.decode(mut d)?
+        out.cumulated_session_count = balaur.Codec.decode(mut d)?
+        out.security_rejected_session_count = balaur.Codec.decode(mut d)?
+        out.rejected_session_count = balaur.Codec.decode(mut d)?
+        out.session_timeout_count = balaur.Codec.decode(mut d)?
+        out.session_abort_count = balaur.Codec.decode(mut d)?
+        out.current_subscription_count = balaur.Codec.decode(mut d)?
+        out.cumulated_subscription_count = balaur.Codec.decode(mut d)?
+        out.publishing_interval_count = balaur.Codec.decode(mut d)?
+        out.security_rejected_requests_count = balaur.Codec.decode(mut d)?
+        out.rejected_requests_count = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for ServerDiagnosticsSummaryDataType {
+    fn binary_id() -> u32 { 861 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub low: f64 = 0.0
+    pub high: f64 = 0.0
+}
+
+impl balaur.Codec for Range {
+    fn encode(x: Range, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.low, mut e)?
+        balaur.Codec.encode(x.high, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> Range fails { balaur.DecodeError } {
+        let out = Range {}
+        out.low = balaur.Codec.decode(mut d)?
+        out.high = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for Range {
+    fn binary_id() -> u32 { 886 }
+}
+
+@derive(Eq, Show)
+pub struct EUInformation {
+    pub namespace_uri: Option<str> = .None
+    pub unit_id: i32 = 0
+    pub display_name: balaur.LocalizedText = balaur.LocalizedText {}
+    pub description: balaur.LocalizedText = balaur.LocalizedText {}
+}
+
+impl balaur.Codec for EUInformation {
+    fn encode(x: EUInformation, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.namespace_uri, mut e)?
+        balaur.Codec.encode(x.unit_id, mut e)?
+        balaur.Codec.encode(x.display_name, mut e)?
+        balaur.Codec.encode(x.description, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> EUInformation fails { balaur.DecodeError } {
+        let out = EUInformation {}
+        out.namespace_uri = balaur.Codec.decode(mut d)?
+        out.unit_id = balaur.Codec.decode(mut d)?
+        out.display_name = balaur.Codec.decode(mut d)?
+        out.description = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for EUInformation {
+    fn binary_id() -> u32 { 889 }
+}

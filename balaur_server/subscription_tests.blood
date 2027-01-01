@@ -1,0 +1,560 @@
+/// Subscriptions with balaur's client, and then request by request.
+namespace balaur_server
+
+priv const T_FAST: balaur.SubscriptionSettings = balaur.SubscriptionSettings { interval_ms: 100.0, keep_alive_count: 5, lifetime_count: 50 }
+
+priv fn t_item(name: str, queue: u32 = 10) -> balaur.MonitorItem {
+    let x = balaur.watch(t_id(name))
+    x.sampling_ms = 0.0
+    x.queue_size = queue
+    x
+}
+
+/// Without `.0`.
+priv fn t_number(x: f64) -> str { "$x".replace(".0", "") }
+
+/// Notices that arrive within `ms`, as text: values with `+` for an overflow.
+priv fn t_heard(mut c: balaur.Session, ms: u32) -> str needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { balaur.ClientError } {
+    let out: Vec<str> = []
+    let until = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    while std.sys.Clock.now() < until {
+        let left = ((until - std.sys.Clock.now()) / 1_000_000).to_u32()
+        match c.next_notice(left)? {
+            .None => break
+            .Some(.Data(d)) => for v in d.values {
+                let mark = if v.overflow { "+" } else { "" }
+                match v.value.value {
+                    .Double(x) => out.push("$mark${t_number(x)}")
+                    .Int32(x) => out.push("$mark$x")
+                    _ => out.push("$mark${v.value.status}")
+                }
+            }
+            .Some(.Lost { count, .. }) => out.push("lost $count")
+            .Some(.Recreated { .. }) => out.push("recreated")
+            .Some(.Ended { status, .. }) => out.push("ended $status")
+            .Some(_) => out.push("?")
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn t_speed(x: f64) needs { Values } { Values.set(t_id("Speed"), .Double(x)) }
+
+test "changes arrive, in order, and nothing when nothing changes" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            t_speed(1.0)
+            let key = c.subscribe(T_FAST)?
+            assert c.terms(key)?.interval_ms == 100.0 && c.terms(key)?.keep_alive_count == 5 && c.terms(key)?.lifetime_count == 50
+            let made = c.monitor(key, [t_item("Speed"), t_item("Nothing"), t_item("Hidden")])?
+            assert made[0].status.is_good() && made[0].sampling_ms == 50.0 && made[0].queue_size == 10
+            assert made[1].status == balaur.status.BAD_NODE_ID_UNKNOWN
+            // That it can't be read is the value.
+            assert made[2].status.is_good()
+            assert t_heard(mut c, 300)? == "1 ${balaur.status.BAD_NOT_READABLE}"
+            for x in [2.0f64, 3.0, 4.0] { t_speed(x); assert t_heard(mut c, 300)? == t_number(x) }
+            // Many signs of life, and no news.
+            assert t_heard(mut c, 20_000)? == ""
+            assert c.unsubscribe([key])?[0].is_good()
+        }
+    }
+}
+
+test "a full queue says so, and a disabled item starts anew" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            for (oldest, wanted) in [(true, "+7 8 9"), (false, "1 2 +9")] {
+                t_speed(0.0)
+                let slow = T_FAST
+                slow.interval_ms = 1000.0
+                slow.max_per_message = 2
+                let key = c.subscribe(slow)?
+                let item = t_item("Speed", 3)
+                item.discard_oldest = oldest
+                let made = c.monitor(key, [item])?
+                assert t_heard(mut c, 1100)? == "0"
+                for n in 1..10u32 { t_speed(n.to_f64()); assert t_heard(mut c, 60)? == "" }
+                assert t_heard(mut c, 1000)? == wanted
+
+                let handle = made[0].handle
+                assert c.set_monitoring(key, [handle, 12345], .Disabled)?[0].is_good()
+                t_speed(20.0)
+                assert t_heard(mut c, 3000)? == ""
+                // Sampling keeps what it sees, and Reporting sends it.
+                assert c.set_monitoring(key, [handle], .Sampling)?[0].is_good()
+                assert t_heard(mut c, 1500)? == ""
+                t_speed(21.0)
+                assert t_heard(mut c, 1500)? == ""
+                assert c.set_monitoring(key, [handle], .Reporting)?[0].is_good()
+                assert t_heard(mut c, 1500)? == "20 21"
+
+                let changed = c.modify_items(key, [balaur.ItemChange { handle, queue_size: 5_000_000 }])?
+                assert changed[0].status.is_good() && changed[0].queue_size == 1000
+                let gone = c.unmonitor(key, [handle])?
+                assert gone[0].is_good()
+                t_speed(22.0)
+                assert t_heard(mut c, 1500)? == ""
+                c.unsubscribe([key])?
+            }
+        }
+    }
+}
+
+test "filters decide what is news" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            t_speed(10.0)
+            let key = c.subscribe(T_FAST)?
+            let item = t_item("Speed")
+            item.filter = balaur.absolute_deadband(5.0)
+            let text = t_item("Name")
+            text.filter = balaur.absolute_deadband(5.0)
+            let percent = t_item("Speed")
+            percent.filter = balaur.percent_deadband(5.0)
+            let class = t_item("Speed")
+            class.target.attribute_id = 2
+            class.filter = balaur.absolute_deadband(0.0)
+            let events = t_item("Speed")
+            events.filter = balaur.ExtensionObject.from(balaur.ua.EventFilter {}, balaur.Limits {})?
+            let status: Vec<balaur.StatusCode> = []
+            for m in c.monitor(key, [item, text, percent, class, events])? { status.push(m.status) }
+            assert status == [
+                balaur.StatusCode {}, balaur.status.BAD_FILTER_NOT_ALLOWED, balaur.status.BAD_MONITORED_ITEM_FILTER_UNSUPPORTED, balaur.status.BAD_FILTER_NOT_ALLOWED,
+                balaur.status.BAD_MONITORED_ITEM_FILTER_UNSUPPORTED,
+            ]
+            let got = ""
+            for x in [10.0f64, 15.0, 15.1, 20.0, 20.2, 10.0, 0.0 / 0.0, 0.0 / 0.0, 10.0] { t_speed(x); got.push("[${t_heard(mut c, 250)?}]") }
+            assert got == "[10][][15.1][][20.2][10][NaN][][10]"
+        }
+    }
+}
+
+priv fn t_data(v: balaur.Variant, source: i64 = 0) -> balaur.DataValue { balaur.DataValue { value: v.clone(), source_timestamp: balaur.DateTime.from_ticks(source) } }
+
+priv fn t_row(xs: Vec<i32>) -> balaur.DataValue { t_data(balaur.Variant.array(.Int32(.Some(xs.clone())))) }
+
+priv fn t_bytes(n: u64) -> balaur.Variant { .ByteString(.Some(Vec.filled(n, 7))) }
+
+test "news by trigger and deadband" {
+    let f = balaur.ua.DataChangeFilter { trigger: .StatusValue }
+    let nan: f64 = 0.0 / 0.0
+    let list: Vec<f64> = [1.0, nan]
+    let doubles = balaur.Variant.array(.Double(.Some(list)))
+    assert !is_news(f, t_data(doubles), t_data(doubles, 5)) && !is_news(f, t_data(.Double(nan)), t_data(.Double(nan)))
+    assert is_news(f, t_data(.Double(nan)), t_data(.Double(1.0))) && is_news(f, t_data(.Int32(1)), t_data(.Int32(2)))
+    f.trigger = .StatusValueTimestamp
+    assert is_news(f, t_data(doubles), t_data(doubles, 5))
+    f.trigger = .Status
+    assert !is_news(f, t_data(.Int32(1)), t_data(.Int32(2)))
+    let bad = t_data(.Int32(1))
+    bad.status = balaur.status.BAD_NO_COMMUNICATION
+    assert is_news(f, t_data(.Int32(1)), bad)
+    f.trigger = .StatusValue
+    f.deadband_type = 1
+    f.deadband_value = 2.0
+    assert !is_news(f, t_row([1, 5]), t_row([3, 5])) && is_news(f, t_row([1, 5]), t_row([1, 8])) && is_news(f, t_row([1, 5]), t_row([1]))
+    // The difference of these isn't an i64.
+    assert is_news(f, t_data(.Int64(std.i64.MIN)), t_data(.Int64(std.i64.MAX)))
+}
+
+test "after a broken connection everything that was sent comes again" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            t_speed(0.0)
+            let key = c.subscribe(T_FAST)?
+            c.monitor(key, [t_item("Speed")])?
+            assert t_heard(mut c, 300)? == "0"
+            for round in 0..3u32 {
+                let n = (round * 10).to_f64()
+                // Nobody reads these, and they go down with the connection. After that there's nobody to send to.
+                t_speed(n + 1.0)
+                Peephole.pass(150)
+                t_speed(n + 2.0)
+                Peephole.pass(150)
+                Peephole.cut()
+                t_speed(n + 3.0)
+                Peephole.pass(150)
+                t_speed(n + 4.0)
+                let report = c.reconnect(.Anonymous)?
+                assert report.same_session && report.subscriptions[0].fate == .Kept
+                let wanted = "${round * 10 + 1} ${round * 10 + 2} ${round * 10 + 3} ${round * 10 + 4}"
+                assert t_heard(mut c, 400)? == wanted
+            }
+        }
+    }
+}
+
+test "a subscription outlives its session, for the same user" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+        provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
+            let server_config = t_secure_config()
+            server_config.min_session_timeout_ms = 1000
+            provide { ServerLink(t_secure_server(server_config)?) } {
+                provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {
+                    for (who, later, fate) in [
+                        (balaur.Identity.Anonymous, balaur.Identity.Anonymous, balaur.Fate.Transferred), (t_miha("balaur"), t_miha("balaur"), .Transferred),
+                        (t_miha("balaur"), .Anonymous, .Recreated), (.Anonymous, t_miha("balaur"), .Recreated),
+                    ] {
+                        let config = t_client(.Basic256Sha256, .SignAndEncrypt)
+                        config.session_timeout_ms = 2000
+                        let c = balaur.Session.open(T_URL, who, config)?
+                        defer c.close()
+                        t_speed(0.0)
+                        let settings = T_FAST
+                        settings.lifetime_count = 1000
+                        let key = c.subscribe(settings)?
+                        c.monitor(key, [t_item("Speed")])?
+                        assert t_heard(mut c, 300)? == "0"
+                        Peephole.cut()
+                        for n in 1..5u32 { t_speed(n.to_f64()); Peephole.pass(1000) }
+                        assert Peephole.sessions() == 0
+                        let report = c.reconnect(later)?
+                        assert !report.same_session && report.subscriptions[0].fate == fate
+                        assert t_heard(mut c, 300)? == (if fate == .Transferred { "1 2 3 4" } else { "recreated 4" })
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "without security nobody could take over an anonymous subscription, so it ends with its session" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        let server_config = t_config()
+        server_config.min_session_timeout_ms = 1000
+        provide { ServerLink(t_server(server_config)?) } {
+            let config = balaur.SessionConfig { session_timeout_ms: 1000 }
+            let c = balaur.Session.open(T_URL, .Anonymous, config)?
+            defer c.close()
+            t_speed(1.0)
+            let key = c.subscribe(T_FAST)?
+            c.monitor(key, [t_item("Speed")])?
+            assert t_heard(mut c, 300)? == "1" && Peephole.subscriptions() == 1
+            Peephole.cut()
+            Peephole.pass(1500)
+            assert Peephole.sessions() == 0 && Peephole.subscriptions() == 0
+            let report = c.reconnect(.Anonymous)?
+            assert report.subscriptions[0].fate == .Recreated && Peephole.subscriptions() == 1
+            assert t_heard(mut c, 300)? == "recreated 1"
+        }
+    }
+}
+
+test "values that are large, many or too much" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let config = balaur.SessionConfig {}
+            config.channel.limits.max_message = 20_000
+            let c = balaur.Session.open(T_URL, .Anonymous, config)?
+            defer c.close()
+            let key = c.subscribe(T_FAST)?
+            c.monitor(key, [t_item("Any")])?
+            t_heard(mut c, 200)?
+            // Three of these fit into a message.
+            let sizes: Vec<u64> = [5000, 5001, 5002, 5003, 5004, 5005, 5006, 30_000, 5007]
+            let slow = T_FAST
+            slow.interval_ms = 1000.0
+            c.modify_subscription(key, slow)?
+            for n in sizes { Values.set(t_id("Any"), t_bytes(n)); Peephole.pass(50) }
+            let got: Vec<u64> = []
+            let messages: u64 = 0
+            while got.len() < sizes.len() {
+                match c.next_notice(3000)? {
+                    .Some(.Data(d)) => {
+                        messages += 1
+                        for v in d.values {
+                            if v.value.value is .ByteString(.Some(b)) { got.push(b.len()) }
+                            if v.value.status == balaur.status.BAD_RESPONSE_TOO_LARGE { got.push(30_000) }
+                        }
+                    }
+                    other => { assert other is .None; break }
+                }
+            }
+            assert got == sizes && messages >= 3
+        }
+    }
+}
+
+// ---- request by request
+
+/// A server with a session on its only line.
+priv struct Raw {
+    priv s: Server
+    priv token: balaur.NodeId
+    priv ns: u64 = 0
+    priv request: u32 = 0
+    /// Answers that came later, by request.
+    priv late: Vec<(u32, Vec<u8>)> = []
+}
+
+priv const T_MS: u64 = 1_000_000
+
+/// Sends a request, and gives the number of it and the answer, unless that comes later.
+priv fn r_ask<T: balaur.Codec + balaur.Structure>(mut r: Raw, x: T) -> Vec<u8> needs { Nodes, std.sys.Random } fails { balaur.EncodeError } {
+    provide { balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody } {
+        r.request += 1
+        r.s.fate = .Now
+        let body = handle(mut r.s, balaur.Now { ns: r.ns }, 0, balaur.encode_message(x, balaur.Limits {})?, r.request)
+        r_collect(mut r)
+        body
+    }
+}
+
+priv fn r_collect(mut r: Raw) { while r.s.ready.pop_front() is .Some(x) { r.late.push((x.request, x.body.clone())) } }
+
+/// Lets time pass, in steps of 10 ms.
+priv fn r_pass(mut r: Raw, ms: u64) needs { Nodes } {
+    for _ in 0..ms / 10 {
+        r.ns += 10 * T_MS
+        run_subscriptions(mut r.s, balaur.Now { ns: r.ns })
+        r_collect(mut r)
+    }
+}
+
+priv fn r_header(r: Raw, hint: u32 = 0) -> balaur.ua.RequestHeader { balaur.ua.RequestHeader { authentication_token: r.token.clone(), timeout_hint: hint } }
+
+priv fn r_status(body: [u8]) -> balaur.StatusCode fails { balaur.DecodeError } {
+    let f: balaur.ua.ServiceFault = balaur.decode_message(body.to_vec(), balaur.Limits {})?
+    f.response_header.service_result
+}
+
+priv fn r_new(config: ServerConfig) -> Raw needs { Nodes, std.sys.Random } fails { ConfigError, balaur.EncodeError, balaur.DecodeError } {
+    let s = t_server(config)?
+    let out: Vec<Output> = []
+    t_line(mut s, mut out)
+    let r = Raw { s, token: balaur.NodeId {} }
+    let made: balaur.ua.CreateSessionResponse = balaur.decode_message(r_ask(mut r, balaur.ua.CreateSessionRequest { requested_session_timeout: 60_000.0 })?, balaur.Limits {})?
+    r.token = made.authentication_token.clone()
+    let _: balaur.ua.ActivateSessionResponse = balaur.decode_message(r_ask(mut r, balaur.ua.ActivateSessionRequest { request_header: r_header(r) })?, balaur.Limits {})?
+    r
+}
+
+priv fn r_subscribe(mut r: Raw, interval: f64, keep_alive: u32, lifetime: u32, priority: u8 = 0) -> balaur.ua.CreateSubscriptionResponse
+    needs { Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+    let q = balaur.ua.CreateSubscriptionRequest {
+        request_header: r_header(r), requested_publishing_interval: interval, requested_max_keep_alive_count: keep_alive, requested_lifetime_count: lifetime,
+        publishing_enabled: true, priority,
+    }
+    balaur.decode_message(r_ask(mut r, q)?, balaur.Limits {})?
+}
+
+priv fn r_publish(mut r: Raw, acks: Vec<(u32, u32)>, hint: u32 = 0) -> Vec<u8> needs { Nodes, std.sys.Random } fails { balaur.EncodeError } {
+    let list: Vec<balaur.ua.SubscriptionAcknowledgement> = []
+    for (subscription_id, sequence_number) in acks { list.push(balaur.ua.SubscriptionAcknowledgement { subscription_id, sequence_number }) }
+    r_ask(mut r, balaur.ua.PublishRequest { request_header: r_header(r, hint), subscription_acknowledgements: .Some(list) })?
+}
+
+priv fn r_watch(mut r: Raw, subscription: u32, name: str) needs { Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+    let item = balaur.ua.MonitoredItemCreateRequest {
+        item_to_monitor: balaur.ua.ReadValueId { node_id: t_id(name), attribute_id: 13 }, monitoring_mode: .Reporting,
+        requested_parameters: balaur.ua.MonitoringParameters { client_handle: 1, queue_size: 5 },
+    }
+    let q = balaur.ua.CreateMonitoredItemsRequest { request_header: r_header(r), subscription_id: subscription, items_to_create: .Some([item]) }
+    let _: balaur.ua.CreateMonitoredItemsResponse = balaur.decode_message(r_ask(mut r, q)?, balaur.Limits {})?
+}
+
+priv fn r_answers(mut r: Raw) -> Vec<balaur.ua.PublishResponse> fails { balaur.DecodeError } {
+    let out: Vec<balaur.ua.PublishResponse> = []
+    for (_, body) in std.mem.replace(mut r.late, []) { out.push(balaur.decode_message<balaur.ua.PublishResponse>(body.clone(), balaur.Limits {})?) }
+    out
+}
+
+test "what the client asks for is revised" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+        let config = t_config()
+        config.max_subscriptions = 8
+        let r = r_new(config)?
+        let nan: f64 = 0.0 / 0.0
+        let most = std.u32.MAX
+        for (interval, alive, life, want) in [
+            (100.0f64, 10u32, 30u32, (100.0f64, 10u32, 30u32)), (100.0, 10, 5, (100.0, 10, 30)), (0.0, 0, 0, (50.0, 1, 3)), (nan, 1, 9, (50.0, 1, 9)),
+            (-1.0, 1, 9, (50.0, 1, 9)), (1e300, most, most, (3_600_000.0, 1, 3)), (1000.0, most, most, (1000.0, 1200, 3600)),
+        ] {
+            let a = r_subscribe(mut r, interval, alive, life)?
+            assert (a.revised_publishing_interval, a.revised_max_keep_alive_count, a.revised_lifetime_count) == want
+        }
+        r_subscribe(mut r, 100.0, 1, 3)?
+        let q = balaur.ua.CreateSubscriptionRequest { request_header: r_header(r) }
+        assert r_status(r_ask(mut r, q)?)? == balaur.status.BAD_TOO_MANY_SUBSCRIPTIONS
+    }
+}
+
+test "Publish requests: none without a subscription, not too many, and none for longer than the client waits" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+        let config = t_config()
+        config.max_publish_requests = 3
+        let r = r_new(config)?
+        assert r_status(r_publish(mut r, [])?)? == balaur.status.BAD_NO_SUBSCRIPTION
+        let a = r_subscribe(mut r, 1000.0, 10, 30)?
+        let first = r.request + 1
+        for _ in 0..3 { assert r_publish(mut r, [])?.len() == 0 }
+        assert r.late.len() == 0
+        r_publish(mut r, [])?
+        assert r.late.len() == 1 && r.late[0].0 == first && r_status(r.late[0].1)? == balaur.status.BAD_TOO_MANY_PUBLISH_REQUESTS
+        r.late = []
+        // The first cycle takes one for the sign of life.
+        r_pass(mut r, 1000)
+        let got = r_answers(mut r)?
+        assert got.len() == 1 && got[0].subscription_id == a.subscription_id && got[0].notification_message.sequence_number == 1
+        assert got[0].notification_message.notification_data == .Some([])
+        r_publish(mut r, [], 1500)?
+        let last = r.request
+        r_pass(mut r, 3000)
+        assert r.late.len() == 1 && r.late[0].0 == last && r_status(r.late[0].1)? == balaur.status.BAD_TIMEOUT
+        r.late = []
+        // Without the subscription nobody waits for the other two.
+        let q = balaur.ua.DeleteSubscriptionsRequest { request_header: r_header(r), subscription_ids: .Some([a.subscription_id, 5]) }
+        let gone: balaur.ua.DeleteSubscriptionsResponse = balaur.decode_message(r_ask(mut r, q)?, balaur.Limits {})?
+        assert gone.results == .Some([balaur.StatusCode {}, balaur.status.BAD_SUBSCRIPTION_ID_INVALID])
+        assert r.late.len() == 2 && r_status(r.late[0].1)? == balaur.status.BAD_NO_SUBSCRIPTION
+    }
+}
+
+test "messages are numbered, kept until they're acknowledged, and sent again" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+        let config = t_config()
+        config.max_publish_requests = 2
+        let r = r_new(config)?
+        let id = r_subscribe(mut r, 100.0, 10, 100)?.subscription_id
+        r_watch(mut r, id, "Speed")?
+        for n in 1..4u32 {
+            t_speed(n.to_f64())
+            r_publish(mut r, [])?
+            r_pass(mut r, 200)
+        }
+        let got = r_answers(mut r)?
+        assert got.len() == 3 && got[2].notification_message.sequence_number == 3
+        assert got[2].available_sequence_numbers == .Some([1, 2, 3])
+        r_publish(mut r, [(id, 2), (id, 2), (id, 9), (id + 1, 1)])?
+        t_speed(4.0)
+        r_pass(mut r, 200)
+        let got = r_answers(mut r)?
+        assert got[0].results == .Some([balaur.StatusCode {}, balaur.status.BAD_SEQUENCE_NUMBER_UNKNOWN, balaur.status.BAD_SEQUENCE_NUMBER_UNKNOWN, balaur.status.BAD_SUBSCRIPTION_ID_INVALID])
+        assert got[0].available_sequence_numbers == .Some([1, 3, 4])
+        let q = balaur.ua.RepublishRequest { request_header: r_header(r), subscription_id: id, retransmit_sequence_number: 4 }
+        let again: balaur.ua.RepublishResponse = balaur.decode_message(r_ask(mut r, q)?, balaur.Limits {})?
+        assert again.notification_message == got[0].notification_message
+        q.retransmit_sequence_number = 2
+        assert r_status(r_ask(mut r, q)?)? == balaur.status.BAD_MESSAGE_NOT_AVAILABLE
+        // Twice the number of requests is the most.
+        for n in 5..8u32 { t_speed(n.to_f64()); r_publish(mut r, [])?; r_pass(mut r, 200) }
+        assert r_answers(mut r)?[2].available_sequence_numbers == .Some([4, 5, 6, 7])
+    }
+}
+
+test "no response is longer than the session's client takes" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+        let r = r_new(t_config())?
+        r.s.sessions[0].max_response = 9000
+        // Another session on the same connection has nothing to do with it.
+        r_ask(mut r, balaur.ua.CreateSessionRequest { max_response_message_size: 1 })?
+        let id = r_subscribe(mut r, 1000.0, 10, 100)?.subscription_id
+        r_watch(mut r, id, "Any")?
+        for n in [4000u64, 4001, 4002, 4003, 20_000] { Values.set(t_id("Any"), t_bytes(n)); r_pass(mut r, 100) }
+        let q = balaur.ua.ReadRequest { request_header: r_header(r), nodes_to_read: .Some([balaur.ua.ReadValueId { node_id: t_id("Any"), attribute_id: 13 }]) }
+        assert r_status(r_ask(mut r, q)?)? == balaur.status.BAD_RESPONSE_TOO_LARGE
+        for _ in 0..5 { r_publish(mut r, [])? }
+        r_pass(mut r, 1000)
+        // No need to wait for the next cycles: two, two, and the last one only as its status.
+        assert r.late.len() == 3
+        for (_, body) in r.late { assert body.len() <= 9000 }
+        assert r_answers(mut r)?[0].more_notifications
+    }
+}
+
+test "nobody asks, and the subscription says goodbye" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+        let r = r_new(t_config())?
+        let id = r_subscribe(mut r, 100.0, 1, 5)?.subscription_id
+        r_pass(mut r, 490)
+        assert r.s.subscriptions.len() == 1
+        r_pass(mut r, 10)
+        assert r.s.subscriptions.len() == 0
+        r_publish(mut r, [])?
+        let got = r_answers(mut r)?
+        assert got.len() == 1 && got[0].subscription_id == id
+        let data = (got[0].notification_message.notification_data ?? [])[0].clone()
+        let x: balaur.ua.StatusChangeNotification = data.decode_as(balaur.Limits {})?
+        assert x.status == balaur.status.BAD_TIMEOUT
+        assert r_status(r_publish(mut r, [])?)? == balaur.status.BAD_NO_SUBSCRIPTION
+    }
+}
+
+test "the one with the higher priority goes first, and equals take turns" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+        let r = r_new(t_config())?
+        let ids: Vec<u32> = []
+        for p in [1u8, 7, 7] { ids.push(r_subscribe(mut r, 100.0, 1, 1000, p)?.subscription_id) }
+        // All of them are late now.
+        r_pass(mut r, 300)
+        for _ in 0..3 { r_publish(mut r, [])? }
+        let order: Vec<u32> = []
+        for a in r_answers(mut r)? { order.push(a.subscription_id) }
+        assert order == [ids[1], ids[2], ids[0]]
+        // With too few requests, those with the same priority get as many.
+        let count: Vec<u64> = [0, 0, 0]
+        for _ in 0..20 {
+            r_publish(mut r, [])?
+            r_pass(mut r, 100)
+            for a in r_answers(mut r)? { for i in 0..3u64 { if ids[i] == a.subscription_id { count[i] += 1 } } }
+        }
+        assert count[1] >= 8 && count[2] >= 8
+    }
+}
+
+test "limits on items" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+        let config = t_config()
+        config.max_items = 3
+        config.max_all_items = 4
+        config.max_nodes = 5
+        let r = r_new(config)?
+        let (a, b) = (r_subscribe(mut r, 100.0, 1, 1000)?.subscription_id, r_subscribe(mut r, 100.0, 1, 1000)?.subscription_id)
+        let item = balaur.ua.MonitoredItemCreateRequest { item_to_monitor: balaur.ua.ReadValueId { node_id: t_id("Speed"), attribute_id: 13 }, monitoring_mode: .Reporting }
+        for (id, n, good) in [(a, 4u64, 3u64), (b, 2, 1), (b, 1, 0)] {
+            let q = balaur.ua.CreateMonitoredItemsRequest { request_header: r_header(r), subscription_id: id, items_to_create: .Some(Vec.filled(n, item.clone())) }
+            let made: balaur.ua.CreateMonitoredItemsResponse = balaur.decode_message(r_ask(mut r, q)?, balaur.Limits {})?
+            let results = made.results ?? []
+            for i in 0..n { assert results[i].status_code == (if i < good { balaur.StatusCode {} } else { balaur.status.BAD_TOO_MANY_MONITORED_ITEMS }) }
+        }
+        for (id, items, times, status) in [
+            (a + 100, Option.Some(Vec.filled(1, item.clone())), balaur.ua.TimestampsToReturn.Both, balaur.status.BAD_SUBSCRIPTION_ID_INVALID),
+            (a, .Some(Vec.filled(6, item.clone())), .Both, balaur.status.BAD_TOO_MANY_OPERATIONS), (a, .None, .Both, balaur.status.BAD_NOTHING_TO_DO),
+            (a, .Some(Vec.filled(1, item.clone())), .Invalid, balaur.status.BAD_TIMESTAMPS_TO_RETURN_INVALID),
+        ] {
+            let q = balaur.ua.CreateMonitoredItemsRequest { request_header: r_header(r), subscription_id: id, items_to_create: items.clone(), timestamps_to_return: times }
+            assert r_status(r_ask(mut r, q)?)? == status
+        }
+    }
+}
+
+test "values that wait have a limit in bytes, and the last one stays" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+        let config = t_config()
+        config.max_queued_bytes = 10_000
+        let r = r_new(config)?
+        let id = r_subscribe(mut r, 1000.0, 1, 1000)?.subscription_id
+        r_watch(mut r, id, "Any")?
+        for n in 0..5u8 {
+            Values.set(t_id("Any"), .ByteString(.Some(Vec.filled(6000, n))))
+            r_pass(mut r, 100)
+        }
+        assert r.s.subscriptions[0].held < 20_000
+        r_publish(mut r, [])?
+        r_pass(mut r, 1000)
+        let data = (r_answers(mut r)?[0].notification_message.notification_data ?? [])[0].clone()
+        let x: balaur.ua.DataChangeNotification = data.decode_as(balaur.Limits {})?
+        let values = x.monitored_items ?? []
+        assert values.any({ v => v.value.status.has_overflow() })
+        assert values[values.len() - 1].value.value is .ByteString(.Some(b)) && b[0] == 4
+        assert r.s.subscriptions[0].held == 0
+    }
+}

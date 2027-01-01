@@ -1,0 +1,486 @@
+/// The server's channel: against the client's one, both pure and in virtual time, then against hostile bytes, and against a
+/// model of its life.
+namespace balaur
+
+priv struct Pair {
+    priv c: Channel
+    priv s: ServerChannel
+    priv ns: u64 = 0
+    /// What came out of each, except bytes.
+    priv client: Vec<Action> = []
+    priv server: Vec<ChannelOutput> = []
+    /// Bytes on their way.
+    priv up: Vec<u8> = []
+    priv down: Vec<u8> = []
+}
+
+priv const V_ID: u32 = 31
+
+/// For servers that know everybody.
+priv fn v_serve(mut p: Pair, move e: ChannelInput) {
+    let out = provide { ToyCrypto(toy_server()), Trust.DangerouslyAcceptEverybody } { p.s.step(Now { ns: p.ns }, move e) }
+    while p.s.is_behind() {
+        out.append_move(provide { ToyCrypto(toy_server()), Trust.DangerouslyAcceptEverybody } { p.s.step(Now { ns: p.ns }, .Continue) })
+    }
+    for x in out { if x is .Transmit(bytes) { p.down.append_copy(bytes) } else { p.server.push(x.clone()) } }
+}
+
+priv fn v_client(mut p: Pair, move e: Event) {
+    let out = provide { ToyCrypto(toy_client()) } { p.c.step(Now { ns: p.ns }, move e) }
+    for x in out { if x is .Transmit(bytes) { p.up.append_copy(bytes) } else { p.client.push(x.clone()) } }
+}
+
+/// Carries bytes both ways, at most `piece` at once, until there are none.
+priv fn v_carry(mut p: Pair, piece: u64 = 100_000) {
+    while p.up.len() + p.down.len() > 0 {
+        // All that is there now, piece by piece. Taking each from the front of the rest would take time by the square of it.
+        let up = std.mem.replace(mut p.up, [])
+        let at: u64 = 0
+        while at < up.len() {
+            let n = std.num.min<u64>(piece, up.len() - at)
+            v_serve(mut p, .Received(up[at..at + n].to_vec()))
+            at += n
+        }
+        let down = std.mem.replace(mut p.down, [])
+        at = 0
+        while at < down.len() {
+            let n = std.num.min<u64>(piece, down.len() - at)
+            v_client(mut p, .Received(down[at..at + n].to_vec()))
+            at += n
+        }
+    }
+}
+
+priv fn v_hosted(securities: Vec<ChannelSecurity> = []) -> ServerChannelConfig {
+    ServerChannelConfig { securities: securities.clone(), min_lifetime_ms: 100, receive_buffer: 8192, send_buffer: 8192 }
+}
+
+priv fn v_pair(client: ChannelConfig, server: ServerChannelConfig) -> Pair fails { ChannelError } {
+    let c = provide { ToyCrypto(toy_client()) } { Channel.new(T_URL, client)? }
+    Pair { c, s: ServerChannel.new(V_ID, Now { ns: 0 }, server) }
+}
+
+priv fn v_open(client: ChannelConfig, server: ServerChannelConfig) -> Pair fails { ChannelError } {
+    let p = v_pair(client, server)?
+    v_client(mut p, .Connected)
+    v_carry(mut p)
+    p
+}
+
+priv fn v_ask(mut p: Pair, tag: u64, body: Vec<u8>) { v_client(mut p, .Request { tag, body: body.clone(), timeout_ns: 3600 * 1000 * T_MS }) }
+
+/// The id of the newest request.
+priv fn v_last(p: Pair) -> u32 { if p.server.len() > 0 && p.server[p.server.len() - 1] is .Request { id, .. } { id } else { 0 } }
+
+priv fn v_secured() -> Vec<ChannelSecurity> {
+    let out: Vec<ChannelSecurity> = []
+    for policy in X_POLICIES { for mode in X_MODES { out.push(ChannelSecurity { policy, mode }) } }
+    out
+}
+
+test "server channel: client and server understand each other, with every policy" {
+    let all = v_secured()
+    all.push(ChannelSecurity { policy: .None })
+    for security in all { for piece in [1u64, 1000] {
+        let p = v_pair(x_config(security.policy, security.mode), v_hosted(v_secured()))?
+        v_client(mut p, .Connected)
+        v_carry(mut p, piece)
+        assert p.client == [.Opened] && p.server == [.Opened]
+        assert p.s.is_open() && p.s.security().policy == security.policy
+        assert (p.s.client_certificate().len() == 0) == (security.policy == .None)
+        for size in [0u64, 1, 8000, 30_000] {
+            p.client = []
+            p.server = []
+            let body: Vec<u8> = Vec.filled(size, 0x5a)
+            v_ask(mut p, 9, body)
+            v_carry(mut p, piece)
+            let id = v_last(p)
+            assert p.server == [.Request { id, body: body.clone() }]
+            v_serve(mut p, .Respond { id, body: body.clone() })
+            v_carry(mut p, piece)
+            assert p.client == [.Response { tag: 9, body: body.clone() }]
+        }
+        v_client(mut p, .Close)
+        v_carry(mut p, piece)
+        assert p.server[p.server.len() - 1] == .Closed(.Finished) && p.s.is_closed() && p.s.keys.len() == 0
+    } }
+}
+
+test "server channel: tokens are renewed for hours, with answers under way" {
+    for policy in [SecurityPolicy.None, .Basic256Sha256] {
+        let p = v_open(x_config(policy, .SignAndEncrypt), v_hosted(v_secured()))?
+        let waiting: Vec<u32> = []
+        for i in 0..200 {
+            v_ask(mut p, i, [i.to_u8()])
+            v_carry(mut p)
+            waiting.push(v_last(p))
+            p.ns += 249 * T_MS
+            v_client(mut p, .Tick)
+            v_serve(mut p, .Tick)
+            // The server doesn't know yet that its answer to the renewal arrived, and still uses the old token.
+            if i % 3 == 2 { for id in waiting { v_serve(mut p, .Respond { id, body: [1] }) }; waiting = [] }
+            v_carry(mut p)
+        }
+        assert p.s.is_open() && p.c.phase() == .Open
+        assert p.client.count({ x => x == .Renewed }) >= 50
+        assert p.client.count({ x => x is .Response { .. } }) == 198
+        assert p.s.in_flight == 2 && p.s.keys.len() <= 2
+    }
+}
+
+test "server channel: an idle client's token runs out, with a little patience" {
+    let p = v_open(x_config(.None, .Sign), v_hosted())?
+    assert p.s.next_deadline() == .Some(1250 * T_MS)
+    p.ns = 1249 * T_MS
+    v_serve(mut p, .Tick)
+    assert p.s.is_open()
+    // But it isn't used for sending any more.
+    let late = v_open(x_config(.None, .Sign), v_hosted())?
+    v_ask(mut late, 1, [])
+    v_carry(mut late)
+    late.ns = 1100 * T_MS
+    let id = v_last(late)
+    v_serve(mut late, .Respond { id, body: [] })
+    assert late.server[2] == .Closed(.Refused(balaur.status.BAD_SECURE_CHANNEL_TOKEN_UNKNOWN))
+    p.ns = 1250 * T_MS
+    v_serve(mut p, .Tick)
+    assert p.server[1] == .Closed(.Refused(balaur.status.BAD_SECURE_CHANNEL_TOKEN_UNKNOWN))
+}
+
+test "server channel: lifetimes stay within the limits" {
+    for (asked, given) in [(0u32, 100u32), (50, 100), (5000, 5000), (std.u32.MAX, 3_600_000)] {
+        let config = x_config(.None, .Sign)
+        config.lifetime_ms = std.num.max<u32>(asked, 1)
+        let p = v_open(config, v_hosted())?
+        assert p.s.current is .Some(t) && t.expires == given.to_u64() * T_MS
+    }
+}
+
+test "server channel: who doesn't get on with it is sent away" {
+    let p = v_pair(x_config(.None, .Sign), v_hosted())?
+    p.ns = 10_000 * T_MS
+    v_serve(mut p, .Tick)
+    assert p.server == [.Closed(.Refused(balaur.status.BAD_TIMEOUT))] && p.down.len() > 8
+    // Also between the two steps, and a slow trickle of bytes doesn't help.
+    let p = v_pair(x_config(.None, .Sign), v_hosted())?
+    v_client(mut p, .Connected)
+    v_carry(mut p)
+    let p = v_pair(x_config(.None, .Sign), v_hosted())?
+    for i in 0..11 { p.ns = i * 1000 * T_MS; v_serve(mut p, .Received([0x48])) }
+    assert p.s.is_closed()
+}
+
+test "server channel: only what was offered" {
+    let one: Vec<ChannelSecurity> = [ChannelSecurity { policy: .Basic256Sha256, mode: .SignAndEncrypt }]
+    let other = v_open(x_config(.Aes128Sha256RsaOaep, .SignAndEncrypt), v_hosted(one))?
+    assert other.server == [.Closed(.Refused(balaur.status.BAD_SECURITY_POLICY_REJECTED))]
+    let weaker = v_open(x_config(.Basic256Sha256, .Sign), v_hosted(one))?
+    assert weaker.server == [.Closed(.Refused(balaur.status.BAD_SECURITY_MODE_REJECTED))]
+    // The client hears it.
+    assert weaker.client[0] is .Closed(.Server(e)) && e.status == balaur.status.BAD_SECURITY_MODE_REJECTED
+}
+
+test "server channel: an unknown client costs no RSA and learns nothing" {
+    let p = v_pair(x_config(.Basic256Sha256, .Sign), v_hosted(v_secured()))?
+    v_client(mut p, .Connected)
+    v_serve(mut p, .Received(p.up.clone()))
+    p.up = []
+    v_client(mut p, .Received(p.down.clone()))
+    // `UaCrypto.Unsupported` would make another error if it were asked.
+    let out = provide { UaCrypto.Unsupported, Trust.Nobody } { p.s.step(Now { ns: 0 }, .Received(p.up.clone())) }
+    assert out.len() == 2 && out[1] == .Closed(.Distrusted(.Untrusted))
+    assert out[0] == .Transmit(error_frame(balaur.status.BAD_SECURITY_CHECKS_FAILED.code, "BadSecurityChecksFailed"))
+}
+
+test "server channel: a request can't be longer than announced, and a stranger's has to be short" {
+    let config = v_hosted()
+    config.limits.max_message = 100_000
+    let p = v_open(x_config(.None, .Sign), config)?
+    assert p.c.peer_max_message == 100_000
+    v_ask(mut p, 1, Vec.filled(65_536, 0))
+    v_carry(mut p)
+    assert p.s.is_open()
+    p.s.welcome()
+    v_ask(mut p, 1, Vec.filled(100_000, 0))
+    v_carry(mut p)
+    assert p.s.is_open()
+    p.c.peer_max_message = 0
+    v_ask(mut p, 1, Vec.filled(100_001, 0))
+    v_carry(mut p)
+    assert p.server[p.server.len() - 1] == .Closed(.Refused(balaur.status.BAD_REQUEST_TOO_LARGE))
+    let p = v_open(x_config(.None, .Sign), config)?
+    v_ask(mut p, 1, Vec.filled(65_537, 0))
+    v_carry(mut p)
+    assert p.server[p.server.len() - 1] == .Closed(.Refused(balaur.status.BAD_REQUEST_TOO_LARGE))
+}
+
+test "server channel: too many chunks or open requests end it" {
+    let config = v_hosted()
+    config.max_chunks = 2
+    let p = v_open(x_config(.None, .Sign), config)?
+    p.c.peer_max_chunks = 0
+    v_ask(mut p, 1, Vec.filled(3 * 8168, 0))
+    v_carry(mut p)
+    assert p.server[1] == .Closed(.Refused(balaur.status.BAD_REQUEST_TOO_LARGE))
+    config.max_in_flight = 3
+    let p = v_open(x_config(.None, .Sign), config)?
+    for i in 0..4 { v_ask(mut p, i, []) }
+    v_carry(mut p)
+    assert p.server[4] == .Closed(.Refused(balaur.status.BAD_TCP_NOT_ENOUGH_RESOURCES))
+}
+
+test "server channel: an answer that is too long for the client becomes an error, and the channel goes on" {
+    let config = x_config(.None, .Sign)
+    config.limits.max_message = 9000
+    config.max_chunks = 2
+    let p = v_open(config, v_hosted())?
+    assert p.s.fits(9000) && !p.s.fits(9001)
+    v_ask(mut p, 1, [])
+    v_ask(mut p, 2, [])
+    v_carry(mut p)
+    let second = v_last(p)
+    v_serve(mut p, .Respond { id: second - 1, body: Vec.filled(9001, 0) })
+    v_serve(mut p, .Respond { id: second, body: [7] })
+    v_carry(mut p)
+    assert p.client[1] is .Failed { tag: 1, error: .Aborted(e) } && e.status == balaur.status.BAD_RESPONSE_TOO_LARGE
+    assert p.client[2] == .Response { tag: 2, body: [7] }
+}
+
+test "server channel: a request that the client gives up is forgotten" {
+    let p = v_open(x_config(.None, .Sign), v_hosted())?
+    let head = SymmetricHeader { channel_id: V_ID, token_id: 1, sequence: Sequence { number: p.c.last_sent + 1, request_id: 70 } }
+    let m = std.bytes.Bytes.new()
+    put_symmetric(mut m, .Message, INTERMEDIATE, head, [1, 2])
+    head.sequence.number += 1
+    put_symmetric(mut m, .Message, ABORT, head, error_body(1, ""))
+    head.sequence = Sequence { number: head.sequence.number + 1, request_id: 71 }
+    put_symmetric(mut m, .Message, FINAL, head, [3])
+    v_serve(mut p, .Received(m.into_vec()))
+    assert p.server == [.Opened, .Request { id: 71, body: [3] }]
+}
+
+test "server channel: every changed bit in a secured message ends it with the same words" {
+    let p = v_open(x_config(.Basic256Sha256, .SignAndEncrypt), v_hosted(v_secured()))?
+    v_ask(mut p, 1, [1, 2, 3])
+    let sent = p.up.clone()
+    for i in 16..sent.len() {
+        let bad = sent.clone()
+        bad[i] = bad[i] ^ 0x10
+        let q = Pair { c: p.c.clone(), s: p.s.clone() }
+        v_serve(mut q, .Received(bad))
+        assert q.server == [.Closed(.Refused(balaur.status.BAD_SECURITY_CHECKS_FAILED))]
+    }
+    // Replayed.
+    v_serve(mut p, .Received(sent.clone()))
+    v_serve(mut p, .Received(sent))
+    assert p.server[2] == .Closed(.Refused(balaur.status.BAD_SECURITY_CHECKS_FAILED))
+}
+
+test "server channel: renewing needs the same certificate, policy and channel" {
+    for kind in 0..3 {
+        let p = v_open(x_config(.Basic256Sha256, .SignAndEncrypt), v_hosted(v_secured()))?
+        p.ns = 750 * T_MS
+        let who = if kind == 1 { toy_certificate("thief", 256) } else { toy_client() }
+        if kind == 1 { if p.c.peers is .Some(x) { let y = x.clone(); y.own = who.clone(); p.c.peers = .Some(y) } }
+        if kind == 2 { p.c.id = 32 }
+        let out = provide { ToyCrypto(who) } { p.c.step(Now { ns: p.ns }, .Tick) }
+        for x in out { if x is .Transmit(bytes) { v_serve(mut p, .Received(bytes.clone())) } }
+        if kind == 0 { assert p.server == [.Opened, .Renewed] } else {
+            let why = if kind == 1 { balaur.status.BAD_SECURITY_CHECKS_FAILED } else { balaur.status.BAD_TCP_SECURE_CHANNEL_UNKNOWN }
+            assert p.server == [.Opened, .Closed(.Refused(why))]
+        }
+    }
+}
+
+test "server channel: what it doesn't expect ends it" {
+    let wrong: [(str, Vec<u8>); 6] = [
+        ("HTTP", std.bytes.of_str("GET / HTTP/1.1\r\n\r\n")), ("ack", t_ack()), ("error", error_frame(1, "x")),
+        ("message first", [0x4d, 0x53, 0x47, 0x46, 24, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+        ("huge", [0x48, 0x45, 0x4c, 0x46, 0xff, 0xff, 0xff, 0x7f]), ("short hello", [0x48, 0x45, 0x4c, 0x46, 9, 0, 0, 0, 1]),
+    ]
+    for (name, bytes) in wrong {
+        let p = v_pair(x_config(.None, .Sign), v_hosted())?
+        v_serve(mut p, .Received(bytes.clone()))
+        assert name.len() > 0 && p.server.len() == 1 && p.server[0] is .Closed(.Refused(_))
+        // Nothing wakes it up again.
+        let heard = p.down.len()
+        v_serve(mut p, .Received(t_ack()))
+        v_serve(mut p, .Tick)
+        v_serve(mut p, .Close(balaur.status.BAD_SHUTDOWN))
+        assert p.server.len() == 1 && p.down.len() == heard && p.s.next_deadline() is .None
+    }
+    let p = v_open(x_config(.None, .Sign), v_hosted())?
+    v_serve(mut p, .Received(hello_frame(BufferSizes { protocol_version: 0, receive_buffer: 8192, send_buffer: 8192, max_message: 0, max_chunks: 0 }, T_URL)))
+    assert p.server[1] == .Closed(.Refused(balaur.status.BAD_TCP_MESSAGE_TYPE_INVALID))
+}
+
+test "server channel: configurations that can't work are noticed" {
+    assert ServerChannelConfig {}.is_valid() && v_hosted().is_valid()
+    assert !ServerChannelConfig { receive_buffer: 8191 }.is_valid()
+    assert !ServerChannelConfig { max_chunks: 0 }.is_valid()
+    assert !ServerChannelConfig { min_lifetime_ms: 5, max_lifetime_ms: 4 }.is_valid()
+}
+
+test "server channel: outputs don't show what is in requests" {
+    assert "${ChannelOutput.Request { id: 3, body: [250] }}" == "Request { id: 3, body: 1 bytes }"
+}
+
+test "server channel: damaged streams never trap" {
+    verify.property(seed: 41, trials: 2000) { mut t =>
+        let policy = if t.draw<bool>() { SecurityPolicy.None } else { SecurityPolicy.Basic256Sha256 }
+        let p = v_pair(x_config(policy, .SignAndEncrypt), v_hosted(v_secured())) ?? { return false }
+        v_client(mut p, .Connected)
+        if t.uint_span(0, 9) > 0 { v_carry(mut p) }
+        v_ask(mut p, 1, Vec.filled(9000, 1))
+        p.ns = 750 * T_MS
+        v_client(mut p, .Tick)
+        let m = p.up.clone()
+        if m.len() == 0 { return true }
+        for _ in 0..t.uint_span(1, 4) { m[t.uint_span(0, m.len() - 1)] = t.draw<u8>() }
+        m.truncate(t.uint_span(0, m.len()))
+        while m.len() > 0 {
+            let n = t.uint_span(1, m.len())
+            v_serve(mut p, .Received(m[0..n].to_vec()))
+            m.drop_front(n)
+        }
+        p.s.reader.held.len() <= 8192
+    }
+}
+
+// ---- the model. Time moves in quarters of a token's lifetime.
+
+@derive(Eq, Hash, Copy, Show)
+priv struct Hosted {
+    priv phase: u8
+    priv age: u8
+    /// Quarters until the old token is refused, 0 if there's none.
+    priv old: u8
+}
+
+@derive(Eq, Hash, Copy, Show)
+priv enum HostedAct { Hello, Issue, Renew, Quarter, AskNew, AskOld, Close, Lose }
+
+@derive(Eq, Copy)
+priv enum HostedVariant { Right, KeepsOld, NoPatience, IssuesTwice }
+
+@derive(Copy)
+priv struct HostedModel { priv variant: HostedVariant }
+
+priv fn h_closed() -> Hosted { Hosted { phase: M_CLOSED, age: 0, old: 0 } }
+
+impl verify.Model<Hosted, HostedAct> for HostedModel {
+    fn init(_m: Self, mut out: Vec<Hosted>) { out.push(Hosted { phase: M_GREETING, age: 0, old: 0 }) }
+    fn actions(_m: Self, _s: Hosted, mut out: Vec<HostedAct>) {
+        for a in [HostedAct.Hello, .Issue, .Renew, .Quarter, .AskNew, .AskOld, .Close, .Lose] { out.push(a) }
+    }
+    fn step(m: Self, s: Hosted, a: HostedAct) -> Option<Hosted> {
+        if s.phase == M_CLOSED { return .Some(s) }
+        let n = s
+        match a {
+            .Close | .Lose => return .Some(h_closed())
+            .Hello => { if s.phase != M_GREETING { return .Some(h_closed()) }; n.phase = M_OPENING }
+            .Issue => {
+                if s.phase != M_OPENING && !(m.variant == .IssuesTwice && s.phase == M_OPEN) { return .Some(h_closed()) }
+                n = Hosted { phase: M_OPEN, age: 0, old: 0 }
+            }
+            .Renew => {
+                if s.phase != M_OPEN { return .Some(h_closed()) }
+                n = Hosted { phase: M_OPEN, age: 0, old: 5 - s.age }
+            }
+            .Quarter => {
+                // The time to open a channel is one quarter here.
+                if s.phase != M_OPEN { return .Some(h_closed()) }
+                n.age += 1
+                if n.old > 0 { n.old -= 1 }
+                if n.age == (if m.variant == .NoPatience { 4 } else { 5 }) { return .Some(h_closed()) }
+            }
+            .AskNew => {
+                if s.phase != M_OPEN { return .Some(h_closed()) }
+                if m.variant != .KeepsOld { n.old = 0 }
+            }
+            .AskOld => if s.phase != M_OPEN || s.old == 0 { return .Some(h_closed()) }
+        }
+        .Some(n)
+    }
+    fn check(m: Self, s: Hosted, mut out: Vec<verify.FailureId>) {
+        if m.variant == .Right && s.phase != M_OPEN && (s.age != 0 || s.old != 0) { m_broken(mut out, "leftovers") }
+    }
+}
+
+impl verify.Named<HostedAct> for HostedModel { fn action_name(_m: Self, a: HostedAct) -> str { "$a" } }
+
+priv struct HostedSut {
+    priv p: Pair
+    priv number: u32
+    priv id: u32
+}
+
+priv fn h_open(mut sut: HostedSut, renew: bool) {
+    sut.number += 1
+    let q = balaur.ua.OpenSecureChannelRequest {
+        request_type: if renew { .Renew } else { .Issue }, security_mode: .None, requested_lifetime: 1000,
+    }
+    let sequence = Sequence { number: sut.number, request_id: sut.number }
+    v_serve(mut sut.p, .Received(open_frame(if renew { V_ID } else { 0 }, SecurityPolicy.None.uri(), sequence, t_encoded(q))))
+}
+
+priv fn h_ask(mut sut: HostedSut, token: u32) {
+    sut.number += 1
+    let m = std.bytes.Bytes.new()
+    put_symmetric(mut m, .Message, FINAL, SymmetricHeader {
+        channel_id: V_ID, token_id: token, sequence: Sequence { number: sut.number, request_id: sut.number },
+    }, [])
+    v_serve(mut sut.p, .Received(m.into_vec()))
+}
+
+impl verify.Sut<Hosted, HostedAct> for HostedSut {
+    fn reset(mut sut: Self) {
+        let config = v_hosted()
+        config.open_timeout_ms = 250
+        sut.p = v_pair(x_config(.None, .Sign), config) ?? { return }
+        sut.number = 0
+    }
+    fn observe(sut: Self) -> Hosted {
+        let s = sut.p.s
+        let left: u8 = if s.previous is .Some(t) { ((t.accept_until - sut.p.ns) / M_QUARTER).to_u8() } else { 0 }
+        Hosted {
+            phase: match s.phase { .Connected => M_GREETING, .Greeted => M_OPENING, .Open => M_OPEN, .Closed => M_CLOSED },
+            age: if s.current is .Some(t) { (5 - (t.accept_until - sut.p.ns) / M_QUARTER).to_u8() } else { 0 }, old: left,
+        }
+    }
+    fn apply(mut sut: Self, a: HostedAct) fails { verify.Refused } {
+        let token = sut.p.s.last_token
+        match a {
+            .Hello => {
+                let sizes = BufferSizes { protocol_version: 0, receive_buffer: 8192, send_buffer: 8192, max_message: 0, max_chunks: 0 }
+                v_serve(mut sut.p, .Received(hello_frame(sizes, T_URL)))
+            }
+            .Issue => h_open(mut sut, false)
+            .Renew => h_open(mut sut, true)
+            .Quarter => {
+                sut.p.ns += M_QUARTER
+                v_serve(mut sut.p, .Tick)
+            }
+            .AskNew => h_ask(mut sut, token)
+            .AskOld => h_ask(mut sut, if token > 0 { token - 1 } else { 0 })
+            .Close => v_serve(mut sut.p, .Close(balaur.status.BAD_SHUTDOWN))
+            .Lose => v_serve(mut sut.p, .Lost)
+        }
+    }
+}
+
+test "verify: the server's channel does what the model of its life says" {
+    let sp = verify.spec<HostedModel, Hosted, HostedAct>(HostedModel { variant: .Right })
+    let space = sp.explore(.{ name: "server_channel_life", deadlock: false })
+    let sut = HostedSut { p: v_pair(x_config(.None, .Sign), v_hosted())?, number: 0, id: 0 }
+    sp.conform(space, mut sut, .{ name: "server_channel_life" })
+}
+
+test "verify: the comparison notices a server's channel that differs" {
+    for variant in [HostedVariant.KeepsOld, .NoPatience, .IssuesTwice] {
+        let sp = verify.spec<HostedModel, Hosted, HostedAct>(HostedModel { variant })
+        let space = sp.explore(.{ name: "server_channel_mutant", deadlock: false })
+        let sut = HostedSut { p: v_pair(x_config(.None, .Sign), v_hosted())?, number: 0, id: 0 }
+        verify.breaks("mutant", sp.try_conform(space, mut sut, .{ name: "server_channel_mutant" }), .{}).assert_caught()
+    }
+}

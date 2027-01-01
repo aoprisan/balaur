@@ -1,4 +1,4 @@
-/// Decides whether a server's certificate is good enough (Part 4, 6.1.3, table 100), and in the same
+/// Decides whether the certificate of a server, a client or a user is good enough (Part 4, 6.1.3, table 100), and in the same
 /// order as there: so the first problem found is the same as with other stacks.
 namespace balaur_certs
 
@@ -32,10 +32,15 @@ pub fn check(
     for c in chain { if now < c.not_before || now > c.not_after { fail .Expired } }
 
     let own = chain[0]
-    if strict.host && !names_host(own, q.host) { fail .WrongHost }
+    if strict.host && q.role == .Server && !names_host(own, q.host) { fail .WrongHost }
     // Part 6, 6.2.2: exactly one URI.
-    if own.uris.len() != 1 || q.application_uri != .Some(own.uris[0].clone()) { fail .WrongApplicationUri }
-    if !usable(own) { fail .WrongUsage }
+    if q.role != .User {
+        if own.uris.len() != 1 { fail .WrongApplicationUri }
+        // A client says its name only later, and then this is asked again.
+        let unsaid = q.role == .Client && q.application_uri is .None
+        if !unsaid && q.application_uri != .Some(own.uris[0].clone()) { fail .WrongApplicationUri }
+    }
+    if !usable(own, q.role) { fail .WrongUsage }
     for i in 1..chain.len() { if !may_issue(chain[i], i - 1) { fail .WrongUsage } }
 
     // For all of them before looking into any. Nobody can revoke the root.
@@ -137,11 +142,13 @@ priv fn names_host(c: Certificate, host: str) -> bool {
 }
 
 /// Part 6, 6.2.2 wants more bits, but these are what the protocol really uses the key for.
-priv fn usable(c: Certificate) -> bool {
+priv fn usable(c: Certificate, role: balaur.Role) -> bool {
     if c.usage is .Some(bits) {
-        if bits & DIGITAL_SIGNATURE == 0 || bits & (KEY_ENCIPHERMENT | DATA_ENCIPHERMENT) == 0 { return false }
+        if bits & DIGITAL_SIGNATURE == 0 { return false }
+        // A user only signs.
+        if role != .User && bits & (KEY_ENCIPHERMENT | DATA_ENCIPHERMENT) == 0 { return false }
     }
-    if c.purposes is .Some((server, _)) { server } else { true }
+    if c.purposes is .Some((server, client)) { if role == .Server { server } else { client } } else { true }
 }
 
 /// Whether `c` is a CA with room for `below` more CAs under it.

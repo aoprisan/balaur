@@ -1,0 +1,98 @@
+/// balaur's server, for clients of others. Runs until it's killed. Usage: server PORT [DIR]; see `interop/serve.sh`.
+///
+/// With DIR it has security: `own.pem` and `own.key`, `pki` with the clients that it trusts, `users` with the certificates of users.
+namespace interop_server
+
+priv const URI: str = "urn:localhost:balaur:interop:server"
+
+@derive(Eq, Show)
+priv struct Broken { priv why: str }
+
+/// Objects/Numbers with Level (Int32), Series (Int32[1000]), Speed (Double), Matrix (Int32[2,3]), Name (String, read-only), and Many with 3000 variables.
+/// In the namespace of the server itself, as the other servers here have it.
+priv fn space() -> balaur_server.AddressSpace needs { balaur_server.Values } fails { balaur_server.SpaceError, balaur.EncodeError } {
+    let s = balaur_server.AddressSpace.new(URI)
+    let id = balaur.NodeId.text(1, "numbers")
+    let rw = balaur_server.READ | balaur_server.WRITE
+    let numbers = s.object(balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER), id, "Numbers")?
+    s.variable(numbers, balaur.NodeId.text(1, "level"), "Level", balaur_server.VariableInfo { data_type: balaur.NodeId.numeric(0, 6), access: rw })?
+    balaur_server.Values.set(balaur.NodeId.text(1, "level"), .Int32(0))
+    s.variable(numbers, balaur.NodeId.text(1, "series"), "Series", balaur_server.VariableInfo { data_type: balaur.NodeId.numeric(0, 6), value_rank: 1, access: rw })?
+    let series: Vec<i32> = []
+    for i in 0..1000i32 { series.push(i) }
+    balaur_server.Values.set(balaur.NodeId.text(1, "series"), balaur.Variant.array(.Int32(.Some(series))))
+    s.variable(numbers, balaur.NodeId.text(1, "speed"), "Speed", balaur_server.VariableInfo { data_type: balaur.NodeId.numeric(0, 11), access: rw })?
+    balaur_server.Values.set(balaur.NodeId.text(1, "speed"), .Double(0.5))
+    s.variable(numbers, balaur.NodeId.text(1, "matrix"), "Matrix", balaur_server.VariableInfo { data_type: balaur.NodeId.numeric(0, 6), value_rank: 2, access: rw })?
+    balaur_server.Values.set(balaur.NodeId.text(1, "matrix"), balaur.Variant.matrix(.Int32(.Some([1, 2, 3, 4, 5, 6])), [2, 3])?)
+    s.variable(numbers, balaur.NodeId.text(1, "name"), "Name", balaur_server.VariableInfo { data_type: balaur.NodeId.numeric(0, 12) })?
+    balaur_server.Values.set(balaur.NodeId.text(1, "name"), .Text(.Some("Zählwerk")))
+    let many = s.folder(numbers, balaur.NodeId.text(1, "many"), "Many")?
+    for i in 1..3001u32 {
+        let node = balaur.NodeId.numeric(1, i)
+        s.variable(many, node, "V$i", balaur_server.VariableInfo { data_type: balaur.NodeId.numeric(0, 7), access: rw })?
+        balaur_server.Values.set(node, .UInt32(i))
+    }
+    s
+}
+
+priv fn run(port: u16, secured: bool) needs { balaur.UaCrypto, balaur.Trust, balaur_server.Nodes, balaur_server.Users, balaur_server.Values, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    let config = balaur_server.ServerConfig {
+        application_uri: URI, product_uri: "urn:balaur", name: "balaur",
+        urls: ["opc.tcp://127.0.0.1:$port", "opc.tcp://localhost:$port"], unsecured: true, anonymous: true,
+    }
+    if secured {
+        config.passwords = true
+        config.certificates = true
+        for policy in [balaur.SecurityPolicy.Basic256Sha256, .Aes128Sha256RsaOaep, .Aes256Sha256RsaPss] {
+            for mode in [balaur.SecurityMode.Sign, .SignAndEncrypt] { config.securities.push(balaur.ChannelSecurity { policy, mode }) }
+        }
+    }
+    // So that renewals happen while somebody watches.
+    config.channel.min_lifetime_ms = 1000
+    let nodes = space() catch { _ => fail Broken { why: "address space" } }
+    let server = balaur_server.Server.new(balaur_server.moment(), config, nodes) catch { e => fail Broken { why: "configuration: $e" } }
+    let host = balaur_server.Host.listen(std.sys.SocketAddr.localhost(port), balaur_server.HostConfig {}) catch {
+        e => fail Broken { why: "port $port: ${e.kind.message()}" }
+    }
+    defer host.close(mut server)
+    std.sys.Stdio.write_out("ready\n") ?? ()
+    while true { host.turn(mut server, 1_000_000_000) catch { e => fail Broken { why: "sockets: ${e.kind.message()}" } } }
+}
+
+/// The same user as on the other servers.
+priv layer Known(move dir: str): balaur_server.Users needs { std.sys.Clock, std.sys.Fs } {
+    fn password(name: str, password: balaur.Password) -> bool { name == "user" && password.matches(std.bytes.of_str("password1")) }
+    fn certificate(certificate: [u8]) -> bool {
+        let question = balaur.CertificateQuestion {
+            certificate: certificate.to_vec(), policy: .Basic256Sha256, application_uri: .None, host: "", now: balaur_server.moment().wall, role: .User,
+        }
+        provide { balaur_certs.Folder(dir.clone(), balaur_certs.Strictness {}) } { (try balaur.Trust.check(question)) is .Ok(_) }
+    }
+}
+
+priv fn load(dir: str) -> balaur_awslc.Identity needs { std.sys.Fs, balaur_awslc.Sys } fails { Broken } {
+    let certificate = std.sys.Fs.read("$dir/own.pem") catch { e => fail Broken { why: "own.pem: $e" } }
+    let text = std.sys.Fs.read("$dir/own.key") catch { e => fail Broken { why: "own.key: $e" } }
+    let key = balaur_awslc.PrivateKey.parse(text) catch { e => fail Broken { why: "own.key: $e" } }
+    balaur_awslc.Identity.new(certificate, key) catch { e => fail Broken { why: "own.pem: $e" } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, balaur_awslc.Sys, balaur_server.Nodes.Memory() } {
+        let args = std.os.args()
+        let port = if args.len() == 1 || args.len() == 2 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+        if port == 0 || port > 65_535 { std.sys.Stdio.eprintln("usage: server PORT [DIR]"); return 2 }
+        try {
+            if args.len() == 1 {
+                provide { balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, balaur_server.Users.Nobody } { run(port.to_u16(), false)? }
+            } else {
+                let dir = args[1].clone()
+                provide { balaur_awslc.AwsLc(load(dir)?), balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}), Known("$dir/users") } {
+                    run(port.to_u16(), true)?
+                }
+            }
+            0
+        } catch { Broken { why } => { std.sys.Stdio.eprintln("error: $why"); 1 } }
+    }
+}

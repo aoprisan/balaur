@@ -1,0 +1,272 @@
+/// The address space: nodes, and the references between them (Part 3). It says what there is; the values come from `Nodes`.
+///
+///     let space = AddressSpace.new("urn:plant7.example.com:mixer")
+///     let ns = space.namespace("http://example.com/mixer")
+///     let mixer = space.folder(balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER), balaur.NodeId.text(ns, "Mixer"), "Mixer")?
+///     space.variable(mixer, balaur.NodeId.text(ns, "Mixer.Speed"), "Speed", VariableInfo { data_type: double(), access: READ | WRITE })?
+namespace balaur_server
+
+/// Bits of an access level (Part 3, 8.57).
+pub const READ: u8 = 1
+pub const WRITE: u8 = 2
+
+@derive(Eq, Show)
+pub struct VariableInfo {
+    /// A built-in type such as `balaur.NodeId.numeric(0, 11)` for Double, or any other data type in this address space.
+    pub data_type: balaur.NodeId = balaur.NodeId { id: .Numeric(24) }
+    /// -1 for a single value, 1 or more for an array with that many dimensions, 0 for an array with any, -2 for both, and
+    /// -3 for a single value or an array with one dimension.
+    pub value_rank: i32 = -1
+    /// For an array the length of each dimension, 0 for a length that can change.
+    pub dimensions: Option<Vec<u32>> = .None
+    /// `READ`, `WRITE` or both.
+    pub access: u8 = 1
+    /// How often the value can change, in ms; 0 if any time, -1 if it isn't known.
+    pub minimum_sampling_ms: f64 = -1.0
+}
+
+/// What a node has beyond its names, by its class. Methods and views are missing so far.
+@derive(Eq, Show)
+pub enum NodeKind {
+    Object { event_notifier: u8 }
+    Variable(VariableInfo)
+    ObjectType { is_abstract: bool }
+    VariableType { info: VariableInfo, is_abstract: bool }
+    DataType { is_abstract: bool }
+    ReferenceType { is_abstract: bool, symmetric: bool, inverse_name: str }
+}
+
+@derive(Eq, Show)
+pub struct Node {
+    pub id: balaur.NodeId
+    pub browse_name: balaur.QualifiedName
+    pub display_name: balaur.LocalizedText
+    pub description: balaur.LocalizedText = balaur.LocalizedText {}
+    pub kind: NodeKind
+}
+
+/// One reference as seen from one of its ends.
+@derive(Copy, Eq)
+priv struct Arrow {
+    /// Places of the reference type and of the node at the other end.
+    priv kind: u64
+    priv to: u64
+    priv forward: bool
+}
+
+/// Why a node or reference can't be added.
+@derive(Copy, Eq, Show)
+pub enum SpaceError {
+    /// The id is taken.
+    Duplicate
+    /// There's no such parent, type or node.
+    Unknown
+    /// The node id has a namespace that this address space doesn't have, or the one of the specification.
+    BadNamespace
+    /// A reference type, data type or type definition of the wrong class, or an abstract or not hierarchical reference type.
+    WrongClass
+}
+
+pub struct AddressSpace {
+    priv uris: Vec<str>
+    priv nodes: Vec<Node>
+    /// Values that never change, such as the names of an enumeration, by place.
+    priv fixed: Map<u64, balaur.Variant>
+    priv arrows: Vec<Vec<Arrow>>
+    priv places: Map<balaur.NodeId, u64>
+}
+
+priv fn ns0(id: u32) -> balaur.NodeId { balaur.NodeId.numeric(0, id) }
+
+priv fn is_null(id: balaur.NodeId) -> bool { id == balaur.NodeId {} }
+
+/// Namespace 0 with the parts that this server has, and namespace 1 for the server itself.
+pub fn AddressSpace.new(application_uri: str) -> AddressSpace {
+    let s = AddressSpace { uris: ["http://opcfoundation.org/UA/", application_uri.clone()], nodes: [], fixed: Map.new(), arrows: [], places: Map.new() }
+    read_nodes(mut s, NS0)
+    s
+}
+
+priv fn number_in(text: str) -> u32 { (std.num.parse_u64(text) ?? 0).to_u32() }
+
+/// Reads what `codegen/nodeset.blood` wrote. The text is part of this program, and `space_tests.blood` checks that all of it was understood.
+priv fn read_nodes(mut s: AddressSpace, text: str) {
+    let references: Vec<str> = []
+    for line in text.lines() {
+        let f: Vec<str> = []
+        for part in line.split("|") { f.push(part.clone()) }
+        if f.len() != 7 { continue }
+        let a: Vec<str> = []
+        for part in f[4].split(",") { a.push(part.clone()) }
+        let info = if f[0] == "v" || f[0] == "V" { info_of(a) } else { VariableInfo {} }
+        if f[0] == "v" { info.access = number_in(a[2]).to_u8() }
+        let kind: NodeKind = match f[0] {
+            "o" => .Object { event_notifier: number_in(a[0]).to_u8() }
+            "v" => .Variable(info)
+            "O" => .ObjectType { is_abstract: a[0] == "1" }
+            "V" => .VariableType { info, is_abstract: a[2] == "1" }
+            "D" => .DataType { is_abstract: a[0] == "1" }
+            _ => .ReferenceType { is_abstract: a[0] == "1", symmetric: a[1] == "1", inverse_name: f[6].clone() }
+        }
+        let display = if f[3].is_empty() { f[2].clone() } else { f[3].clone() }
+        let node = Node {
+            id: ns0(number_in(f[1])), browse_name: balaur.QualifiedName { name: .Some(f[2].clone()) },
+            display_name: balaur.LocalizedText { text: .Some(display) }, kind,
+        }
+        let at = push_node(mut s, node)
+        if f[2] == "EnumStrings" && f[0] == "v" {
+            let texts: Vec<balaur.LocalizedText> = []
+            for t in f[6].split(";") { texts.push(balaur.LocalizedText { text: .Some(t.clone()) }) }
+            s.fixed.insert(at, balaur.Variant.array(.LocalizedText(.Some(texts))))
+        }
+        references.push(f[5].clone())
+    }
+    for from in 0..references.len() {
+        for r in references[from].split(" ") {
+            let colon = r.find(":") ?? { continue }
+            let kind = place(s, ns0(number_in(r[0..colon]))) ?? { continue }
+            let to = place(s, ns0(number_in(r[colon + 1..]))) ?? { continue }
+            connect(mut s, kind, from, to)
+        }
+    }
+}
+
+priv fn info_of(a: [str]) -> VariableInfo {
+    let dimensions: Vec<u32> = []
+    if a.len() > 3 && !a[3].is_empty() { for d in a[3].split("x") { dimensions.push(number_in(d)) } }
+    VariableInfo {
+        data_type: ns0(number_in(a[0])), value_rank: (std.num.parse_i64(a[1]) ?? -1).to_i32(),
+        dimensions: if dimensions.len() == 0 { .None } else { .Some(dimensions) },
+    }
+}
+
+priv fn push_node(mut s: AddressSpace, move node: Node) -> u64 {
+    let at = s.nodes.len()
+    s.places.insert(node.id.clone(), at)
+    s.nodes.push(move node)
+    s.arrows.push([])
+    at
+}
+
+priv fn connect(mut s: AddressSpace, kind: u64, from: u64, to: u64) {
+    s.arrows[from].push(Arrow { kind, to, forward: true })
+    s.arrows[to].push(Arrow { kind, to: from, forward: false })
+}
+
+priv fn place(s: AddressSpace, id: balaur.NodeId) -> Option<u64> { s.places.lookup(id) }
+
+/// The index of a namespace, which is added if it's new.
+pub fn AddressSpace.namespace(mut s: AddressSpace, uri: str) -> u16 {
+    if s.uris.find_index({ x => x == uri }) is .Some(i) { return i.to_u16() }
+    s.uris.push(uri.clone())
+    (s.uris.len() - 1).to_u16()
+}
+
+pub fn AddressSpace.namespaces(s: AddressSpace) -> Vec<str> { s.uris.clone() }
+
+pub fn AddressSpace.has(s: AddressSpace, id: balaur.NodeId) -> bool { s.places.contains(id) }
+
+pub fn AddressSpace.node(s: AddressSpace, id: balaur.NodeId) -> Option<Node> {
+    let i = place(s, id) ?? { return .None }
+    .Some(s.nodes[i].clone())
+}
+
+pub fn AddressSpace.len(s: AddressSpace) -> u64 { s.nodes.len() }
+
+/// Adds a node below `parent`. `reference` is a hierarchical reference type such as `balaur.ids.ORGANIZES`. Objects and variables need a
+/// `type_definition`, others must not have one.
+pub fn AddressSpace.add(mut s: AddressSpace, move node: Node, parent: balaur.NodeId, reference: balaur.NodeId, type_definition: Option<balaur.NodeId>)
+    fails { SpaceError } {
+    let ns = node.id.namespace_index.to_u64()
+    if ns == 0 || ns >= s.uris.len() || node.browse_name.namespace_index.to_u64() >= s.uris.len() { fail .BadNamespace }
+    if s.has(node.id) { fail .Duplicate }
+    let above = place(s, parent) ?? { fail .Unknown }
+    let kind = place(s, reference) ?? { fail .Unknown }
+    if !is_a(s, kind, ns0(balaur.ids.HIERARCHICAL_REFERENCES)) { fail .WrongClass }
+    if s.nodes[kind].kind is .ReferenceType { is_abstract, .. } && is_abstract { fail .WrongClass }
+    let definition: Option<u64> = .None
+    match node.kind {
+        .Object { .. } | .Variable(_) => {
+            let t = place(s, type_definition ?? { fail .WrongClass }) ?? { fail .Unknown }
+            let fits = if node.kind is .Variable(_) { s.nodes[t].kind is .VariableType { .. } } else { s.nodes[t].kind is .ObjectType { .. } }
+            if !fits { fail .WrongClass }
+            definition = .Some(t)
+        }
+        _ => if type_definition is .Some(_) { fail .WrongClass }
+    }
+    if node.kind is .Variable(info) | .VariableType { info, .. } {
+        let t = place(s, info.data_type) ?? { fail .Unknown }
+        if !(s.nodes[t].kind is .DataType { .. }) { fail .WrongClass }
+    }
+    let at = push_node(mut s, move node)
+    connect(mut s, kind, above, at)
+    if definition is .Some(t) {
+        // Every address space has it.
+        connect(mut s, place(s, ns0(balaur.ids.HAS_TYPE_DEFINITION)) ?? 0, at, t)
+    }
+}
+
+/// Adds a folder, and gives its id back.
+pub fn AddressSpace.folder(mut s: AddressSpace, parent: balaur.NodeId, id: balaur.NodeId, name: str) -> balaur.NodeId fails { SpaceError } {
+    let node = named_node(id, name, .Object { event_notifier: 0 })
+    s.add(node, parent, ns0(balaur.ids.ORGANIZES), .Some(ns0(balaur.ids.FOLDER_TYPE)))?
+    id.clone()
+}
+
+/// Adds an object, and gives its id back.
+pub fn AddressSpace.object(mut s: AddressSpace, parent: balaur.NodeId, id: balaur.NodeId, name: str) -> balaur.NodeId fails { SpaceError } {
+    let node = named_node(id, name, .Object { event_notifier: 0 })
+    s.add(node, parent, parent_reference(s, parent), .Some(ns0(balaur.ids.BASE_OBJECT_TYPE)))?
+    id.clone()
+}
+
+/// Adds a variable, and gives its id back. Its value comes from `Nodes`.
+pub fn AddressSpace.variable(mut s: AddressSpace, parent: balaur.NodeId, id: balaur.NodeId, name: str, info: VariableInfo) -> balaur.NodeId
+    fails { SpaceError } {
+    s.add(named_node(id, name, .Variable(info.clone())), parent, parent_reference(s, parent), .Some(ns0(balaur.ids.BASE_DATA_VARIABLE_TYPE)))?
+    id.clone()
+}
+
+/// Adds a property: a variable that describes its parent, such as its unit.
+pub fn AddressSpace.property(mut s: AddressSpace, parent: balaur.NodeId, id: balaur.NodeId, name: str, info: VariableInfo) -> balaur.NodeId
+    fails { SpaceError } {
+    s.add(named_node(id, name, .Variable(info.clone())), parent, ns0(balaur.ids.HAS_PROPERTY), .Some(ns0(balaur.ids.PROPERTY_TYPE)))?
+    id.clone()
+}
+
+/// A node with the same name for programs and for people, in the namespace of its id.
+pub fn named_node(id: balaur.NodeId, name: str, kind: NodeKind) -> Node {
+    Node {
+        id: id.clone(), browse_name: balaur.QualifiedName { namespace_index: id.namespace_index, name: .Some(name.clone()) },
+        display_name: balaur.LocalizedText { text: .Some(name.clone()) }, kind: kind.clone(),
+    }
+}
+
+/// Folders organize what is in them, and everything else has components.
+priv fn parent_reference(s: AddressSpace, parent: balaur.NodeId) -> balaur.NodeId {
+    let folder = place(s, ns0(balaur.ids.FOLDER_TYPE))
+    let at = place(s, parent) ?? { return ns0(balaur.ids.ORGANIZES) }
+    ns0(if type_of(s, at) == folder { balaur.ids.ORGANIZES } else { balaur.ids.HAS_COMPONENT })
+}
+
+/// The type definition of an object or a variable.
+priv fn type_of(s: AddressSpace, at: u64) -> Option<u64> {
+    let kind = place(s, ns0(balaur.ids.HAS_TYPE_DEFINITION)) ?? { return .None }
+    let i = s.arrows[at].find_index({ a => a.forward && a.kind == kind }) ?? { return .None }
+    .Some(s.arrows[at][i].to)
+}
+
+/// The type directly above this one.
+priv fn supertype(s: AddressSpace, at: u64) -> Option<u64> {
+    let kind = place(s, ns0(balaur.ids.HAS_SUBTYPE)) ?? { return .None }
+    let i = s.arrows[at].find_index({ a => !a.forward && a.kind == kind }) ?? { return .None }
+    .Some(s.arrows[at][i].to)
+}
+
+/// Whether a type is `what` or below it. A type is only ever added below one that's there, so this can't go in circles.
+priv fn is_a(s: AddressSpace, at: u64, what: balaur.NodeId) -> bool {
+    let wanted = place(s, what) ?? { return false }
+    let here = at
+    while here != wanted { here = supertype(s, here) ?? { return false } }
+    true
+}

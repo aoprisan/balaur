@@ -1,0 +1,536 @@
+/// Subscriptions (Part 4, 5.14). `Publisher` says when a message is due, and here it's made from what the items have, and sent as the answer to a
+/// Publish request. A subscription can outlive its session, until its own lifetime is over.
+namespace balaur_server
+
+/// A subscription.
+priv struct Watch {
+    priv id: u32
+    /// The session, or `.None` after that has ended.
+    priv owner: Option<balaur.NodeId>
+    priv who: Caller
+    /// For taking it over from another session.
+    priv certificate: Vec<u8>
+    priv publisher: Publisher
+    priv interval_ms: f64
+    /// When the next publishing cycle begins.
+    priv next_cycle: u64
+    /// Most notifications in one message, 0 for no limit.
+    priv max_notifications: u32
+    priv priority: u8
+    /// The number of the last message with notifications.
+    priv sequence: u32
+    /// For taking turns with others of the same priority.
+    priv served: u64
+    /// In the order of their ids.
+    priv items: Vec<Item>
+    priv last_item: u32
+    /// When an item has to be looked at, or earlier.
+    priv next_look: u64
+    /// Where the next message starts, so that nobody waits for ever behind busy items.
+    priv turn: u64
+    /// The item to look at first, if there wasn't time for all.
+    priv look_turn: u64
+    /// Bytes in all the queues.
+    priv held: u64
+    /// Bytes of the last values of items whose queue is empty.
+    priv kept: u64
+    /// Messages that weren't acknowledged yet, for Republish.
+    priv sent: std.VecDeque<balaur.ua.NotificationMessage>
+    priv sent_bytes: u64
+}
+
+/// A Publish request that waits for something to say.
+priv struct Waiting {
+    priv line: u32
+    priv request: u32
+    /// Of all that came with the request, only this goes back.
+    priv handle: u32
+    priv results: Vec<balaur.StatusCode>
+    /// When the client gives up.
+    priv until: u64
+}
+
+/// The last words of a subscription to a session.
+@derive(Copy)
+priv struct Farewell {
+    priv subscription: u32
+    priv sequence: u32
+    priv status: balaur.StatusCode
+}
+
+priv const MAX_FAREWELLS: u64 = 100
+
+priv fn is_orphan(c: Watch) -> bool { c.owner is .None }
+
+priv fn owns(session: balaur.NodeId, c: Watch) -> bool { c.owner is .Some(o) && o == session }
+
+priv fn watches_of(s: Server, session: balaur.NodeId) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..s.subscriptions.len() { if owns(session, s.subscriptions[k]) { out.push(k) } }
+    out
+}
+
+/// The subscription, if it belongs to the session that asks. Any service that names it shows that the client is there.
+priv fn own_subscription(mut s: Server, call: Call, id: u32) -> u64 fails { balaur.StatusCode } {
+    let i = active_session(mut s, call)?
+    let k = belongs(s, i, id) ?? { fail balaur.status.BAD_SUBSCRIPTION_ID_INVALID }
+    hear(mut s.subscriptions[k].publisher)
+    k
+}
+
+priv fn belongs(s: Server, i: u64, id: u32) -> Option<u64> {
+    let owner = s.sessions[i].id.clone()
+    s.subscriptions.find_index({ x => x.id == id && owns(owner, x) })
+}
+
+/// Interval, signs of life and lifetime, within what the server allows. Anything can be revised, and nothing is an error.
+priv fn revise(s: Server, interval: f64, keep_alive: u32, lifetime: u32) -> (f64, u32, u32) {
+    let c = s.config
+    let ms = if interval > 0.0 { interval } else { 0.0 }
+    ms = std.num.min<f64>(std.num.max<f64>(ms, c.min_publishing_ms.to_f64()), c.max_publishing_ms.to_f64())
+    let cycles = std.num.max<u64>((c.max_lifetime_ms.to_f64() / ms).to_u64(), 3)
+    let most = std.num.min<u64>(cycles, std.u32.MAX.to_u64()).to_u32()
+    let alive = std.num.min<u32>(std.num.max<u32>(keep_alive, 1), most / 3);
+    (ms, alive, std.num.min<u32>(std.num.max<u32>(lifetime, alive * 3), most))
+}
+
+priv fn create_subscription(mut s: Server, call: Call, q: balaur.ua.CreateSubscriptionRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let i = active_session(mut s, call)?
+    let owner = s.sessions[i].id.clone()
+    if watches_of(s, owner).len() >= s.config.max_subscriptions.to_u64() { fail balaur.status.BAD_TOO_MANY_SUBSCRIPTIONS }
+    if s.subscriptions.len() >= s.config.max_sessions * s.config.max_subscriptions.to_u64() {
+        // All sessions together can't have so many, so some are left over from older ones. The oldest of these goes.
+        let k = s.subscriptions.find_index({ x => is_orphan(x) }) ?? { fail balaur.status.BAD_TOO_MANY_SUBSCRIPTIONS }
+        s.subscriptions.remove(k) ?? { fail balaur.status.BAD_TOO_MANY_SUBSCRIPTIONS }
+    }
+    let (interval_ms, alive, lifetime) = revise(s, q.requested_publishing_interval, q.requested_max_keep_alive_count, q.requested_lifetime_count)
+    // Unique in the whole server, as another session can take it over.
+    while true {
+        s.last_subscription = if s.last_subscription == std.u32.MAX { 1 } else { s.last_subscription + 1 }
+        if !s.subscriptions.any({ x => x.id == s.last_subscription }) { break }
+    }
+    s.subscriptions.push(Watch {
+        id: s.last_subscription, owner: .Some(owner), who: caller(s.sessions[i]), certificate: s.sessions[i].certificate.clone(),
+        publisher: new_publisher(alive, lifetime, q.publishing_enabled), interval_ms, next_cycle: std.u64.saturating_add(call.now.ns, ns_of(interval_ms)),
+        max_notifications: q.max_notifications_per_publish, priority: q.priority, sequence: 0, served: 0, items: [], last_item: 0, next_look: std.u64.MAX,
+        turn: 0, look_turn: 0, held: 0, kept: 0, sent: std.VecDeque.new(), sent_bytes: 0,
+    })
+    answer(s, balaur.ua.CreateSubscriptionResponse {
+        response_header: good(call), subscription_id: s.last_subscription, revised_publishing_interval: interval_ms, revised_lifetime_count: lifetime,
+        revised_max_keep_alive_count: alive,
+    })?
+}
+
+priv fn modify_subscription(mut s: Server, call: Call, q: balaur.ua.ModifySubscriptionRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let k = own_subscription(mut s, call, q.subscription_id)?
+    let (interval_ms, alive, lifetime) = revise(s, q.requested_publishing_interval, q.requested_max_keep_alive_count, q.requested_lifetime_count)
+    change_terms(mut s.subscriptions[k].publisher, alive, lifetime)
+    if s.subscriptions[k].interval_ms != interval_ms {
+        s.subscriptions[k].interval_ms = interval_ms
+        s.subscriptions[k].next_cycle = std.u64.saturating_add(call.now.ns, ns_of(interval_ms))
+    }
+    s.subscriptions[k].max_notifications = q.max_notifications_per_publish
+    s.subscriptions[k].priority = q.priority
+    answer(s, balaur.ua.ModifySubscriptionResponse {
+        response_header: good(call), revised_publishing_interval: interval_ms, revised_lifetime_count: lifetime, revised_max_keep_alive_count: alive,
+    })?
+}
+
+priv fn set_publishing(mut s: Server, call: Call, q: balaur.ua.SetPublishingModeRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let i = active_session(mut s, call)?
+    per_node(s, q.subscription_ids)?
+    let results: Vec<balaur.StatusCode> = []
+    for id in q.subscription_ids ?? [] {
+        let k = belongs(s, i, id) ?? { results.push(balaur.status.BAD_SUBSCRIPTION_ID_INVALID); continue }
+        enable(mut s.subscriptions[k].publisher, q.publishing_enabled)
+        results.push(balaur.StatusCode {})
+    }
+    answer(s, balaur.ua.SetPublishingModeResponse { response_header: good(call), results: .Some(results) })?
+}
+
+priv fn delete_subscriptions(mut s: Server, call: Call, q: balaur.ua.DeleteSubscriptionsRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let i = active_session(mut s, call)?
+    per_node(s, q.subscription_ids)?
+    let results: Vec<balaur.StatusCode> = []
+    for id in q.subscription_ids ?? [] {
+        let k = belongs(s, i, id) ?? { results.push(balaur.status.BAD_SUBSCRIPTION_ID_INVALID); continue }
+        s.subscriptions.remove(k) ?? { continue }
+        results.push(balaur.StatusCode {})
+    }
+    release_idle(mut s, call, i)
+    answer(s, balaur.ua.DeleteSubscriptionsResponse { response_header: good(call), results: .Some(results) })?
+}
+
+priv fn available(c: Watch) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..c.sent.len() { if c.sent.get(i) is .Some(m) { out.push(m.sequence_number) } }
+    out
+}
+
+priv fn republish(mut s: Server, call: Call, q: balaur.ua.RepublishRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let k = own_subscription(mut s, call, q.subscription_id)?
+    for i in 0..s.subscriptions[k].sent.len() {
+        let m = s.subscriptions[k].sent.get(i) ?? { break }
+        if m.sequence_number == q.retransmit_sequence_number {
+            return answer(s, balaur.ua.RepublishResponse { response_header: good(call), notification_message: m.to_owned() })?
+        }
+    }
+    fail balaur.status.BAD_MESSAGE_NOT_AVAILABLE
+}
+
+/// Whether the session's client is the one that the subscription belongs to (Part 4, 5.14.7.1).
+priv fn may_take(x: Session, c: Watch) -> bool {
+    if x.user != c.who.user { return false }
+    // Who is anonymous is known by the certificate. Without one, the next best could come and take it.
+    x.user != .Anonymous || x.certificate.len() > 0 && balaur.same_certificate(x.certificate, c.certificate)
+}
+
+priv fn transfer(mut s: Server, call: Call, q: balaur.ua.TransferSubscriptionsRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let i = active_session(mut s, call)?
+    per_node(s, q.subscription_ids)?
+    let results: Vec<balaur.ua.TransferResult> = []
+    for id in q.subscription_ids ?? [] {
+        let done = try take_over(mut s, call, i, id, q.send_initial_values)
+        results.push(match done {
+            .Ok(numbers) => balaur.ua.TransferResult { available_sequence_numbers: .Some(numbers.clone()) }
+            .Err(status) => balaur.ua.TransferResult { status_code: status }
+        })
+    }
+    // They may have waited for a request, and this session may have some.
+    feed(mut s, call, i)
+    answer(s, balaur.ua.TransferSubscriptionsResponse { response_header: good(call), results: .Some(results) })?
+}
+
+priv fn take_over(mut s: Server, call: Call, i: u64, id: u32, initial: bool) -> Vec<u32> fails { balaur.StatusCode } {
+    let k = s.subscriptions.find_index({ x => x.id == id }) ?? { fail balaur.status.BAD_SUBSCRIPTION_ID_INVALID }
+    let owner = s.sessions[i].id.clone()
+    let before = s.subscriptions[k].owner.clone()
+    let sequence = s.subscriptions[k].sequence
+    if owns(owner, s.subscriptions[k]) { fail balaur.status.BAD_NOTHING_TO_DO }
+    if !may_take(s.sessions[i], s.subscriptions[k]) { fail balaur.status.BAD_USER_ACCESS_DENIED }
+    if watches_of(s, owner).len() >= s.config.max_subscriptions.to_u64() { fail balaur.status.BAD_TOO_MANY_SUBSCRIPTIONS }
+    s.subscriptions[k].owner = .Some(owner)
+    s.subscriptions[k].who = caller(s.sessions[i])
+    s.subscriptions[k].certificate = s.sessions[i].certificate.clone()
+    hear(mut s.subscriptions[k].publisher)
+    if initial { repeat_values(mut s, k) }
+    if before is .Some(old) && s.sessions.find_index({ x => x.id == old }) is .Some(j) {
+        say_farewell(mut s, call, j, id, sequence, balaur.status.GOOD_SUBSCRIPTION_TRANSFERRED)
+    }
+    available(s.subscriptions[k])
+}
+
+/// The last value of each item that has nothing new.
+priv fn repeat_values(mut s: Server, k: u64) {
+    for i in 0..s.subscriptions[k].items.len() {
+        if s.subscriptions[k].items[i].mode != .Reporting || s.subscriptions[k].items[i].queue.len() > 0 { continue }
+        let v = s.subscriptions[k].items[i].last.take() ?? { continue }
+        s.subscriptions[k].kept -= v.size
+        s.subscriptions[k].held += v.size
+        s.subscriptions[k].items[i].queue.push_back(move v)
+    }
+}
+
+/// Tells a session that it doesn't have a subscription any more.
+priv fn say_farewell(mut s: Server, call: Call, j: u64, subscription: u32, sequence: u32, status: balaur.StatusCode) {
+    let farewell = Farewell { subscription, sequence: after(sequence), status }
+    if s.sessions[j].farewells.len() == MAX_FAREWELLS { s.sessions[j].farewells.pop_front() ?? { return } }
+    s.sessions[j].farewells.push_back(farewell)
+    feed(mut s, call, j)
+    release_idle(mut s, call, j)
+}
+
+/// The number after this one. There's no 0.
+priv fn after(n: u32) -> u32 { if n == std.u32.MAX { 1 } else { n + 1 } }
+
+// ---- publishing
+
+/// Keeps the request until there's something to say. The answer comes through `Server.ready`.
+priv fn publish(mut s: Server, call: Call, q: balaur.ua.PublishRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let i = active_session(mut s, call)?
+    per_ack(s, q)?
+    let results: Vec<balaur.StatusCode> = []
+    for x in q.subscription_acknowledgements ?? [] { results.push(acknowledge(mut s, i, x)) }
+    let count = watches_of(s, s.sessions[i].id).len()
+    if count == 0 && s.sessions[i].farewells.len() == 0 { fail balaur.status.BAD_NO_SUBSCRIPTION }
+    let hint = call.header.timeout_hint.to_u64()
+    s.sessions[i].waiting.push_back(Waiting {
+        line: s.lines[call.line].channel.id(), request: call.request, handle: call.header.request_handle, results,
+        until: if hint == 0 { std.u64.MAX } else { std.u64.saturating_add(call.now.ns, hint * 1_000_000) },
+    })
+    s.fate = .Later
+    // Part 4, 5.14.5.1: always more than there are subscriptions, and the oldest one goes.
+    if s.sessions[i].waiting.len() > std.num.max<u64>(s.config.max_publish_requests.to_u64(), count + 1) {
+        let w = s.sessions[i].waiting.pop_front() ?? { return [] }
+        refuse(mut s, call, w, balaur.status.BAD_TOO_MANY_PUBLISH_REQUESTS)
+    }
+    feed(mut s, call, i);
+    []
+}
+
+priv fn per_ack(s: Server, q: balaur.ua.PublishRequest) fails { balaur.StatusCode } {
+    if (q.subscription_acknowledgements ?? []).len() > s.config.max_nodes.to_u64() { fail balaur.status.BAD_TOO_MANY_OPERATIONS }
+}
+
+priv fn acknowledge(mut s: Server, i: u64, x: balaur.ua.SubscriptionAcknowledgement) -> balaur.StatusCode {
+    let k = belongs(s, i, x.subscription_id) ?? { return balaur.status.BAD_SUBSCRIPTION_ID_INVALID }
+    // The queue is short, and mostly it's the first one.
+    let rest: std.VecDeque<balaur.ua.NotificationMessage> = std.VecDeque.new()
+    let found = false
+    while s.subscriptions[k].sent.pop_front() is .Some(m) {
+        if m.sequence_number == x.sequence_number {
+            found = true
+            s.subscriptions[k].sent_bytes -= bytes_of(m)
+        } else { rest.push_back(m) }
+    }
+    s.subscriptions[k].sent = rest
+    if found { balaur.StatusCode {} } else { balaur.status.BAD_SEQUENCE_NUMBER_UNKNOWN }
+}
+
+priv fn bytes_of(m: balaur.ua.NotificationMessage) -> u64 {
+    let n: u64 = 0
+    for x in m.notification_data ?? [] { if x.body is .Binary(b) { n += b.len() } }
+    n
+}
+
+priv fn refuse(mut s: Server, call: Call, w: Waiting, status: balaur.StatusCode) {
+    let asked = Call { now: call.now, line: call.line, request: w.request, header: balaur.ua.RequestHeader { request_handle: w.handle } }
+    s.ready.push_back(Ready { line: w.line, request: w.request, body: fault(asked, status) })
+}
+
+/// Requests that have waited for longer than their client does.
+priv fn drop_stale(mut s: Server, call: Call, i: u64) {
+    let stale = false
+    for j in 0..s.sessions[i].waiting.len() { if s.sessions[i].waiting.get(j) is .Some(w) && w.until <= call.now.ns { stale = true } }
+    if !stale { return }
+    let rest: std.VecDeque<Waiting> = std.VecDeque.new()
+    while s.sessions[i].waiting.pop_front() is .Some(w) {
+        if w.until <= call.now.ns { refuse(mut s, call, w, balaur.status.BAD_TIMEOUT) } else { rest.push_back(w) }
+    }
+    s.sessions[i].waiting = rest
+}
+
+/// Without subscriptions there's nothing to wait for.
+priv fn release_idle(mut s: Server, call: Call, i: u64) {
+    if watches_of(s, s.sessions[i].id).len() > 0 || s.sessions[i].farewells.len() > 0 { return }
+    release_all(mut s, call, i, balaur.status.BAD_NO_SUBSCRIPTION)
+}
+
+priv fn release_all(mut s: Server, call: Call, i: u64, status: balaur.StatusCode) {
+    while s.sessions[i].waiting.pop_front() is .Some(w) { refuse(mut s, call, w, status) }
+}
+
+priv fn has_news(c: Watch) -> bool { c.items.any({ x => x.mode == .Reporting && x.queue.len() > 0 }) }
+
+priv fn ask_now(mut s: Server, k: u64) -> Say {
+    let news = has_news(s.subscriptions[k])
+    // The items that had more may be gone by now.
+    if !news { s.subscriptions[k].publisher.more = false }
+    take_request(mut s.subscriptions[k].publisher, news)
+}
+
+priv fn cycle_now(mut s: Server, k: u64, asked: bool) -> Say {
+    let news = has_news(s.subscriptions[k])
+    end_cycle(mut s.subscriptions[k].publisher, news, asked)
+}
+
+/// Gives the waiting Publish requests to whoever waits for one.
+priv fn feed(mut s: Server, call: Call, i: u64) {
+    drop_stale(mut s, call, i)
+    let id = s.sessions[i].id.clone()
+    while s.sessions[i].waiting.len() > 0 {
+        if s.sessions[i].farewells.pop_front() is .Some(f) { last_words(mut s, call, i, f); continue }
+        let best: Option<u64> = .None
+        for k in watches_of(s, id) {
+            if is_waiting(s.subscriptions[k].publisher) && is_before(s, k, best) { best = .Some(k) }
+        }
+        let k = best ?? { break }
+        let say = ask_now(mut s, k)
+        tell(mut s, call, i, k, say)
+    }
+}
+
+/// Whether it's this one's turn: by priority, then whoever has waited longest (Part 4, 5.14.2.2).
+priv fn is_before(s: Server, k: u64, other: Option<u64>) -> bool {
+    let .Some(o) = other else { return true }
+    let (a, b) = (s.subscriptions[k].priority, s.subscriptions[o].priority)
+    a > b || a == b && s.subscriptions[k].served < s.subscriptions[o].served
+}
+
+priv fn last_words(mut s: Server, call: Call, i: u64, f: Farewell) {
+    let x = balaur.ua.StatusChangeNotification { status: f.status }
+    let data = balaur.ExtensionObject.from(x, balaur.Limits {}) ?? { return }
+    let message = balaur.ua.NotificationMessage { sequence_number: f.sequence, publish_time: call.now.wall, notification_data: .Some([data]) }
+    send_message(mut s, call, i, f.subscription, [], false, message)
+}
+
+/// Does what the publisher said, if that takes a request.
+priv fn tell(mut s: Server, call: Call, i: u64, k: u64, say: Say) {
+    if say != .News && say != .Alive { return }
+    s.turns += 1
+    s.subscriptions[k].served = s.turns
+    let message = balaur.ua.NotificationMessage { sequence_number: after(s.subscriptions[k].sequence), publish_time: call.now.wall, notification_data: .Some([]) }
+    if say == .News {
+        let w = s.sessions[i].waiting.front() ?? { return }
+        // Of this much, which isn't there yet, nothing can be said.
+        let values = gather(mut s, k, line_at(s, w.line), most_for(s.sessions[i]), 8 * s.config.max_publish_requests.to_u64() + 5 * w.results.len())
+        let x = balaur.ua.DataChangeNotification { monitored_items: .Some(values) }
+        // Each value was encoded before within the same limits, except for those on the number of elements in a message.
+        let data = balaur.ExtensionObject.from(x, unbound(limits_of(s))) ?? { return }
+        message.notification_data = .Some([data])
+        s.subscriptions[k].sequence = message.sequence_number
+        keep(mut s, k, message)
+    }
+    send_message(mut s, call, i, s.subscriptions[k].id, available(s.subscriptions[k]), s.subscriptions[k].publisher.more, message)
+}
+
+/// What is sent was limited already when it was gathered.
+priv fn unbound(l: balaur.Limits) -> balaur.Limits {
+    balaur.Limits { max_elements: std.u64.MAX, max_array: std.u64.MAX, max_byte_string: std.u64.MAX, max_message: std.u64.MAX, ..l }
+}
+
+priv fn keep(mut s: Server, k: u64, message: balaur.ua.NotificationMessage) {
+    s.subscriptions[k].sent.push_back(message.clone())
+    s.subscriptions[k].sent_bytes += bytes_of(message)
+    // Part 4, 5.14.1.1: room for twice as many messages as there can be requests. Never less than the last one.
+    while s.subscriptions[k].sent.len() > 1
+        && (s.subscriptions[k].sent.len() > 2 * s.config.max_publish_requests.to_u64() || s.subscriptions[k].sent_bytes > s.config.max_queued_bytes
+            || all_bytes(s) > s.config.max_all_bytes) {
+        let m = s.subscriptions[k].sent.pop_front() ?? { return }
+        s.subscriptions[k].sent_bytes -= bytes_of(m)
+    }
+}
+
+/// What waits in all subscriptions, to be sent or to be sent again.
+priv fn all_bytes(s: Server) -> u64 {
+    let n: u64 = 0
+    for c in s.subscriptions { n += c.held + c.kept + c.sent_bytes }
+    n
+}
+
+/// A line has gone, and with it the Publish requests that came on it.
+priv fn forget_waiting(mut s: Server, line: u32) {
+    for i in 0..s.sessions.len() {
+        // They all came on the line that the session is bound to.
+        if s.sessions[i].line == line { s.sessions[i].waiting.clear() }
+    }
+}
+
+/// Takes values out of the queues, as many as fit into a message on that line, and notes whether that was all.
+priv fn gather(mut s: Server, k: u64, line: Option<u64>, longest: u64, extra: u64) -> Vec<balaur.ua.MonitoredItemNotification> {
+    let out: Vec<balaur.ua.MonitoredItemNotification> = []
+    let most = s.subscriptions[k].max_notifications.to_u64()
+    if most == 0 { most = std.u64.MAX }
+    let n = s.subscriptions[k].items.len()
+    let limit = std.num.min<u64>(s.config.channel.limits.max_message, longest)
+    let size = AROUND_MESSAGE + extra
+    let start = if s.subscriptions[k].turn < n { s.subscriptions[k].turn } else { 0 }
+    s.subscriptions[k].publisher.more = false
+    for step in 0..n {
+        let i = (start + step) % n
+        if s.subscriptions[k].items[i].mode != .Reporting { continue }
+        while s.subscriptions[k].items[i].queue.pop_front() is .Some(x) {
+            let fits = size + x.size <= limit && (if line is .Some(l) { s.lines[l].channel.fits(size + x.size) } else { true })
+            if out.len() == most || !fits && out.len() > 0 {
+                s.subscriptions[k].items[i].queue.push_front(x)
+                s.subscriptions[k].turn = i
+                s.subscriptions[k].publisher.more = true
+                return out
+            }
+            s.subscriptions[k].held -= x.size
+            let value = x.value.clone()
+            if x.overflow { mark(mut value) }
+            let taken = x.size
+            if s.subscriptions[k].items[i].queue.len() == 0 {
+                s.subscriptions[k].kept += taken
+                s.subscriptions[k].items[i].last = .Some(Kept { value: x.value.clone(), size: taken })
+            }
+            if !fits {
+                // Even alone it's too much for this client, and would be for ever.
+                value = balaur.DataValue { status: balaur.status.BAD_RESPONSE_TOO_LARGE, source_timestamp: value.source_timestamp, server_timestamp: value.server_timestamp }
+                size += AROUND_VALUE
+            } else { size += x.size }
+            trim_times(mut value, s.subscriptions[k].items[i].target.attribute_id == balaur.ids.ATTRIBUTE_VALUE, s.subscriptions[k].items[i].times)
+            out.push(balaur.ua.MonitoredItemNotification { client_handle: s.subscriptions[k].items[i].handle, value })
+        }
+    }
+    s.subscriptions[k].turn = 0
+    out
+}
+
+/// More than a Publish response has besides its values, acknowledgements and sequence numbers.
+priv const AROUND_MESSAGE: u64 = 200
+
+priv fn send_message(mut s: Server, call: Call, i: u64, subscription: u32, numbers: Vec<u32>, more: bool, message: balaur.ua.NotificationMessage) {
+    let w = s.sessions[i].waiting.pop_front() ?? { return }
+    let asked = Call { now: call.now, line: call.line, request: w.request, header: balaur.ua.RequestHeader { request_handle: w.handle } }
+    let response = balaur.ua.PublishResponse {
+        response_header: good(asked), subscription_id: subscription, available_sequence_numbers: .Some(numbers.clone()), more_notifications: more,
+        notification_message: message.clone(), results: .Some(w.results.clone()),
+    }
+    let body = balaur.encode_message(response, unbound(limits_of(s))) ?? { fault(asked, balaur.status.BAD_RESPONSE_TOO_LARGE) }
+    s.ready.push_back(Ready { line: w.line, request: w.request, body })
+}
+
+/// Time went by: looks at the items that are due, and then does the publishing cycles.
+priv fn run_subscriptions(mut s: Server, now: balaur.Now) needs { Nodes } {
+    let call = Call { now, line: 0, request: 0, header: balaur.ua.RequestHeader {} }
+    sample_all(mut s, call)
+    // Those that go first get the requests, if there are too few.
+    while true {
+        let best: Option<u64> = .None
+        for k in 0..s.subscriptions.len() { if s.subscriptions[k].next_cycle <= now.ns && is_before(s, k, best) { best = .Some(k) } }
+        let k = best ?? { break }
+        let step = ns_of(s.subscriptions[k].interval_ms)
+        let next = std.u64.saturating_add(s.subscriptions[k].next_cycle, step)
+        s.subscriptions[k].next_cycle = if next <= now.ns { std.u64.saturating_add(now.ns, step) } else { next }
+        cycle(mut s, call, k)
+    }
+}
+
+priv fn cycle(mut s: Server, call: Call, k: u64) {
+    let owner = s.subscriptions[k].owner.clone()
+    let session = if owner is .Some(id) { s.sessions.find_index({ x => x.id == id }) } else { Option<u64>.None }
+    if session is .Some(i) { drop_stale(mut s, call, i) }
+    let asked = if session is .Some(i) { s.sessions[i].waiting.len() > 0 } else { false }
+    let say = cycle_now(mut s, k, asked)
+    if say == .End {
+        let gone = s.subscriptions.remove(k) ?? { return }
+        if session is .Some(i) { say_farewell(mut s, call, i, gone.id, gone.sequence, balaur.status.BAD_TIMEOUT) }
+        return
+    }
+    let .Some(i) = session else { return }
+    tell(mut s, call, i, k, say)
+    // There may be more than one message.
+    if say == .News && s.subscriptions[k].publisher.more { feed(mut s, call, i) }
+}
+
+/// Somebody else uses the session now, who may not see what the one before could (Part 4, 5.7.3.1). So nothing stays of what was collected.
+priv fn change_user(mut s: Server, call: Call, i: u64) {
+    s.sessions[i].points = std.VecDeque.new()
+    let who = caller(s.sessions[i])
+    for k in watches_of(s, who.session) {
+        s.subscriptions[k].who = who.clone()
+        s.subscriptions[k].sent = std.VecDeque.new()
+        s.subscriptions[k].sent_bytes = 0
+        s.subscriptions[k].next_look = 0
+        for n in 0..s.subscriptions[k].items.len() {
+            if s.subscriptions[k].items[n].queue.len() > 0 { s.subscriptions[k].items[n].gap = true }
+            empty_item(mut s, k, n)
+            if s.subscriptions[k].items[n].mode != .Disabled { s.subscriptions[k].items[n].next = call.now.ns }
+        }
+    }
+}
+
+/// What the end of a session means for its subscriptions: they go, too, or wait for somebody to take them over.
+priv fn leave_subscriptions(mut s: Server, session: balaur.NodeId, delete: bool) {
+    // Nobody can prove to be the anonymous client without a certificate that it was, so there's no use in keeping them.
+    s.subscriptions.retain({ x => !owns(session, x) || !delete && (x.who.user != .Anonymous || x.certificate.len() > 0) })
+    for k in watches_of(s, session) { s.subscriptions[k].owner = .None }
+}
+
+priv fn next_subscription(s: Server) -> Option<u64> {
+    let first: Option<u64> = .None
+    for c in s.subscriptions { first = earlier(first, .Some(std.num.min<u64>(c.next_cycle, std.num.max<u64>(c.next_look, s.rest_until)))) }
+    first
+}

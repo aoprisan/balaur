@@ -1,0 +1,293 @@
+/// balaur's client against the server: sessions, browsing, reading and writing, in virtual time.
+namespace balaur_server
+
+priv fn t_open() -> balaur.Session needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock } fails { balaur.ClientError } {
+    balaur.Session.open(T_URL, .Anonymous, balaur.SessionConfig {})?
+}
+
+priv fn t_read(mut c: balaur.Session, node: balaur.NodeId, attribute: u32 = 13, range: Option<str> = .None) -> balaur.DataValue
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { balaur.ClientError } {
+    let got = c.read([balaur.ua.ReadValueId { node_id: node.clone(), attribute_id: attribute, index_range: range.clone() }])?
+    got[0].clone()
+}
+
+priv fn t_write(mut c: balaur.Session, node: balaur.NodeId, value: balaur.Variant, attribute: u32 = 13, range: Option<str> = .None) -> balaur.StatusCode
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { balaur.ClientError } {
+    let item = balaur.ua.WriteValue {
+        node_id: node.clone(), attribute_id: attribute, index_range: range.clone(), value: balaur.DataValue { value: value.clone() },
+    }
+    let results = c.write([item]) catch { balaur.WriteError { error, .. } => fail error }
+    results[0]
+}
+
+test "a session opens, reads, writes and closes" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            assert Peephole.sessions() == 1
+            assert t_read(mut c, t_id("Speed"))?.status == balaur.status.BAD_WAITING_FOR_INITIAL_DATA
+            Values.set(t_id("Speed"), .Double(1.5))
+            let v = t_read(mut c, t_id("Speed"))?
+            assert v.value == .Double(1.5) && v.status.is_good() && v.source_timestamp != balaur.DATE_TIME_MIN
+            assert t_write(mut c, t_id("Speed"), .Double(2.5))?.is_good()
+            assert Values.get(t_id("Speed")) is .Some(x) && x.value == .Double(2.5)
+        }
+    }
+}
+
+test "writes of the wrong kind are refused, each with its reason" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            let mismatch = balaur.status.BAD_TYPE_MISMATCH
+            let good = balaur.StatusCode {}
+            let table = balaur.Variant.array(.Int32(.Some([1, 2, 3])))
+            for (node, value, status) in [
+                ("Speed", balaur.Variant.Float(1.0), mismatch), ("Speed", .Empty, mismatch), ("Speed", balaur.Variant.array(.Double(.Some([1.0]))), mismatch),
+                ("Table", .Int32(1), mismatch), ("Table", balaur.Variant.array(.Int32(.Some([1, 2, 3, 4]))), balaur.status.BAD_OUT_OF_RANGE),
+                ("Table", table.clone(), good), ("State", .Int32(1), good), ("State", .UInt32(1), mismatch), ("Any", .Empty, good), ("Any", table, good),
+                ("Name", .Text(.Some("x")), balaur.status.BAD_NOT_WRITABLE), ("Nobody", .Int32(1), balaur.status.BAD_NODE_ID_UNKNOWN),
+                ("Mixer", .Int32(1), balaur.status.BAD_ATTRIBUTE_ID_INVALID), ("Hidden", .Int32(1), good),
+            ] { assert t_write(mut c, t_id(node), value)? == status }
+            assert t_write(mut c, t_id("Speed"), .Int32(1), balaur.ids.ATTRIBUTE_VALUE_RANK)? == balaur.status.BAD_NOT_WRITABLE
+            assert t_write(mut c, ns0(balaur.ids.SERVER_SERVICE_LEVEL), .Byte(1))? == balaur.status.BAD_NOT_WRITABLE
+            assert t_read(mut c, t_id("Hidden"))?.status == balaur.status.BAD_NOT_READABLE
+            // Parts.
+            assert t_write(mut c, t_id("Table"), balaur.Variant.array(.Int32(.Some([8, 9]))), 13, .Some("1:2"))? == good
+            assert t_read(mut c, t_id("Table"), 13, .Some("0:1"))?.value == balaur.Variant.array(.Int32(.Some([1, 8])))
+            assert t_read(mut c, t_id("Table"), 13, .Some("3"))?.status == balaur.status.BAD_INDEX_RANGE_NO_DATA
+            assert t_read(mut c, t_id("Table"), 13, .Some("2:1"))?.status == balaur.status.BAD_INDEX_RANGE_INVALID
+        }
+    }
+}
+
+test "every attribute that a node has can be read, and no other" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            let has: Vec<(balaur.NodeId, Vec<u32>)> = [
+                (t_id("Mixer"), [1, 2, 3, 4, 6, 7, 12]), (t_id("Table"), [1, 2, 3, 4, 6, 7, 14, 15, 16, 17, 18, 19, 20, 27]),
+                (ns0(45), [1, 2, 3, 4, 6, 7, 8, 9, 10]), (ns0(11), [1, 2, 3, 4, 6, 7, 8]), (ns0(61), [1, 2, 3, 4, 6, 7, 8]),
+                (ns0(2368), [1, 2, 3, 4, 6, 7, 8, 14, 15]),
+            ]
+            for (node, attributes) in has {
+                for a in 0u32..30 {
+                    if a == 13 { continue }
+                    let v = t_read(mut c, node, a)?
+                    assert v.status == (if attributes.any({ x => x == a }) { balaur.StatusCode {} } else { balaur.status.BAD_ATTRIBUTE_ID_INVALID })
+                    assert (v.value is .Empty) == v.status.is_bad() && v.source_timestamp == balaur.DATE_TIME_MIN
+                }
+            }
+            let encoded = balaur.ua.ReadValueId { node_id: t_id("Table"), attribute_id: 13, data_encoding: balaur.QualifiedName.new(0, "Default Binary") }
+            let status = encoded.clone()
+            status.node_id = ns0(balaur.ids.SERVER_SERVER_STATUS)
+            let xml = status.clone()
+            xml.data_encoding = balaur.QualifiedName.new(0, "Default XML")
+            let got = c.read([encoded, status, xml])?
+            assert got[0].status == balaur.status.BAD_DATA_ENCODING_INVALID && got[1].status.is_good()
+            assert got[2].status == balaur.status.BAD_DATA_ENCODING_UNSUPPORTED
+        }
+    }
+}
+
+test "the Server object has a value or a reason everywhere" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        let s = t_server(t_config())?
+        let call = Call { now: balaur.Now { ns: 0 }, line: 0, request: 0, header: balaur.ua.RequestHeader {} }
+        let who = Caller { session: balaur.NodeId {}, user: .Anonymous }
+        let values: u64 = 0
+        for i in 0..s.space.nodes.len() {
+            let node = s.space.nodes[i]
+            let .Variable(info) = node.kind else { continue }
+            if node.id.namespace_index != 0 { continue }
+            let looked: u64 = 0
+            let got = try value_at(s, call, who, i, .None, mut looked)
+            match got {
+                // What it says about its type is true.
+                .Ok(v) => { values += 1; check_type(s, info, v.value)? }
+                .Err(status) => assert status == balaur.status.BAD_NOT_READABLE || status == balaur.status.BAD_NODE_ID_UNKNOWN
+            }
+        }
+        assert values > 50
+    }
+}
+
+test "browsing finds everything, a few at a time" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        let config = t_config()
+        config.max_references = 7
+        config.max_continuation_points = 1
+        provide { ServerLink(t_server(config)?) } {
+            let c = t_open()?
+            defer c.close()
+            let seen: Map<balaur.NodeId, bool> = Map.new()
+            let next: Vec<balaur.NodeId> = [ns0(balaur.ids.ROOT_FOLDER)]
+            while (try next.pop()) is .Ok(node) {
+                if seen.contains(node) { continue }
+                seen.insert(node.clone(), true)
+                let found = c.browse([balaur.children_of(node)])?
+                assert found[0].status.is_good()
+                for r in found[0].references { next.push(r.node_id.node.clone()) }
+            }
+            // Every node with a place below Root: types and data types, too.
+            assert seen.contains(t_id("Hidden")) && seen.contains(balaur.NodeId.numeric(T_NS, 24)) && seen.contains(ns0(290)) && seen.len() > 500
+            let gone = c.browse([balaur.children_of(t_id("x"))])?
+            assert gone[0].status == balaur.status.BAD_NODE_ID_UNKNOWN
+        }
+    }
+}
+
+priv fn t_path(text: str) -> balaur.ua.BrowsePath fails { std.Malformed } { balaur.parse_path(ns0(balaur.ids.OBJECTS_FOLDER), text)? }
+
+test "paths lead to nodes" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            let found = c.translate([t_path("/2:Mixer/2:Many/2:V3")?, t_path("/0:Server/0:ServerStatus/0:State")?, t_path("/2:Mixer/2:Nothing")?])?
+            for (i, id) in [(0u64, balaur.NodeId.numeric(T_NS, 3)), (1, ns0(2259))] {
+                assert (found[i].targets ?? []) == [balaur.ua.BrowsePathTarget { target_id: expanded(id), remaining_path_index: balaur.PATH_COMPLETE }]
+            }
+            assert found[2].status_code == balaur.status.BAD_NO_MATCH
+        }
+    }
+}
+
+test "a silent session ends, and its token is worth nothing any more" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        let config = t_config()
+        config.max_session_timeout_ms = 20_000
+        provide { ServerLink(t_server(config)?) } {
+            let c = t_open()?
+            defer c.close()
+            assert Peephole.sessions() == 1
+            std.sys.Clock.sleep(std.time.seconds(19))
+            t_read(mut c, t_id("Speed"))?
+            std.sys.Clock.sleep(std.time.seconds(21))
+            assert (try t_read(mut c, t_id("Speed"))) is .Err(_)
+        }
+    }
+}
+
+// ---- what no client of balaur's would send
+
+/// Gives each request to the server directly, without a channel's encoding, and returns the answer's status.
+priv fn t_ask<T: balaur.Codec + balaur.Structure>(mut s: Server, line: u64, x: T) -> Vec<u8>
+    needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } fails { balaur.EncodeError } {
+    handle(mut s, balaur.Now { ns: 0 }, line, balaur.encode_message(x, balaur.Limits {})?)
+}
+
+/// The status of an answer, which is also in every fault.
+priv fn t_status(bytes: Vec<u8>) -> balaur.StatusCode fails { balaur.DecodeError } {
+    let d = balaur.Decoder.new(bytes.clone(), balaur.Limits {})?
+    let _kind: balaur.NodeId = balaur.Codec.decode(mut d)?
+    let header: balaur.ua.ResponseHeader = balaur.Codec.decode(mut d)?
+    header.service_result
+}
+
+priv fn t_header(token: balaur.NodeId) -> balaur.ua.RequestHeader { balaur.ua.RequestHeader { authentication_token: token.clone() } }
+
+/// A new session on this line that isn't activated.
+priv fn t_create(mut s: Server, line: u64) -> balaur.NodeId needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+    let got = t_ask(mut s, line, balaur.ua.CreateSessionRequest {})?
+    balaur.decode_message<balaur.ua.CreateSessionResponse>(got, balaur.Limits {})?.authentication_token
+}
+
+priv fn t_state(token: balaur.NodeId) -> balaur.ua.ReadRequest {
+    balaur.ua.ReadRequest { request_header: t_header(token), nodes_to_read: .Some([balaur.ua.ReadValueId { node_id: ns0(2256), attribute_id: 13 }]) }
+}
+
+test "sessions belong to a channel, and have to be activated" {
+    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        let s = t_server(t_config())?
+        let out: Vec<Output> = []
+        s.connect(balaur.Now { ns: 0 }, mut out)
+        s.connect(balaur.Now { ns: 0 }, mut out)
+        assert t_status(t_ask(mut s, 0, t_state(balaur.NodeId {}))?)? == balaur.status.BAD_SESSION_ID_INVALID
+        assert t_status(t_ask(mut s, 0, t_state(balaur.NodeId.numeric(1, 5)))?)? == balaur.status.BAD_SESSION_ID_INVALID
+        let a = t_create(mut s, 0)?
+        let b = t_create(mut s, 0)?
+        assert a != b
+        // Who asks before logging in loses the session.
+        assert t_status(t_ask(mut s, 0, t_state(b))?)? == balaur.status.BAD_SESSION_NOT_ACTIVATED
+        assert t_status(t_ask(mut s, 0, t_state(b))?)? == balaur.status.BAD_SESSION_ID_INVALID
+        assert t_status(t_ask(mut s, 1, t_state(a))?)? == balaur.status.BAD_SECURE_CHANNEL_ID_INVALID
+        // It can't be taken along before somebody has logged in.
+        let activate = balaur.ua.ActivateSessionRequest { request_header: t_header(a) }
+        assert t_status(t_ask(mut s, 1, activate)?)? == balaur.status.BAD_SECURE_CHANNEL_ID_INVALID
+        assert t_status(t_ask(mut s, 0, activate)?)?.is_good() && t_status(t_ask(mut s, 0, t_state(a))?)?.is_good()
+        assert t_status(t_ask(mut s, 1, activate)?)?.is_good()
+        assert t_status(t_ask(mut s, 0, t_state(a))?)? == balaur.status.BAD_SECURE_CHANNEL_ID_INVALID
+        assert t_status(t_ask(mut s, 1, t_state(a))?)?.is_good()
+        assert t_status(t_ask(mut s, 1, balaur.ua.CloseSessionRequest { request_header: t_header(a) })?)?.is_good()
+        assert t_status(t_ask(mut s, 1, t_state(a))?)? == balaur.status.BAD_SESSION_ID_INVALID
+        assert s.sessions() == 0
+    }
+}
+
+test "sessions nobody uses make room, others don't" {
+    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        let config = t_config()
+        config.max_sessions = 2
+        let s = t_server(config)?
+        let out: Vec<Output> = []
+        s.connect(balaur.Now { ns: 0 }, mut out)
+        let a = t_create(mut s, 0)?
+        for _ in 0..5 { t_create(mut s, 0)? }
+        assert s.sessions() == 2 && t_status(t_ask(mut s, 0, balaur.ua.ActivateSessionRequest { request_header: t_header(a) })?)?.is_bad()
+        for _ in 0..2 {
+            let t = t_create(mut s, 0)?
+            assert t_status(t_ask(mut s, 0, balaur.ua.ActivateSessionRequest { request_header: t_header(t) })?)?.is_good()
+        }
+        assert t_status(t_ask(mut s, 0, balaur.ua.CreateSessionRequest {})?)? == balaur.status.BAD_TOO_MANY_SESSIONS
+    }
+}
+
+test "requests that ask for too much, for nothing or for nonsense" {
+    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+        let config = t_config()
+        config.max_nodes = 3
+        config.max_continuation_points = 2
+        let s = t_server(config)?
+        let out: Vec<Output> = []
+        s.connect(balaur.Now { ns: 0 }, mut out)
+        let t = t_create(mut s, 0)?
+        t_ask(mut s, 0, balaur.ua.ActivateSessionRequest { request_header: t_header(t) })?
+        let header = t_header(t)
+        let one = balaur.ua.ReadValueId { node_id: ns0(2256), attribute_id: 13 }
+        let read = balaur.ua.ReadRequest { request_header: header.clone() }
+        assert t_status(t_ask(mut s, 0, read)?)? == balaur.status.BAD_NOTHING_TO_DO
+        read.nodes_to_read = .Some([one.clone(), one.clone(), one.clone(), one.clone()])
+        assert t_status(t_ask(mut s, 0, read)?)? == balaur.status.BAD_TOO_MANY_OPERATIONS
+        read.nodes_to_read = .Some([one.clone()])
+        for age in [-1.0f64, std.f64.NAN] { read.max_age = age; assert t_status(t_ask(mut s, 0, read)?)? == balaur.status.BAD_MAX_AGE_INVALID }
+        read.max_age = 0.0
+        read.timestamps_to_return = .Other(9)
+        assert t_status(t_ask(mut s, 0, read)?)? == balaur.status.BAD_TIMESTAMPS_TO_RETURN_INVALID
+
+        // Continuation points: three in one request are one too many, and the next request pushes the old ones out.
+        let many = balaur.children_of(t_id("Many"))
+        let browse = balaur.ua.BrowseRequest {
+            request_header: header.clone(), requested_max_references_per_node: 10, nodes_to_browse: .Some([many.clone(), many.clone(), many.clone()]),
+        }
+        let first = (balaur.decode_message<balaur.ua.BrowseResponse>(t_ask(mut s, 0, browse)?, balaur.Limits {})?.results ?? []).clone()
+        assert first[1].status_code.is_good() && first[2].status_code == balaur.status.BAD_NO_CONTINUATION_POINTS
+        browse.nodes_to_browse = .Some([many.clone()])
+        let second = (balaur.decode_message<balaur.ua.BrowseResponse>(t_ask(mut s, 0, browse)?, balaur.Limits {})?.results ?? []).clone()
+        let next = balaur.ua.BrowseNextRequest {
+            request_header: header.clone(), continuation_points: .Some([first[0].continuation_point.clone(), second[0].continuation_point.clone(), .Some([1, 2])]),
+        }
+        let more = (balaur.decode_message<balaur.ua.BrowseNextResponse>(t_ask(mut s, 0, next)?, balaur.Limits {})?.results ?? []).clone()
+        let invalid = balaur.status.BAD_CONTINUATION_POINT_INVALID
+        assert more[0].status_code == invalid && (more[1].references ?? []).len() == 10 && more[2].status_code == invalid
+        // The same one doesn't work twice.
+        next.continuation_points = .Some([second[0].continuation_point.clone(), more[1].continuation_point.clone()])
+        next.release_continuation_points = true
+        let last = (balaur.decode_message<balaur.ua.BrowseNextResponse>(t_ask(mut s, 0, next)?, balaur.Limits {})?.results ?? []).clone()
+        assert last.len() == 0
+        assert s.sessions[0].points.len() == 1
+    }
+}

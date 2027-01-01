@@ -1,7 +1,7 @@
 # balaur
 
-OPC UA client library in Blood (blood-lang.org). `solomonar` is a separate SOAP library; don't mix
-them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
+OPC UA client library in Blood (blood-lang.org), and a server on top of it (`docs/server.md`). `solomonar` is a
+separate SOAP library; don't mix them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
 override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocation.md`. For security: `docs/audit.md`.
 
@@ -28,8 +28,9 @@ override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocat
 | `balaur_certs/` | certificates: parse, check, write; `Folder`, the trust list. No FFI |
 | `balaur_awslc/` | `UaCrypto` layer over AWS-LC (needs `allow_ffi`) |
 | `balaur_experimental_crypto/` | `UaCrypto` in pure Blood. An unaudited experiment: never a default, a fallback or in an example. No FFI |
+| `balaur_server/` | the server on top of `balaur`: sessions, address space, services. No FFI. Its secure channel is `balaur/server_channel.blood` |
 | `codegen/` | generates `balaur/ua/` from the official schemas in `codegen/schemas/` |
-| `examples/` | browse, subscribe, write, call, alarms, secure; `check` reports about a device and only reads |
+| `examples/` | browse, subscribe, write, call, alarms, secure, serve, guarded; `check` reports about a device and only reads |
 | `interop/` | `simulator.py` runs asyncua against the test server; `run.sh` builds and starts reference servers, `client/` is the program that runs against them; `timing/` looks for timing leaks |
 | `docs/phase0-probe/` | throwaway AWS-LC probe, its own workspace; not part of the build |
 
@@ -37,10 +38,12 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 
 - `Link`: a byte stream. A live TCP layer, plus a scripted fake for tests.
 - `UaCrypto`: `.Unsupported` fails closed, `balaur_awslc.AwsLc` is the real one, `ToyCrypto` is for tests.
-- `Trust`: decides about server certificates. `.Nobody` is the default, `balaur_certs.Folder` the real one.
+- `Trust`: decides about certificates: of servers, and with another `role` of clients and users. `.Nobody` is the default, `balaur_certs.Folder` the real one.
 - `sys.blood` keeps one C declaration per line, because `just check-bindings` reads it.
 - `Channel` (`channel.blood`) is pure: event and time in, actions out. `Connection` runs it over a
   `Link`. A change to the channel's life also has to go into `channel_model_tests.blood`.
+- `ServerChannel` (`server_channel.blood`) is its counterpart, pure as well, with its model in `server_channel_tests.blood`. In `balaur_server`, `Server` is
+  the whole server as a pure state machine, and `Host` runs it over sockets in one thread. `AddressSpace` holds the nodes, `Nodes` is the service that gives their values, `ns0.blood` is generated. `Users` is the service for logins; a refusal waits in `Server.late`. `Publisher` decides when a subscription speaks, with its model in `publisher_tests.blood`; answers to Publish requests leave through `Server.ready`. `ServerLink` in its tests lets balaur's client talk to it without sockets.
 
 - `Session` owns a `Connection`. Services use `exchange`, which adds the request header and turns
   faults into errors. Test them against `ToyLink` in `toy_server_tests.blood` and `toy_subscriptions_tests.blood`.
@@ -74,13 +77,16 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
   list that can't be used is an error, never ignored (`docs/revocation.md`).
 - A package's `caps` have to list everything it `needs`, and dependents pass that on. The workspace doesn't notice when one is missing; `just outside` does.
 - Work and memory for what a server sends have a limit and grow no faster than its size: take from a `VecDeque`, not with `remove(0)` from a long list.
+- The server answers one request at a time: `ServerChannel` rests after each, and goes on with `.Continue` only while there's room for answers. What a client can make the server keep has to be counted
+  somewhere (`limits_tests.blood`), and what it can make it do needs a budget.
+- `Poll` refuses an empty interest with EINVAL: deregister instead.
 - Closures that capture can't be stored: notifications are pull-based, not callbacks.
 
 ## Out of scope
 
-Server side, PubSub, historical access, HTTPS/WebSocket transport,
+PubSub, historical access, HTTPS/WebSocket transport,
 JSON/XML encoding, ECC policies, Basic128Rsa15, Basic256. Leave room, but don't build them.
 
 ## Commands
 
-`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just crypto-vectors`, `just check-bindings`, `just check-timing`, `just interop`, `just outside`; `just all` is the finish gate.
+`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just crypto-vectors`, `just check-bindings`, `just check-timing`, `just interop`, `just interop-server`, `just outside`; `just all` is the finish gate.

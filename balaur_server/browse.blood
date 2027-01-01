@@ -1,0 +1,223 @@
+/// The View services: Browse, BrowseNext, TranslateBrowsePathsToNodeIds and RegisterNodes (Part 4, 5.9).
+namespace balaur_server
+
+/// What a Browse asks of one node, with everything looked up.
+priv struct Query {
+    priv at: u64
+    priv forward: bool
+    priv inverse: bool
+    /// `.None` for every reference type.
+    priv kinds: Option<Vec<u64>>
+    /// 0 for every class.
+    priv classes: u32
+    priv fields: u32
+    priv max: u64
+}
+
+/// Where a Browse goes on.
+priv struct Point {
+    priv id: u32
+    priv query: Query
+    /// The first reference that wasn't given. Nodes and references are only ever added at the end, so it stays the same one.
+    priv next: u64
+    /// Handle of the request that it comes from, by the server's own count.
+    priv request: u64
+}
+
+/// The reference types that a request means: one, or also all below it.
+priv fn kinds_of(s: Server, id: balaur.NodeId, subtypes: bool) -> Option<Vec<u64>> fails { balaur.StatusCode } {
+    if is_null(id) { return .None }
+    let first = place(s.space, id) ?? { fail balaur.status.BAD_REFERENCE_TYPE_ID_INVALID }
+    if !(s.space.nodes[first].kind is .ReferenceType { .. }) { fail balaur.status.BAD_REFERENCE_TYPE_ID_INVALID }
+    let out: Vec<u64> = [first]
+    if !subtypes { return .Some(out) }
+    let down = place(s.space, ns0(balaur.ids.HAS_SUBTYPE)) ?? { return .Some(out) }
+    let i: u64 = 0
+    while i < out.len() {
+        for a in s.space.arrows[out[i]] { if a.forward && a.kind == down { out.push(a.to) } }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn matches(s: Server, q: Query, a: Arrow) -> bool {
+    if !(if a.forward { q.forward } else { q.inverse }) { return false }
+    if q.kinds is .Some(kinds) && !kinds.any({ k => k == a.kind }) { return false }
+    q.classes == 0 || q.classes & class_bit(s.space.nodes[a.to].kind) != 0
+}
+
+priv fn expanded(id: balaur.NodeId) -> balaur.ExpandedNodeId { balaur.ExpandedNodeId { node: id.clone() } }
+
+/// With only those parts that the client asked for (Part 4, 5.9.2.2).
+priv fn described(s: Server, q: Query, a: Arrow) -> balaur.ua.ReferenceDescription {
+    let node = s.space.nodes[a.to]
+    let out = balaur.ua.ReferenceDescription { node_id: expanded(node.id) }
+    if q.fields & 1 != 0 { out.reference_type_id = s.space.nodes[a.kind].id.clone() }
+    if q.fields & 2 != 0 { out.is_forward = a.forward }
+    if q.fields & 4 != 0 { out.node_class = class_of(node.kind) }
+    if q.fields & 8 != 0 { out.browse_name = node.browse_name.clone() }
+    if q.fields & 16 != 0 { out.display_name = node.display_name.clone() }
+    if q.fields & 32 != 0 && type_of(s.space, a.to) is .Some(t) { out.type_definition = expanded(s.space.nodes[t].id) }
+    out
+}
+
+/// References from `from` on, at most `max`, and where the rest starts.
+priv fn page(s: Server, q: Query, from: u64, max: u64) -> (Vec<balaur.ua.ReferenceDescription>, Option<u64>) {
+    let out: Vec<balaur.ua.ReferenceDescription> = []
+    let all = s.space.arrows[q.at]
+    for i in from..all.len() {
+        if !matches(s, q, all[i]) { continue }
+        if out.len() == max { return (out, .Some(i)) }
+        out.push(described(s, q, all[i]))
+    }
+    (out, .None)
+}
+
+/// One result, with a continuation point if there's more. `left` counts the references that still fit into this response.
+priv fn page_result(mut s: Server, session: u64, move q: Query, from: u64, mut left: u64) -> balaur.ua.BrowseResult {
+    let (references, more) = page(s, q, from, std.num.min<u64>(q.max, left))
+    left -= references.len()
+    let .Some(next) = more else { return balaur.ua.BrowseResult { references: .Some(references) } }
+    let request = s.requests
+    if s.sessions[session].points.len() >= s.config.max_continuation_points.to_u64() {
+        // Those from earlier requests have to make room, those from this one not (Part 4, 7.9).
+        let old = if s.sessions[session].points.front() is .Some(oldest) { oldest.request != request } else { false }
+        if old { s.sessions[session].points.pop_front() } else {
+            return balaur.ua.BrowseResult { status_code: balaur.status.BAD_NO_CONTINUATION_POINTS }
+        }
+    }
+    let last = s.sessions[session].last_point
+    let id = if last == std.u32.MAX { 1 } else { last + 1 }
+    s.sessions[session].last_point = id
+    s.sessions[session].points.push_back(Point { id, query: move q, next, request })
+    let point: Vec<u8> = []
+    for k in 0..4 { point.push(((id >> (8 * k).to_u32()) & 0xff).to_u8()) }
+    balaur.ua.BrowseResult { continuation_point: .Some(point), references: .Some(references) }
+}
+
+priv fn query_of(s: Server, x: balaur.ua.BrowseDescription, max: u64) -> Query fails { balaur.StatusCode } {
+    let at = place(s.space, x.node_id) ?? { fail balaur.status.BAD_NODE_ID_UNKNOWN }
+    let (forward, inverse) = match x.browse_direction {
+        .Forward => (true, false)
+        .Inverse => (false, true)
+        .Both => (true, true)
+        _ => fail balaur.status.BAD_BROWSE_DIRECTION_INVALID
+    }
+    Query { at, forward, inverse, kinds: kinds_of(s, x.reference_type_id, x.include_subtypes)?, classes: x.node_class_mask, fields: x.result_mask, max }
+}
+
+priv fn browse(mut s: Server, call: Call, q: balaur.ua.BrowseRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let session = active_session(mut s, call)?
+    per_node(s, q.nodes_to_browse)?
+    if !is_null(q.view.view_id) { fail balaur.status.BAD_VIEW_ID_UNKNOWN }
+    let left = s.config.max_references.to_u64()
+    let max = if q.requested_max_references_per_node == 0 { left } else { q.requested_max_references_per_node.to_u64() }
+    let results: Vec<balaur.ua.BrowseResult> = []
+    for x in q.nodes_to_browse ?? [] {
+        results.push(match move (try query_of(s, x, max)) {
+            .Ok(query) => page_result(mut s, session, query, 0, mut left)
+            .Err(status) => balaur.ua.BrowseResult { status_code: status }
+        })
+    }
+    answer(s, balaur.ua.BrowseResponse { response_header: good(call), results: .Some(results) })?
+}
+
+priv fn browse_next(mut s: Server, call: Call, q: balaur.ua.BrowseNextRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let session = active_session(mut s, call)?
+    per_node(s, q.continuation_points)?
+    let left = s.config.max_references.to_u64()
+    let results: Vec<balaur.ua.BrowseResult> = []
+    for bytes in q.continuation_points ?? [] {
+        let point = take_point(mut s, session, bytes ?? []) ?? {
+            results.push(balaur.ua.BrowseResult { status_code: balaur.status.BAD_CONTINUATION_POINT_INVALID })
+            continue
+        }
+        if q.release_continuation_points { continue }
+        let Point { query, next, .. } = move point
+        results.push(page_result(mut s, session, query, next, mut left))
+    }
+    // Part 4, 5.9.3.2: nothing to say about points that were only to go.
+    if q.release_continuation_points { results = [] }
+    answer(s, balaur.ua.BrowseNextResponse { response_header: good(call), results: .Some(results) })?
+}
+
+/// A continuation point works once.
+priv fn take_point(mut s: Server, session: u64, bytes: [u8]) -> Option<Point> {
+    if bytes.len() != 4 { return .None }
+    let id: u32 = 0
+    for k in 0..4 { id |= bytes[k].to_u32() << (8 * k).to_u32() }
+    let found: Option<Point> = .None
+    let kept: std.VecDeque<Point> = std.VecDeque.new()
+    // There are only a few.
+    while s.sessions[session].points.pop_front() is .Some(p) { if p.id == id { found = .Some(move p) } else { kept.push_back(move p) } }
+    s.sessions[session].points = kept
+    found
+}
+
+/// Most steps of all paths of one request together, because each can look at many references.
+priv const MAX_STEPS: u64 = 10_000
+/// Most references to look at for one request. When they're used up, the rest of its paths fails.
+priv const MAX_LOOKS: u64 = 5_000_000
+/// Most nodes that one step of a path can lead to.
+priv const MAX_TARGETS: u64 = 1000
+
+priv fn translate(mut s: Server, call: Call, q: balaur.ua.TranslateBrowsePathsToNodeIdsRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    active_session(mut s, call)?
+    per_node(s, q.browse_paths)?
+    let steps: u64 = 0
+    for x in q.browse_paths ?? [] { steps += (x.relative_path.elements ?? []).len() }
+    if steps > MAX_STEPS { fail balaur.status.BAD_TOO_MANY_OPERATIONS }
+    let results: Vec<balaur.ua.BrowsePathResult> = []
+    let budget = MAX_LOOKS
+    for x in q.browse_paths ?? [] {
+        results.push(match move (try follow(s, x, mut budget)) {
+            .Ok(targets) => balaur.ua.BrowsePathResult { targets: .Some(targets) }
+            .Err(status) => balaur.ua.BrowsePathResult { status_code: status }
+        })
+    }
+    answer(s, balaur.ua.TranslateBrowsePathsToNodeIdsResponse { response_header: good(call), results: .Some(results) })?
+}
+
+priv fn follow(s: Server, path: balaur.ua.BrowsePath, mut budget: u64) -> Vec<balaur.ua.BrowsePathTarget> fails { balaur.StatusCode } {
+    let here: Vec<u64> = [place(s.space, path.starting_node) ?? { fail balaur.status.BAD_NODE_ID_UNKNOWN }]
+    let elements = path.relative_path.elements ?? []
+    if elements.len() == 0 { fail balaur.status.BAD_NOTHING_TO_DO }
+    for i in 0..elements.len() {
+        let e = elements[i]
+        if e.target_name.name is .None { fail balaur.status.BAD_BROWSE_NAME_INVALID }
+        let kinds = kinds_of(s, e.reference_type_id, e.include_subtypes)?
+        let query = Query { at: 0, forward: !e.is_inverse, inverse: e.is_inverse, kinds, classes: 0, fields: 0, max: 0 }
+        let next: Vec<u64> = []
+        let seen: Map<u64, bool> = Map.new()
+        for at in here {
+            for a in s.space.arrows[at] {
+                budget -= 1
+                if budget == 0 { fail balaur.status.BAD_TOO_MANY_OPERATIONS }
+                if s.space.nodes[a.to].browse_name != e.target_name { continue }
+                if !matches(s, query, a) || seen.contains(a.to) { continue }
+                if next.len() == MAX_TARGETS { fail balaur.status.BAD_TOO_MANY_MATCHES }
+                seen.insert(a.to, true)
+                next.push(a.to)
+            }
+        }
+        if next.len() == 0 { fail balaur.status.BAD_NO_MATCH }
+        here = next
+    }
+    let out: Vec<balaur.ua.BrowsePathTarget> = []
+    // UInt32.Max says that the whole path was followed.
+    for at in here { out.push(balaur.ua.BrowsePathTarget { target_id: expanded(s.space.nodes[at].id), remaining_path_index: std.u32.MAX }) }
+    out
+}
+
+/// This server finds all nodes equally fast, so a registered id is the same one.
+priv fn register_nodes(mut s: Server, call: Call, q: balaur.ua.RegisterNodesRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    active_session(mut s, call)?
+    per_node(s, q.nodes_to_register)?
+    answer(s, balaur.ua.RegisterNodesResponse { response_header: good(call), registered_node_ids: q.nodes_to_register.clone() })?
+}
+
+priv fn unregister_nodes(mut s: Server, call: Call, q: balaur.ua.UnregisterNodesRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    active_session(mut s, call)?
+    per_node(s, q.nodes_to_unregister)?
+    answer(s, balaur.ua.UnregisterNodesResponse { response_header: good(call) })?
+}

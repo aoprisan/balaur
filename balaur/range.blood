@@ -1,0 +1,253 @@
+/// Parts of values (Part 4, 7.27): what a server does with the `index_range` of a Read or a Write.
+namespace balaur
+
+/// For each dimension the first and the last index.
+@derive(Eq, Show)
+pub struct NumericRange { priv dimensions: Vec<(u32, u32)> }
+
+/// More dimensions than that don't occur, and each costs work.
+priv const MAX_DIMENSIONS: u64 = 16
+
+/// Reads `6`, `5:7` or `1:2,0:1`. Anything else is wrong, such as `7:5`, `5:5` or a space.
+pub fn NumericRange.parse(text: str) -> NumericRange fails { std.Malformed } {
+    let raw = std.bytes.of_str(text)
+    let out: Vec<(u32, u32)> = []
+    let at: u64 = 0
+    while true {
+        if out.len() == MAX_DIMENSIONS { fail std.Malformed { at } }
+        let (first, end) = read_index(raw, at)?
+        at = end
+        let last = first
+        if at < raw.len() && raw[at] == ':' {
+            let (n, end) = read_index(raw, at + 1)?
+            if n <= first { fail std.Malformed { at } }
+            last = n
+            at = end
+        }
+        out.push((first, last))
+        if at == raw.len() { return NumericRange { dimensions: out } }
+        if raw[at] != ',' { fail std.Malformed { at } }
+        at += 1
+    }
+    fail std.Malformed { at }
+}
+
+priv fn read_index(raw: [u8], from: u64) -> (u32, u64) fails { std.Malformed } {
+    let at = from
+    let n: u64 = 0
+    while at < raw.len() && raw[at] >= '0' && raw[at] <= '9' {
+        n = n * 10 + (raw[at] - '0').to_u64()
+        if n > std.u32.MAX.to_u64() { fail std.Malformed { at } }
+        at += 1
+    }
+    // No number that fits is longer. Zeros in front would make a text of any length mean something, and a server keeps it.
+    if at == from || at - from > 10 { fail std.Malformed { at } }
+    (n.to_u32(), at)
+}
+
+/// The part of `value` in this range: what there is of it. It fails with `BAD_INDEX_RANGE_NO_DATA` if there's nothing.
+pub fn NumericRange.of(r: NumericRange, value: Variant) -> Variant fails { StatusCode } {
+    let none = balaur.status.BAD_INDEX_RANGE_NO_DATA
+    let d = r.dimensions
+    match value {
+        .Text(.Some(s)) => {
+            if d.len() != 1 { fail none }
+            .Text(.Some(substring(s, d[0])?))
+        }
+        .ByteString(.Some(b)) => {
+            if d.len() != 1 { fail none }
+            .ByteString(.Some(subbytes(b, d[0])?))
+        }
+        .Array(a) => {
+            let sizes = sizes_of(a)
+            // The last one can be for the inside of strings.
+            let inner: Option<(u32, u32)> = .None
+            let outer = d.clone()
+            if d.len() == sizes.len() + 1 && a.values is .Text(_) | .ByteString(_) { inner = .Some(outer.pop() ?? { fail none }) }
+            if outer.len() != sizes.len() { fail none }
+            let lengths: Vec<u32> = []
+            for i in 0..sizes.len() {
+                if outer[i].0.to_u64() >= sizes[i] { fail none }
+                let last = std.num.min<u64>(outer[i].1.to_u64(), sizes[i] - 1)
+                outer[i] = (outer[i].0, last.to_u32())
+                lengths.push((last - outer[i].0.to_u64() + 1).to_u32())
+            }
+            let found = pick(a.values, cells(outer, sizes))
+            if inner is .Some(part) { found = inside(found, part)? }
+            .Array(VariantArray { values: found, dimensions: if lengths.len() > 1 { lengths } else { [] } })
+        }
+        _ => fail none
+    }
+}
+
+/// Puts `part` into this range of `value`. All of it has to fit, and nothing has changed if it fails.
+pub fn NumericRange.put(r: NumericRange, mut value: Variant, part: Variant) fails { StatusCode } {
+    let none = balaur.status.BAD_INDEX_RANGE_NO_DATA
+    let mismatch = balaur.status.BAD_INDEX_RANGE_DATA_MISMATCH
+    let d = r.dimensions
+    if value is .ByteString(.Some(old)) {
+        let .ByteString(.Some(new)) = part else { fail mismatch }
+        if d.len() != 1 || d[0].1.to_u64() >= old.len() { fail none }
+        if new.len() != size_of(d[0]) { fail mismatch }
+        let whole = old.clone()
+        for i in 0..new.len() { whole[d[0].0.to_u64() + i] = new[i] }
+        value = .ByteString(.Some(whole))
+        return
+    }
+    // A part of a string has no certain length in bytes.
+    if value is .Text(_) { fail balaur.status.BAD_WRITE_NOT_SUPPORTED }
+    let .Array(old) = value else { fail none }
+    let sizes = sizes_of(old)
+    if d.len() != sizes.len() { fail none }
+    for i in 0..sizes.len() { if d[i].1.to_u64() >= sizes[i] { fail none } }
+    let .Array(new) = part else { fail mismatch }
+    let given = sizes_of(new)
+    if given.len() != sizes.len() { fail mismatch }
+    for i in 0..given.len() { if given[i] != size_of(d[i]) { fail mismatch } }
+    let whole = old.clone()
+    if !place_all(mut whole.values, cells(d, sizes), new.values) { fail mismatch }
+    value = .Array(whole)
+}
+
+priv fn size_of(d: (u32, u32)) -> u64 { d.1.to_u64() - d.0.to_u64() + 1 }
+
+priv fn sizes_of(a: VariantArray) -> Vec<u64> {
+    if a.dimensions.len() == 0 { return [a.values.len()] }
+    let out: Vec<u64> = []
+    for n in a.dimensions { out.push(n.to_u64()) }
+    out
+}
+
+/// Where the elements of a range are, in order. Every index has to be below its size, so this is never longer than the value.
+priv fn cells(d: Vec<(u32, u32)>, sizes: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..d.len() {
+        let next: Vec<u64> = []
+        for base in out { for k in d[i].0.to_u64()..d[i].1.to_u64() + 1 { next.push(base * sizes[i] + k) } }
+        out = next
+    }
+    out
+}
+
+/// Counts characters, so that what's left is still text.
+priv fn substring(s: str, d: (u32, u32)) -> str fails { StatusCode } {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    for c in raw {
+        // Continuation bytes belong to the character before them.
+        if c & 0xc0 != 0x80 { n += 1 }
+        if n > d.0.to_u64() && n <= d.1.to_u64() + 1 { out.push(c) }
+    }
+    if n <= d.0.to_u64() { fail balaur.status.BAD_INDEX_RANGE_NO_DATA }
+    std.text.from_utf8(out) ?? { fail balaur.status.BAD_INDEX_RANGE_NO_DATA }
+}
+
+priv fn subbytes(b: [u8], d: (u32, u32)) -> Vec<u8> fails { StatusCode } {
+    if d.0.to_u64() >= b.len() { fail balaur.status.BAD_INDEX_RANGE_NO_DATA }
+    b[d.0.to_u64()..std.num.min<u64>(d.1.to_u64() + 1, b.len())].to_vec()
+}
+
+/// The same part of every string. Those that are too short become null.
+priv fn inside(x: Elements, d: (u32, u32)) -> Elements fails { StatusCode } {
+    let found = false
+    let out: Elements = match x {
+        .Text(.Some(all)) => {
+            let parts: Vec<Option<str>> = []
+            for s in all {
+                let part: Option<str> = if s is .Some(t) { if (try substring(t, d)) is .Ok(p) { .Some(p.clone()) } else { .None } } else { .None }
+                if part is .Some(_) { found = true }
+                parts.push(part)
+            }
+            .Text(.Some(parts))
+        }
+        .ByteString(.Some(all)) => {
+            let parts: Vec<Option<Vec<u8>>> = []
+            for s in all {
+                let part: Option<Vec<u8>> = if s is .Some(t) { if (try subbytes(t, d)) is .Ok(p) { .Some(p.clone()) } else { .None } } else { .None }
+                if part is .Some(_) { found = true }
+                parts.push(part)
+            }
+            .ByteString(.Some(parts))
+        }
+        _ => x.clone()
+    }
+    if !found { fail balaur.status.BAD_INDEX_RANGE_NO_DATA }
+    out
+}
+
+priv fn picked<T: std.Clone>(xs: Option<Vec<T>>, at: [u64]) -> Option<Vec<T>> {
+    let .Some(all) = xs else { return .None }
+    let out: Vec<T> = []
+    for i in at { out.push(all[i].clone()) }
+    .Some(out)
+}
+
+priv fn pick(x: Elements, at: [u64]) -> Elements {
+    match x {
+        .Boolean(xs) => .Boolean(picked(xs, at))
+        .SByte(xs) => .SByte(picked(xs, at))
+        .Byte(xs) => .Byte(picked(xs, at))
+        .Int16(xs) => .Int16(picked(xs, at))
+        .UInt16(xs) => .UInt16(picked(xs, at))
+        .Int32(xs) => .Int32(picked(xs, at))
+        .UInt32(xs) => .UInt32(picked(xs, at))
+        .Int64(xs) => .Int64(picked(xs, at))
+        .UInt64(xs) => .UInt64(picked(xs, at))
+        .Float(xs) => .Float(picked(xs, at))
+        .Double(xs) => .Double(picked(xs, at))
+        .Text(xs) => .Text(picked(xs, at))
+        .DateTime(xs) => .DateTime(picked(xs, at))
+        .Guid(xs) => .Guid(picked(xs, at))
+        .ByteString(xs) => .ByteString(picked(xs, at))
+        .XmlElement(xs) => .XmlElement(picked(xs, at))
+        .NodeId(xs) => .NodeId(picked(xs, at))
+        .ExpandedNodeId(xs) => .ExpandedNodeId(picked(xs, at))
+        .StatusCode(xs) => .StatusCode(picked(xs, at))
+        .QualifiedName(xs) => .QualifiedName(picked(xs, at))
+        .LocalizedText(xs) => .LocalizedText(picked(xs, at))
+        .ExtensionObject(xs) => .ExtensionObject(picked(xs, at))
+        .DataValue(xs) => .DataValue(picked(xs, at))
+        .Variant(xs) => .Variant(picked(xs, at))
+    }
+}
+
+priv fn replaced<T: std.Clone>(xs: Option<Vec<T>>, at: [u64], ys: Option<Vec<T>>) -> Option<Vec<T>> {
+    let .Some(old) = xs else { return .None }
+    let .Some(new) = ys else { return xs.clone() }
+    let out = old.clone()
+    for i in 0..at.len() { out[at[i]] = new[i].clone() }
+    .Some(out)
+}
+
+/// False if the types differ. `new` has as many elements as `at`.
+priv fn place_all(mut x: Elements, at: [u64], new: Elements) -> bool {
+    if elements_type(x) != elements_type(new) { return false }
+    x = match x {
+        .Boolean(xs) => if new is .Boolean(ys) { .Boolean(replaced(xs, at, ys)) } else { return false }
+        .SByte(xs) => if new is .SByte(ys) { .SByte(replaced(xs, at, ys)) } else { return false }
+        .Byte(xs) => if new is .Byte(ys) { .Byte(replaced(xs, at, ys)) } else { return false }
+        .Int16(xs) => if new is .Int16(ys) { .Int16(replaced(xs, at, ys)) } else { return false }
+        .UInt16(xs) => if new is .UInt16(ys) { .UInt16(replaced(xs, at, ys)) } else { return false }
+        .Int32(xs) => if new is .Int32(ys) { .Int32(replaced(xs, at, ys)) } else { return false }
+        .UInt32(xs) => if new is .UInt32(ys) { .UInt32(replaced(xs, at, ys)) } else { return false }
+        .Int64(xs) => if new is .Int64(ys) { .Int64(replaced(xs, at, ys)) } else { return false }
+        .UInt64(xs) => if new is .UInt64(ys) { .UInt64(replaced(xs, at, ys)) } else { return false }
+        .Float(xs) => if new is .Float(ys) { .Float(replaced(xs, at, ys)) } else { return false }
+        .Double(xs) => if new is .Double(ys) { .Double(replaced(xs, at, ys)) } else { return false }
+        .Text(xs) => if new is .Text(ys) { .Text(replaced(xs, at, ys)) } else { return false }
+        .DateTime(xs) => if new is .DateTime(ys) { .DateTime(replaced(xs, at, ys)) } else { return false }
+        .Guid(xs) => if new is .Guid(ys) { .Guid(replaced(xs, at, ys)) } else { return false }
+        .ByteString(xs) => if new is .ByteString(ys) { .ByteString(replaced(xs, at, ys)) } else { return false }
+        .XmlElement(xs) => if new is .XmlElement(ys) { .XmlElement(replaced(xs, at, ys)) } else { return false }
+        .NodeId(xs) => if new is .NodeId(ys) { .NodeId(replaced(xs, at, ys)) } else { return false }
+        .ExpandedNodeId(xs) => if new is .ExpandedNodeId(ys) { .ExpandedNodeId(replaced(xs, at, ys)) } else { return false }
+        .StatusCode(xs) => if new is .StatusCode(ys) { .StatusCode(replaced(xs, at, ys)) } else { return false }
+        .QualifiedName(xs) => if new is .QualifiedName(ys) { .QualifiedName(replaced(xs, at, ys)) } else { return false }
+        .LocalizedText(xs) => if new is .LocalizedText(ys) { .LocalizedText(replaced(xs, at, ys)) } else { return false }
+        .ExtensionObject(xs) => if new is .ExtensionObject(ys) { .ExtensionObject(replaced(xs, at, ys)) } else { return false }
+        .DataValue(xs) => if new is .DataValue(ys) { .DataValue(replaced(xs, at, ys)) } else { return false }
+        .Variant(xs) => if new is .Variant(ys) { .Variant(replaced(xs, at, ys)) } else { return false }
+    }
+    true
+}

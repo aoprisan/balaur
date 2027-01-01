@@ -1,0 +1,208 @@
+/// Sessions (Part 4, 5.7). A session outlives its connection until its time runs out, so that a client can come back to it.
+namespace balaur_server
+
+priv struct Session {
+    priv id: balaur.NodeId
+    /// Whoever knows it can use the session, so it's a secret.
+    priv token: Vec<u8>
+    /// The line that it's bound to. That may be gone already.
+    priv line: u32
+    priv active: bool
+    priv timeout_ns: u64
+    /// When it ends, unless the client is heard before.
+    priv deadline: u64
+    /// Longest response that the client takes, 0 for no limit.
+    priv max_response: u64
+    priv security: balaur.ChannelSecurity
+    priv user: User
+    /// The client's, if the channel has security.
+    priv certificate: Vec<u8>
+    /// The server's last one.
+    priv nonce: Vec<u8>
+    priv points: std.VecDeque<Point>
+    priv last_point: u32
+    /// Publish requests without an answer so far.
+    priv waiting: std.VecDeque<Waiting>
+    priv farewells: std.VecDeque<Farewell>
+}
+
+priv fn caller(x: Session) -> Caller { Caller { session: x.id.clone(), user: x.user.clone() } }
+
+priv const TOKEN_LEN: u64 = 32
+
+/// Takes the same time wherever they differ.
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let d: u8 = 0
+    for i in 0..a.len() { d |= a[i] ^ b[i] }
+    d == 0
+}
+
+priv fn secret(n: u64) -> Vec<u8> needs { std.sys.Random } fails { balaur.StatusCode } {
+    std.sys.Random.bytes(n) catch { _ => fail balaur.status.BAD_INTERNAL_ERROR }
+}
+
+/// The longest response that a session's client takes.
+priv fn most_for(x: Session) -> u64 { if x.max_response == 0 { std.u64.MAX } else { x.max_response } }
+
+/// The same for whichever session a request names. There can be several on one line.
+priv fn most_for_call(s: Server, call: Call) -> u64 {
+    let .Opaque(.Some(token)) = call.header.authentication_token.id else { return std.u64.MAX }
+    let i = s.sessions.find_index({ x => same_bytes(x.token, token) }) ?? { return std.u64.MAX }
+    most_for(s.sessions[i])
+}
+
+/// The session that a request names.
+priv fn session_at(mut s: Server, call: Call) -> u64 fails { balaur.StatusCode } {
+    // The request may be here before the tick that would have ended the session.
+    expire_sessions(mut s, call.now)
+    let t = call.header.authentication_token
+    let .Opaque(.Some(token)) = t.id else { fail balaur.status.BAD_SESSION_ID_INVALID }
+    s.sessions.find_index({ x => same_bytes(x.token, token) }) ?? { fail balaur.status.BAD_SESSION_ID_INVALID }
+}
+
+/// The session for everything but its own services: it has to be active, and come on its own channel.
+priv fn active_session(mut s: Server, call: Call) -> u64 fails { balaur.StatusCode } {
+    let i = session_at(mut s, call)?
+    if s.sessions[i].line != s.lines[call.line].channel.id() { fail balaur.status.BAD_SECURE_CHANNEL_ID_INVALID }
+    // Part 4, 5.7.3.1 wants it closed then.
+    if !s.sessions[i].active { end_session(mut s, call.now, i, true); fail balaur.status.BAD_SESSION_NOT_ACTIVATED }
+    touch(mut s, call, i)
+    i
+}
+
+priv fn touch(mut s: Server, call: Call, i: u64) { s.sessions[i].deadline = std.u64.saturating_add(call.now.ns, s.sessions[i].timeout_ns) }
+
+/// Discovery is for everybody, and everything else only for channels that are offered as endpoints.
+priv fn offered(s: Server, call: Call) fails { balaur.StatusCode } {
+    if s.lines[call.line].channel.security().policy == .None && !s.config.unsecured { fail balaur.status.BAD_SECURITY_MODE_INSUFFICIENT }
+}
+
+priv fn create_session(mut s: Server, call: Call, q: balaur.ua.CreateSessionRequest) -> Vec<u8>
+    needs { balaur.UaCrypto, balaur.Trust, std.sys.Random } fails { balaur.StatusCode } {
+    offered(s, call)?
+    let proof = meet_client(s, call, q)?
+    let here = s.lines[call.line].channel.id()
+    let mine: u64 = 0
+    for x in s.sessions { if x.line == here { mine += 1 } }
+    if mine >= s.config.max_sessions_per_connection { fail balaur.status.BAD_TOO_MANY_SESSIONS }
+    if s.sessions.len() >= s.config.max_sessions {
+        // Part 4, 5.7.2.1: one that was never used makes room. Then one that anybody could have made, and whose client has gone.
+        let oldest = s.sessions.find_index({ x => !x.active })
+            ?? s.sessions.find_index({ x => x.user == .Anonymous && !s.lines.any({ l => l.channel.id() == x.line }) })
+            ?? { fail balaur.status.BAD_TOO_MANY_SESSIONS }
+        end_session(mut s, call.now, oldest, true)
+    }
+    let asked = q.requested_session_timeout
+    let min = s.config.min_session_timeout_ms.to_f64()
+    let max = s.config.max_session_timeout_ms.to_f64()
+    // Not a number, too.
+    let timeout = if !(asked > 0.0) || asked > max { max } else if asked < min { min } else { asked }
+    let timeout_ns = (timeout * 1_000_000.0).to_u64()
+    s.last_session = if s.last_session == std.u32.MAX { 1 } else { s.last_session + 1 }
+    let channel = s.lines[call.line].channel.id()
+    let made = Session {
+        id: balaur.NodeId.numeric(1, s.last_session), token: secret(TOKEN_LEN)?, line: channel, active: false, timeout_ns,
+        deadline: std.u64.saturating_add(call.now.ns, timeout_ns), max_response: q.max_response_message_size.to_u64(),
+        security: s.lines[call.line].channel.security(), user: .Anonymous,
+        certificate: s.lines[call.line].channel.client_certificate(), nonce: secret(TOKEN_LEN)?, points: std.VecDeque.new(), last_point: 0, waiting: std.VecDeque.new(), farewells: std.VecDeque.new(),
+    }
+    let out = balaur.ua.CreateSessionResponse {
+        response_header: good(call), session_id: made.id.clone(),
+        authentication_token: balaur.NodeId { namespace_index: 1, id: .Opaque(.Some(made.token.clone())) }, revised_session_timeout: timeout,
+        server_nonce: .Some(made.nonce.clone()), server_signature: proof, server_certificate: if s.certificate.len() == 0 { .None } else { .Some(s.certificate.clone()) },
+        server_endpoints: .Some(endpoints(s, q.endpoint_url)), max_request_message_size: s.config.channel.limits.max_message.to_u32(),
+    }
+    let bytes = answer(s, out)?
+    s.sessions.push(made)
+    bytes
+}
+
+/// Checks the client's certificate once more, now that it says its name, and proves that this is the server (Part 4, 5.7.2).
+priv fn meet_client(s: Server, call: Call, q: balaur.ua.CreateSessionRequest) -> balaur.ua.SignatureData
+    needs { balaur.UaCrypto, balaur.Trust } fails { balaur.StatusCode } {
+    let x = s.lines[call.line].channel.security()
+    if x.policy == .None { return balaur.ua.SignatureData {} }
+    let certificate = s.lines[call.line].channel.client_certificate()
+    let nonce = q.client_nonce ?? []
+    if nonce.len() < 32 || nonce.len() > 128 { fail balaur.status.BAD_NONCE_INVALID }
+    if !balaur.same_certificate(certificate, q.client_certificate ?? []) { fail balaur.status.BAD_SECURITY_CHECKS_FAILED }
+    let name = (q.client_description.application_uri ?? "").clone()
+    let question = balaur.CertificateQuestion {
+        certificate: certificate.clone(), policy: x.policy, application_uri: .Some(name), host: "",
+        now: call.now.wall, role: .Client,
+    }
+    balaur.Trust.check(question) catch {
+        e => fail if e == .WrongApplicationUri { balaur.status.BAD_CERTIFICATE_URI_INVALID } else { balaur.status.BAD_SECURITY_CHECKS_FAILED }
+    }
+    balaur.prove_server(x.policy, certificate, nonce) catch { _ => fail balaur.status.BAD_SECURITY_CHECKS_FAILED }
+}
+
+priv fn activate_session(mut s: Server, call: Call, q: balaur.ua.ActivateSessionRequest) -> Vec<u8>
+    needs { balaur.UaCrypto, Users, std.sys.Random } fails { balaur.StatusCode } {
+    offered(s, call)?
+    let i = session_at(mut s, call)?
+    let channel = s.lines[call.line].channel.id()
+    let moving = s.sessions[i].line != channel
+    let x = s.lines[call.line].channel.security()
+    if moving {
+        // Part 4, 5.7.3.1: only a session that somebody has logged in to can move, and only to a channel of the same client with the same security.
+        if !s.sessions[i].active { fail balaur.status.BAD_SECURE_CHANNEL_ID_INVALID }
+        if s.sessions[i].security != x { fail balaur.status.BAD_SECURITY_CHECKS_FAILED }
+        if x.policy != .None && !balaur.same_certificate(s.sessions[i].certificate, s.lines[call.line].channel.client_certificate()) {
+            fail balaur.status.BAD_SECURITY_CHECKS_FAILED
+        }
+    }
+    let nonce = s.sessions[i].nonce.clone()
+    if x.policy != .None {
+        balaur.check_proof(x.policy, s.lines[call.line].channel.client_certificate(), s.certificate, nonce, q.client_signature) catch {
+            _ => fail balaur.status.BAD_APPLICATION_SIGNATURE_INVALID
+        }
+    }
+    let guess = !(is_null(q.user_identity_token.type_id) || q.user_identity_token.holds<balaur.ua.AnonymousIdentityToken>())
+    if guess { hold_back(mut s, call, q.user_identity_token)? }
+    let user = log_in(s, call, nonce, q) catch { status => { if guess { punish(mut s, call, q.user_identity_token) }; fail status } }
+    if guess { forgive(mut s, call, q.user_identity_token) }
+    if moving {
+        if s.sessions[i].user != user { fail balaur.status.BAD_IDENTITY_CHANGE_NOT_SUPPORTED }
+        // Everybody on the way could have read the session's token.
+        if user == .Anonymous && x.policy != .None && x.mode == .Sign { fail balaur.status.BAD_IDENTITY_TOKEN_REJECTED }
+    }
+    let next = secret(TOKEN_LEN)?
+    s.sessions[i].nonce = next.clone()
+    let changed = s.sessions[i].active && s.sessions[i].user != user
+    s.sessions[i].user = user
+    if changed { change_user(mut s, call, i) }
+    // Requests from the old channel can't be answered there any more.
+    if moving { release_all(mut s, call, i, balaur.status.BAD_SECURE_CHANNEL_CLOSED) }
+    s.sessions[i].line = channel
+    s.sessions[i].active = true
+    touch(mut s, call, i)
+    s.lines[call.line].channel.welcome()
+    answer(s, balaur.ua.ActivateSessionResponse { response_header: good(call), server_nonce: .Some(next) })?
+}
+
+priv fn close_session(mut s: Server, call: Call, q: balaur.ua.CloseSessionRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let i = session_at(mut s, call)?
+    if s.sessions[i].line != s.lines[call.line].channel.id() { fail balaur.status.BAD_SECURE_CHANNEL_ID_INVALID }
+    end_session(mut s, call.now, i, q.delete_subscriptions)
+    answer(s, balaur.ua.CloseSessionResponse { response_header: good(call) })?
+}
+
+/// `delete`: also its subscriptions. Otherwise they wait for somebody to take them over.
+priv fn end_session(mut s: Server, now: balaur.Now, i: u64, delete: bool) {
+    let call = Call { now, line: 0, request: 0, header: balaur.ua.RequestHeader {} }
+    release_all(mut s, call, i, balaur.status.BAD_SESSION_CLOSED)
+    leave_subscriptions(mut s, s.sessions[i].id.clone(), delete)
+    let gone = s.sessions.remove(i) ?? { return }
+    std.mem.volatile_zero(mut gone.token)
+}
+
+/// Ends the sessions whose clients were silent for too long.
+priv fn expire_sessions(mut s: Server, now: balaur.Now) {
+    let i = s.sessions.len()
+    while i > 0 {
+        i -= 1
+        if now.ns >= s.sessions[i].deadline { end_session(mut s, now, i, false) }
+    }
+}

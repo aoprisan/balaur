@@ -1,0 +1,92 @@
+/// From the bytes of a request to those of its answer.
+namespace balaur_server
+
+/// What all services get to know about a request.
+priv struct Call {
+    priv now: balaur.Now
+    /// Index of its line.
+    priv line: u64
+    /// The number that the channel gave it.
+    priv request: u32
+    priv header: balaur.ua.RequestHeader
+}
+
+priv fn limits_of(s: Server) -> balaur.Limits { s.config.channel.limits }
+
+/// The header of a response that went well.
+priv fn good(call: Call) -> balaur.ua.ResponseHeader {
+    balaur.ua.ResponseHeader { timestamp: call.now.wall, request_handle: call.header.request_handle }
+}
+
+priv fn fault(call: Call, status: balaur.StatusCode) -> Vec<u8> {
+    let header = good(call)
+    header.service_result = status
+    // It has a fixed size, far below every limit.
+    balaur.encode_message(balaur.ua.ServiceFault { response_header: header }, balaur.Limits {}) ?? { [] }
+}
+
+priv fn answer<T: balaur.Codec + balaur.Structure>(s: Server, x: T) -> Vec<u8> fails { balaur.StatusCode } {
+    balaur.encode_message(x, limits_of(s)) catch { _ => fail balaur.status.BAD_RESPONSE_TOO_LARGE }
+}
+
+priv fn asked<T: balaur.Codec + balaur.Structure>(s: Server, move body: Vec<u8>) -> T fails { balaur.StatusCode } {
+    balaur.decode_message(move body, limits_of(s)) catch {
+        e => fail match e.fault {
+            .StringTooLong | .ByteStringTooLong | .ArrayTooLong | .TooManyElements | .TooDeep => balaur.status.BAD_ENCODING_LIMITS_EXCEEDED
+            _ => balaur.status.BAD_DECODING_ERROR
+        }
+    }
+}
+
+/// The type of a request and its header, which comes first in all of them.
+priv fn peek(body: [u8], limits: balaur.Limits) -> (balaur.NodeId, balaur.ua.RequestHeader) fails { balaur.DecodeError } {
+    let d = balaur.Decoder.new(body.to_vec(), limits)?
+    let kind: balaur.NodeId = balaur.Codec.decode(mut d)?
+    let header: balaur.ua.RequestHeader = balaur.Codec.decode(mut d)?
+    (kind, header)
+}
+
+/// Every request gets an answer, if only a fault.
+priv fn handle(mut s: Server, now: balaur.Now, line: u64, move body: Vec<u8>, request: u32 = 0) -> Vec<u8> needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } {
+    s.requests += 1
+    let call = Call { now, line, request, header: balaur.ua.RequestHeader {} }
+    let (kind, header) = peek(body, limits_of(s)) catch {
+        balaur.DecodeError { .. } => return fault(call, balaur.status.BAD_DECODING_ERROR)
+    }
+    call.header = header
+    let number = if kind.namespace_index == 0 && kind.id is .Numeric(n) { n } else { 0 }
+    let bytes = serve(mut s, call, number, move body) catch { status => { if s.fate == .Later { s.fate = .Now }; return fault(call, status) } }
+    if s.fate == .Later { return bytes }
+    // Better a fault than an aborted message, because it has the handle of the request.
+    if !s.lines[line].channel.fits(bytes.len()) || bytes.len() > most_for_call(s, call) { return fault(call, balaur.status.BAD_RESPONSE_TOO_LARGE) }
+    bytes
+}
+
+priv fn serve(mut s: Server, call: Call, kind: u32, move body: Vec<u8>) -> Vec<u8> needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } fails { balaur.StatusCode } {
+    if kind == id_of<balaur.ua.ReadRequest>() { return read(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.WriteRequest>() { return write(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.PublishRequest>() { return publish(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.CreateMonitoredItemsRequest>() { return create_items(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.ModifyMonitoredItemsRequest>() { return modify_items(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.SetMonitoringModeRequest>() { return set_monitoring(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.DeleteMonitoredItemsRequest>() { return delete_items(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.CreateSubscriptionRequest>() { return create_subscription(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.ModifySubscriptionRequest>() { return modify_subscription(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.SetPublishingModeRequest>() { return set_publishing(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.DeleteSubscriptionsRequest>() { return delete_subscriptions(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.RepublishRequest>() { return republish(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.TransferSubscriptionsRequest>() { return transfer(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.BrowseRequest>() { return browse(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.BrowseNextRequest>() { return browse_next(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.TranslateBrowsePathsToNodeIdsRequest>() { return translate(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.RegisterNodesRequest>() { return register_nodes(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.UnregisterNodesRequest>() { return unregister_nodes(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.CreateSessionRequest>() { return create_session(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.ActivateSessionRequest>() { return activate_session(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.CloseSessionRequest>() { return close_session(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.GetEndpointsRequest>() { return get_endpoints(s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.FindServersRequest>() { return find_servers(s, call, asked(s, move body)?)? }
+    fail balaur.status.BAD_SERVICE_UNSUPPORTED
+}
+
+priv fn id_of<T: balaur.Structure>() -> u32 { balaur.Structure.binary_id<T>() }

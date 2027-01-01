@@ -1,6 +1,6 @@
 Package {
     name: "examples"
-    version: "0.4.0"
+    version: "0.5.0"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     // No symbols of its own; needed to provide `balaur_awslc.AwsLc` outside of `main`.
     ffi: Ffi { symbols: [] }
@@ -8,5 +8,6 @@ Package {
         Dep { name: "balaur", source: .Workspace, caps: [.Clock, .Net, .Random] },
         Dep { name: "balaur_awslc", source: .Workspace, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
         Dep { name: "balaur_certs", source: .Workspace, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "balaur_server", source: .Workspace, caps: [.Clock, .Net, .Random] },
     ]
 }

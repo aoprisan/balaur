@@ -276,3 +276,14 @@ test "the certificate of a chain is its first one" {
         assert leaf_of(bad) is .None
     }
 }
+
+test "a long OPN message is refused before the private key has work with it" {
+    let s = Sequence { number: 1, request_id: 2 }
+    let there = Peers { own: toy_server(), own_bytes: 256, other: toy_client(), other_bytes: 256 }
+    let here = Peers { own: toy_client(), own_bytes: 256, other: toy_server(), other_bytes: 256 }
+    for (n, good) in [(2000u64, true), (6000, false), (50_000, false)] {
+        let m = provide { ToyCrypto(toy_server()) } { seal_open(.Basic256Sha256, there, 3, s, Vec.filled(n, 1u8))? }
+        let got = provide { ToyCrypto(toy_client()) } { try open_open(.Basic256Sha256, here, m[8..m.len()]) }
+        assert if good { got is .Ok(_) } else { got is .Err(.Failed) }
+    }
+}

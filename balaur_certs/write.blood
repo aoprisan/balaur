@@ -10,6 +10,8 @@ pub struct Application {
     pub dns_names: Vec<str> = []
     /// 4 or 16 bytes each.
     pub addresses: Vec<Vec<u8>> = []
+    /// Whether it may also be used as a server. Then `dns_names` and `addresses` have to name the computer as clients know it.
+    pub server: bool = false
 }
 
 @derive(Eq, Show)
@@ -22,7 +24,7 @@ pub enum WriteError {
 /// A certificate for `app` with the key that `UaCrypto` signs with. `public_key` is the same key as a
 /// PKCS#1 RSAPublicKey, `serial` has 16 random bytes, and the times are seconds since 1970.
 ///
-/// It says what Part 6, 6.2.2 asks for, for a client only.
+/// It says what Part 6, 6.2.2 asks for. It always works for a client, and for a server with `Application.server`.
 pub fn self_signed(app: Application, public_key: [u8], serial: [u8; 16], from: i64, to: i64) -> Vec<u8>
     needs { balaur.UaCrypto } fails { WriteError } {
     let info = tbs(app, public_key, serial, from, to)?
@@ -60,12 +62,14 @@ priv fn tbs(app: Application, public_key: [u8], serial: [u8; 16], from: i64, to:
     for a in app.addresses { names.append_move(der_value(0x87, a)) }
     // SHA-1 only names the key here (RFC 5280, 4.2.1.2).
     let key_id = std.crypto.sha1(public_key).to_vec()
+    let purposes = der_value(OID, joined([OID_PURPOSE.to_vec(), [2]]))
+    if app.server { purposes.append_move(der_value(OID, joined([OID_PURPOSE.to_vec(), [1]]))) }
     let extensions = joined([
         // Not a CA, but the key may sign this certificate itself.
         extension(EXT_CONSTRAINTS, true, der_value(SEQUENCE, [])),
         // digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment and keyCertSign.
         extension(EXT_KEY_USAGE, true, der_bit_string([0xf4], 2)),
-        extension(EXT_PURPOSES, false, der_value(SEQUENCE, der_value(OID, joined([OID_PURPOSE.to_vec(), [2]])))),
+        extension(EXT_PURPOSES, false, der_value(SEQUENCE, purposes)),
         extension(EXT_NAMES, false, der_value(SEQUENCE, names)),
         extension(14, false, der_value(OCTET_STRING, key_id)),
         extension(35, false, der_value(SEQUENCE, der_value(0x80, key_id))),

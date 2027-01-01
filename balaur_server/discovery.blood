@@ -1,0 +1,73 @@
+/// What the server tells everybody: who it is, and which endpoints it has (Part 4, 5.5).
+namespace balaur_server
+
+pub const TRANSPORT_PROFILE: str = "http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary"
+
+/// The URL to tell a client that used `used`: the same one, if it's one of this server's.
+priv fn url_for(config: ServerConfig, used: Option<str>) -> str {
+    if used is .Some(text) && text.len() < 4096 && (try balaur.EndpointUrl.parse(text)) is .Ok(theirs) {
+        for own in config.urls {
+            let x = balaur.EndpointUrl.parse(own) ?? { continue }
+            if x.port == theirs.port && x.host.lower() == theirs.host.lower() { return own.clone() }
+        }
+    }
+    config.urls[0].clone()
+}
+
+priv fn description(config: ServerConfig, url: str) -> balaur.ua.ApplicationDescription {
+    balaur.ua.ApplicationDescription {
+        application_uri: .Some(config.application_uri.clone()), product_uri: .Some(config.product_uri.clone()),
+        application_name: balaur.LocalizedText { text: .Some(config.name.clone()) }, application_type: .Server,
+        discovery_urls: .Some([.Some(url.clone())]),
+    }
+}
+
+/// All endpoints, the better ones first.
+priv fn endpoints(s: Server, used: Option<str>) -> Vec<balaur.ua.EndpointDescription> {
+    let url = url_for(s.config, used)
+    let out: Vec<balaur.ua.EndpointDescription> = []
+    for mode in [balaur.SecurityMode.SignAndEncrypt, .Sign] {
+        for x in s.config.securities {
+            if x.mode != mode { continue }
+            out.push(balaur.ua.EndpointDescription {
+                endpoint_url: .Some(url.clone()), server: description(s.config, url), server_certificate: .Some(s.certificate.clone()),
+                security_mode: if mode == .Sign { .Sign } else { .SignAndEncrypt }, security_policy_uri: .Some(x.policy.uri()),
+                user_identity_tokens: .Some(logins(s, x)), transport_profile_uri: .Some(TRANSPORT_PROFILE),
+                security_level: level(x),
+            })
+        }
+    }
+    if s.config.unsecured {
+        let none = balaur.ChannelSecurity { policy: .None }
+        out.push(balaur.ua.EndpointDescription {
+            endpoint_url: .Some(url.clone()), server: description(s.config, url),
+            server_certificate: if s.certificate.len() == 0 { .None } else { .Some(s.certificate.clone()) },
+            security_mode: .None, security_policy_uri: .Some(none.policy.uri()),
+            user_identity_tokens: .Some(logins(s, none)), transport_profile_uri: .Some(TRANSPORT_PROFILE),
+        })
+    }
+    out
+}
+
+/// Only means something in comparison (Part 4, 7.14).
+priv fn level(x: balaur.ChannelSecurity) -> u8 {
+    let policy: u8 = match x.policy { .None => return 0, .Aes128Sha256RsaOaep => 1, .Basic256Sha256 => 2, .Aes256Sha256RsaPss => 3 }
+    if x.mode == .Sign { 10 + policy } else { 20 + policy }
+}
+
+/// Whether a list that a client gave to filter with lets this through. An empty one lets everything through.
+priv fn wanted(list: Option<Vec<Option<str>>>, text: str) -> bool {
+    let .Some(some) = list else { return true }
+    some.len() == 0 || some.any({ x => x is .Some(t) && t == text })
+}
+
+priv fn get_endpoints(s: Server, call: Call, q: balaur.ua.GetEndpointsRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let found = if wanted(q.profile_uris, TRANSPORT_PROFILE) { endpoints(s, q.endpoint_url) } else { [] }
+    answer(s, balaur.ua.GetEndpointsResponse { response_header: good(call), endpoints: .Some(found) })?
+}
+
+priv fn find_servers(s: Server, call: Call, q: balaur.ua.FindServersRequest) -> Vec<u8> fails { balaur.StatusCode } {
+    let found: Vec<balaur.ua.ApplicationDescription> = []
+    if wanted(q.server_uris, s.config.application_uri) { found.push(description(s.config, url_for(s.config, q.endpoint_url))) }
+    answer(s, balaur.ua.FindServersResponse { response_header: good(call), servers: .Some(found) })?
+}

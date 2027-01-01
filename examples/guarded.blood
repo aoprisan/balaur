@@ -1,0 +1,49 @@
+/// The tank of `serve` with security: only for clients that are trusted, and only for one user.
+///
+///     OPCUA_PASSWORD=... blood run examples.guarded.main -- FOLDER USER [PORT]
+///
+/// FOLDER gets the server's key and certificate, `own.key` and `own.pem`, and `pki`, the list of its clients. The first time a client comes
+/// it's refused: look at its certificate in `pki/rejected`, and move it to `pki/trusted`. The client has to do the same with this server's.
+/// It still only listens on this computer.
+namespace examples.guarded
+
+/// One user. The password is in memory as it is: a real server keeps a slow hash of it, such as Argon2, and compares that.
+priv layer OneUser(move name: str, move secret: Vec<u8>): balaur_server.Users {
+    fn password(who: str, password: balaur.Password) -> bool {
+        let right = password.matches(secret)
+        // Compared second, so that it takes as long for every name.
+        who == name && right
+    }
+    fn certificate(_certificate: [u8]) -> bool { false }
+}
+
+priv fn run(dir: str, name: str, secret: Vec<u8>, port: u16)
+    needs { balaur_awslc.Sys, balaur_server.Nodes, balaur_server.Values, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
+    fails { examples.serve.Failed } {
+    let made = try std.sys.Fs.create_dir_mode("$dir/pki", 0o700)
+    if made is .Err(e) && e.kind != .Exists { fail examples.serve.Failed { why: "$dir/pki: ${e.kind.message()}" } }
+    let app = balaur_certs.Application {
+        name: "balaur's example", organization: "Example", uri: examples.serve.URI, dns_names: ["localhost"], addresses: [[127, 0, 0, 1]], server: true,
+    }
+    let own = examples.own.identity(dir, app) catch { examples.own.NoIdentity { why } => fail examples.serve.Failed { why } }
+    let config = examples.serve.config(port)
+    config.passwords = true
+    for policy in [balaur.SecurityPolicy.Basic256Sha256, .Aes256Sha256RsaPss] {
+        config.securities.push(balaur.ChannelSecurity { policy, mode: .SignAndEncrypt })
+    }
+    provide { balaur_awslc.AwsLc(own), balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}), OneUser(name.clone(), secret.clone()) } {
+        examples.serve.serve(port, config)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, balaur_awslc.Sys, balaur_server.Nodes.Memory() } {
+        let args = std.os.args()
+        let port: u64 = if args.len() == 3 { std.num.parse_u64(args[2]) ?? 0 } else { 4840 }
+        if args.len() < 2 || args.len() > 3 || port == 0 || port > 65_535 { std.sys.Stdio.eprintln("usage: guarded FOLDER USER [PORT]"); return 2 }
+        let secret = std.bytes.of_str(std.sys.Env.var("OPCUA_PASSWORD") ?? "")
+        if secret.len() == 0 { std.sys.Stdio.eprintln("OPCUA_PASSWORD is missing"); return 2 }
+        run(args[0], args[1], secret, port.to_u16()) catch { examples.serve.Failed { why } => { std.sys.Stdio.eprintln("error: $why"); return 1 } }
+        0
+    }
+}

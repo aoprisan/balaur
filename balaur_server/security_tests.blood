@@ -1,0 +1,151 @@
+/// balaur's client against the server with security: channels, proofs and logins, in virtual time and with toy cryptography.
+namespace balaur_server
+
+priv const T_POLICIES: [balaur.SecurityPolicy; 3] = [.Basic256Sha256, .Aes128Sha256RsaOaep, .Aes256Sha256RsaPss]
+
+priv fn t_secure_config() -> ServerConfig {
+    let config = t_config()
+    config.unsecured = false
+    config.anonymous = true
+    config.passwords = true
+    config.certificates = true
+    for policy in T_POLICIES { for mode in [balaur.SecurityMode.Sign, .SignAndEncrypt] { config.securities.push(balaur.ChannelSecurity { policy, mode }) } }
+    config
+}
+
+priv fn t_secure_server(config: ServerConfig) -> Server needs { balaur.UaCrypto, std.sys.Random } fails { ConfigError } {
+    let space = t_space() catch { _ => fail .BadLimit }
+    Server.new(balaur.Now { ns: 0 }, config, space)?
+}
+
+priv fn t_client(policy: balaur.SecurityPolicy, mode: balaur.SecurityMode) -> balaur.SessionConfig {
+    balaur.SessionConfig { channel: balaur.ChannelConfig { policy, mode }, application_uri: "urn:client" }
+}
+
+priv fn t_miha(password: str) -> balaur.Identity { .UserName { name: "miha", password: balaur.Password.new(std.bytes.of_str(password)) } }
+
+/// What became of the attempt to open a session, and how long it took, in ms.
+priv fn t_try(who: balaur.Identity, config: balaur.SessionConfig) -> (Option<balaur.StatusCode>, u64)
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let status: Option<balaur.StatusCode> = match move (try balaur.Session.open(T_URL, who, config)) {
+        .Ok(s) => { let _ = s.close(); .Some(balaur.StatusCode {}) }
+        .Err(e) => match e { .Fault(h) => .Some(h.service_result), _ => .None }
+    }
+    (status, (std.sys.Clock.now() - start) / 1_000_000)
+}
+
+test "every policy, mode and login works" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+        provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
+            provide { ServerLink(t_secure_server(t_secure_config())?) } {
+                provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {
+                    for policy in T_POLICIES {
+                        for mode in [balaur.SecurityMode.Sign, .SignAndEncrypt] {
+                            for who in [balaur.Identity.Anonymous, t_miha("balaur"), .Certificate] {
+                                let c = balaur.Session.open(T_URL, who, t_client(policy, mode))?
+                                defer c.close()
+                                assert t_write(mut c, t_id("Speed"), .Double(2.5))?.is_good()
+                                assert t_read(mut c, t_id("Speed"))?.value == .Double(2.5)
+                            }
+                        }
+                    }
+                    // Not offered.
+                    assert t_try(.Anonymous, balaur.SessionConfig { application_uri: "urn:client" }).0 == .Some(balaur.status.BAD_SECURITY_MODE_INSUFFICIENT)
+                }
+            }
+        }
+    }
+}
+
+test "a client has to be known, and to be who it says" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+        provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
+            provide { ServerLink(t_secure_server(t_secure_config())?) } {
+                provide { ToyCrypto(toy_certificate("stranger"), []), ToyTrust("server", .Server) } {
+                    assert t_try(.Anonymous, t_client(.Basic256Sha256, .Sign)).0 is .None
+                    assert Peephole.sessions() == 0
+                }
+                provide { ToyCrypto(toy_certificate("client"), []), ToyTrust("server", .Server) } {
+                    let config = t_client(.Basic256Sha256, .Sign)
+                    config.application_uri = "urn:somebody:else"
+                    assert t_try(.Anonymous, config).0 == .Some(balaur.status.BAD_CERTIFICATE_URI_INVALID)
+                    assert Peephole.sessions() == 0
+                }
+            }
+        }
+    }
+}
+
+test "wrong logins are answered late, and five of them lock that user out for a while" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+        provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
+            provide { ServerLink(t_secure_server(t_secure_config())?) } {
+                provide { ToyCrypto(toy_certificate("client"), toy_certificate("stranger")), ToyTrust("server", .Server) } {
+                    let config = t_client(.Aes256Sha256RsaPss, .SignAndEncrypt)
+                    let denied = balaur.status.BAD_USER_ACCESS_DENIED
+                    let (status, quick) = t_try(t_miha("balaur"), config)
+                    assert status == .Some(balaur.StatusCode {}) && quick < 1000
+                    for _ in 0..4 {
+                        let (status, ms) = t_try(t_miha("Balaur"), config)
+                        assert status == .Some(denied) && ms >= 1000
+                    }
+                    // The right one starts the count anew.
+                    assert t_try(t_miha("balaur"), config).0 == .Some(balaur.StatusCode {})
+                    for _ in 0..4 { assert t_try(t_miha("no"), config).0 == .Some(denied) }
+                    // Of somebody else, so it doesn't count.
+                    assert t_try(.Certificate, config).0 == .Some(denied)
+                    assert t_try(t_miha(""), config).0 == .Some(denied)
+                    let (status, ms) = t_try(t_miha("balaur"), config)
+                    assert status == .Some(denied) && ms >= 1000
+                    // Who doesn't claim to be somebody isn't affected.
+                    assert t_try(.Anonymous, config).0 == .Some(balaur.StatusCode {})
+                    std.sys.Clock.sleep(std.time.seconds(61))
+                    assert t_try(t_miha("balaur"), config).0 == .Some(balaur.StatusCode {})
+                }
+            }
+        }
+    }
+}
+
+test "a password goes encrypted over a channel without security" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+        provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
+            let config = t_secure_config()
+            config.unsecured = true
+            config.anonymous = false
+            provide { ServerLink(t_secure_server(config)?) } {
+                provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {
+                    let plain = balaur.SessionConfig { application_uri: "urn:client" }
+                    let good = Option<balaur.StatusCode>.Some(balaur.StatusCode {})
+                    assert t_try(t_miha("balaur"), plain).0 == good && t_try(.Certificate, plain).0 == good
+                    assert t_try(t_miha("wrong"), plain).0 == .Some(balaur.status.BAD_USER_ACCESS_DENIED)
+                    assert t_try(.Anonymous, plain).0 is .None
+                }
+            }
+        }
+    }
+}
+
+test "a session moves to a new channel, unless anybody could have taken it" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+        provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
+            provide { ServerLink(t_secure_server(t_secure_config())?) } {
+                provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {
+                    for (who, mode, stays) in [
+                        (balaur.Identity.Anonymous, balaur.SecurityMode.Sign, false), (.Anonymous, .SignAndEncrypt, true),
+                        (t_miha("balaur"), .Sign, true), (.Certificate, .SignAndEncrypt, true),
+                    ] {
+                        let c = balaur.Session.open(T_URL, who, t_client(.Basic256Sha256, mode))?
+                        defer c.close()
+                        let id = c.id()
+                        Peephole.cut()
+                        c.reconnect(who)?
+                        assert (c.id() == id) == stays
+                        assert t_write(mut c, t_id("Speed"), .Double(1.0))?.is_good()
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,73 @@
+/// A server's half of what CreateSession and ActivateSession prove (Part 4, 6.1.8 and 7.40). The client's half is in `session.blood`.
+namespace balaur
+
+/// The server's proof that it has its key, for a CreateSession request with this certificate and nonce.
+pub fn prove_server(policy: SecurityPolicy, client_certificate: [u8], client_nonce: [u8]) -> balaur.ua.SignatureData
+    needs { UaCrypto } fails { CryptoError } {
+    let leaf = leaf_of(client_certificate) ?? { fail .Failed }
+    let signed = UaCrypto.asymmetric_sign(policy, proof_data(leaf, client_nonce))?
+    balaur.ua.SignatureData { algorithm: .Some(signature_uri(policy)), signature: .Some(signed) }
+}
+
+/// Checks the proof of a client, or of a user with a certificate. Both sign the server's certificate and its last nonce. `signer` must have
+/// been checked before, apart from this.
+pub fn check_proof(policy: SecurityPolicy, signer: [u8], server_certificate: [u8], server_nonce: [u8], proof: balaur.ua.SignatureData)
+    needs { UaCrypto } fails { CryptoError } {
+    let key = leaf_of(signer) ?? { fail .Failed }
+    let own = leaf_of(server_certificate) ?? { fail .Failed }
+    let signature = proof.signature ?? []
+    let n = UaCrypto.key_bytes(key)?
+    if n < MIN_KEY_BYTES || n > MAX_KEY_BYTES || signature.len() != n { fail .Failed }
+    if (try UaCrypto.asymmetric_verify(policy, key, proof_data(own, server_nonce), signature)) is .Ok(_) { return }
+    // Older clients sign the whole chain.
+    if own.len() == server_certificate.len() { fail .Failed }
+    UaCrypto.asymmetric_verify(policy, key, proof_data(server_certificate, server_nonce), signature)?
+}
+
+/// The certificate itself, without the issuers that may follow it. Empty if there's none.
+pub fn leaf_certificate(chain: [u8]) -> Vec<u8> { leaf_of(chain) ?? [] }
+
+/// Whether two certificates, each perhaps followed by its issuers, are the same one.
+pub fn same_certificate(a: [u8], b: [u8]) -> bool {
+    let x = leaf_of(a) ?? { return false }
+    leaf_of(b) == .Some(x)
+}
+
+/// The password in a login, which has to be encrypted for this server with `policy`. `.None` for anything that is wrong, without a hint
+/// what it was: the sender could learn from that.
+pub fn reveal_password(policy: SecurityPolicy, login: balaur.ua.UserNameIdentityToken, server_nonce: [u8]) -> Option<Password> needs { UaCrypto } {
+    if policy == .None || login.encryption_algorithm != .Some(encryption_uri(policy)) { return .None }
+    let cipher = login.password ?? []
+    // A password with its nonce fits into one block of any key that is allowed. More would only be work.
+    if cipher.len() < MIN_KEY_BYTES || cipher.len() > MAX_KEY_BYTES { return .None }
+    let plain = (try UaCrypto.asymmetric_decrypt(policy, cipher)).ok() ?? { return .None }
+    let out = password_in(plain, server_nonce)
+    wipe(mut plain)
+    move out
+}
+
+/// Part 4, 7.40.2.2: the length, the password, the nonce, and zeros after that.
+priv fn password_in(plain: [u8], nonce: [u8]) -> Option<Password> {
+    if plain.len() < 4 || nonce.len() == 0 { return .None }
+    let length: u64 = 0
+    for i in 0..4 { length |= plain[i].to_u64() << (8 * i).to_u32() }
+    if length > plain.len() - 4 || length < nonce.len() || length - nonce.len() > MAX_PASSWORD { return .None }
+    let end = 4 + length - nonce.len()
+    let wrong: u8 = 0
+    for i in 0..nonce.len() { wrong |= plain[end + i] ^ nonce[i] }
+    for b in plain[4 + length..plain.len()] { wrong |= b }
+    if wrong != 0 { return .None }
+    .Some(Password.new(plain[4..end]))
+}
+
+/// Takes as long for every wrong password of the same length.
+pub fn Password.matches(p: Password, other: [u8]) -> bool {
+    let own = p.bytes.view_of()
+    if own.len() != other.len() { return false }
+    let d: u8 = 0
+    for i in 0..other.len() { d |= own[i] ^ other[i] }
+    d == 0
+}
+
+/// A copy of the password, for example to compare its hash. Overwrite it after use, as with `std.mem.volatile_zero`.
+pub fn Password.expose(p: Password) -> Vec<u8> { p.bytes.view_of().to_vec() }

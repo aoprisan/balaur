@@ -1,0 +1,110 @@
+/// When a subscription says something: the state table of Part 4, 5.14.1.2, pure and without the items. The numbers in the comments are those of
+/// its rows.
+namespace balaur_server
+
+@derive(Copy, Eq, Show)
+priv enum Mood {
+    Normal
+    /// Something has to be said, but there was no Publish request.
+    Late
+    KeepAlive
+}
+
+/// What to do now.
+@derive(Copy, Eq, Show)
+priv enum Say {
+    Nothing
+    /// Take a Publish request and answer it with notifications.
+    News
+    /// Take a Publish request and answer it without any.
+    Alive
+    /// The subscription has ended, because nobody has asked for too long.
+    End
+}
+
+@derive(Copy, Eq, Show)
+priv struct Publisher {
+    priv max_keep_alive: u32
+    priv max_lifetime: u32
+    priv enabled: bool
+    priv mood: Mood = .Normal
+    priv keep_alive: u32 = 0
+    priv lifetime: u32 = 0
+    /// Whether it has said anything yet.
+    priv sent: bool = false
+    /// Whether the last message had no room for everything.
+    priv more: bool = false
+}
+
+priv fn new_publisher(max_keep_alive: u32, max_lifetime: u32, enabled: bool) -> Publisher {
+    Publisher { max_keep_alive, max_lifetime, enabled, keep_alive: max_keep_alive, lifetime: max_lifetime }
+}
+
+/// The client is there.
+priv fn hear(mut p: Publisher) { p.lifetime = p.max_lifetime }
+
+/// The publishing interval has passed. `news`: an item has something to report. `asked`: there's a Publish request.
+priv fn end_cycle(mut p: Publisher, news: bool, asked: bool) -> Say {
+    if asked { hear(mut p) } else {
+        p.lifetime -= 1
+        // 27
+        if p.lifetime == 0 { return .End }
+    }
+    let ready = p.enabled && news
+    match p.mood {
+        .Normal => {
+            if ready && asked { return report(mut p) } // 6
+            if !p.sent && asked { p.sent = true; return .Alive } // 7
+            if ready || !p.sent { p.mood = .Late; return .Nothing } // 8
+            p.mood = .KeepAlive // 9
+            p.keep_alive = p.max_keep_alive - 1
+        }
+        .Late => {} // 12
+        .KeepAlive => {
+            if ready && asked { return report(mut p) } // 14
+            if ready { p.mood = .Late; return .Nothing } // 17
+            if p.keep_alive > 1 { p.keep_alive -= 1; return .Nothing } // 16
+            if !asked { p.mood = .Late; return .Nothing } // 17
+            p.keep_alive = p.max_keep_alive // 15
+            return .Alive
+        }
+    }
+    .Nothing
+}
+
+/// Whether the next Publish request is for this one, rather than to be kept.
+priv fn is_waiting(p: Publisher) -> bool { p.mood == .Late || p.mood == .Normal && p.enabled && p.more }
+
+/// There's a Publish request, and the subscription is waiting for one.
+priv fn take_request(mut p: Publisher, news: bool) -> Say {
+    if !is_waiting(p) { return .Nothing }
+    hear(mut p)
+    // 5 and 10
+    if p.enabled && (news || p.more) { return report(mut p) }
+    // 11
+    p.sent = true
+    p.mood = .KeepAlive
+    p.keep_alive = p.max_keep_alive
+    .Alive
+}
+
+priv fn report(mut p: Publisher) -> Say {
+    p.sent = true
+    p.mood = .Normal
+    .News
+}
+
+/// 19
+priv fn enable(mut p: Publisher, on: bool) {
+    hear(mut p)
+    p.enabled = on
+    p.more = false
+}
+
+/// 18
+priv fn change_terms(mut p: Publisher, max_keep_alive: u32, max_lifetime: u32) {
+    p.max_keep_alive = max_keep_alive
+    p.max_lifetime = max_lifetime
+    p.keep_alive = std.num.min<u32>(p.keep_alive, max_keep_alive)
+    hear(mut p)
+}

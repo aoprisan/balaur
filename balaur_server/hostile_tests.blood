@@ -1,0 +1,203 @@
+/// Every request, damaged in every way that chance finds, against a server that goes on living: each gets an answer, and what the server keeps
+/// stays within its limits.
+namespace balaur_server
+
+priv fn h_config() -> ServerConfig {
+    let c = t_config()
+    c.max_subscriptions = 4
+    c.max_publish_requests = 3
+    c.max_items = 20
+    c.max_queue = 10
+    c.max_queued_bytes = 2000
+    c.max_sessions = 3
+    c
+}
+
+priv fn h_bytes<T: balaur.Codec + balaur.Structure>(x: T) -> Vec<u8> fails { balaur.EncodeError } { balaur.encode_message(x, balaur.Limits {})? }
+
+/// One of each, all of them valid, with numbers at their ends.
+priv fn h_requests(r: Raw, subscription: u32, items: Vec<u32>) -> Vec<Vec<u8>> fails { balaur.EncodeError } {
+    let h = r_header(r, 5000)
+    let (most, nan) = (std.u32.MAX, 0.0f64 / 0.0)
+    let value = balaur.ua.ReadValueId { node_id: t_id("Speed"), attribute_id: 13 }
+    let part = balaur.ua.ReadValueId { node_id: t_id("Table"), attribute_id: 13, index_range: .Some("0:4294967295"), data_encoding: balaur.QualifiedName { name: .Some("Default Binary") } }
+    let band = balaur.ExtensionObject.from(balaur.ua.DataChangeFilter { trigger: .StatusValue, deadband_type: 1, deadband_value: 1e308 }, balaur.Limits {})?
+    let wishes = balaur.ua.MonitoringParameters { client_handle: most, sampling_interval: 1e308, filter: band, queue_size: most, discard_oldest: true }
+    let plain = balaur.ua.MonitoringParameters { sampling_interval: nan, queue_size: 3 }
+    let path = balaur.ua.RelativePath { elements: .Some([balaur.ua.RelativePathElement { reference_type_id: ns0(33), include_subtypes: true, target_name: balaur.QualifiedName { namespace_index: T_NS, name: .Some("Mixer") } }]) }
+    let all: Vec<Vec<u8>> = [
+        h_bytes(balaur.ua.ReadRequest { request_header: h.clone(), max_age: 1e308, timestamps_to_return: .Both, nodes_to_read: .Some([value.clone(), part.clone()]) })?,
+        h_bytes(balaur.ua.WriteRequest { request_header: h.clone(), nodes_to_write: .Some([
+            balaur.ua.WriteValue { node_id: t_id("Table"), attribute_id: 13, index_range: .Some("1"), value: t_data(balaur.Variant.array(.Int32(.Some([7])))) },
+            balaur.ua.WriteValue { node_id: t_id("Any"), attribute_id: 13, value: t_data(balaur.Variant.matrix(.Int32(.Some([1, 2, 3, 4])), [2, 2])?) },
+            balaur.ua.WriteValue { node_id: t_id("Speed"), attribute_id: 13, value: t_data(.Double(nan)) },
+        ]) })?,
+        h_bytes(balaur.ua.BrowseRequest { request_header: h.clone(), requested_max_references_per_node: 2, nodes_to_browse: .Some([
+            balaur.ua.BrowseDescription { node_id: t_id("Many"), browse_direction: .Both, reference_type_id: ns0(33), include_subtypes: true, node_class_mask: 0, result_mask: 63 },
+        ]) })?,
+        h_bytes(balaur.ua.BrowseNextRequest { request_header: h.clone(), continuation_points: .Some([.Some([1, 0, 0, 0]), .None, .Some([])]) })?,
+        h_bytes(balaur.ua.TranslateBrowsePathsToNodeIdsRequest { request_header: h.clone(), browse_paths: .Some([balaur.ua.BrowsePath { starting_node: ns0(balaur.ids.OBJECTS_FOLDER), relative_path: path }]) })?,
+        h_bytes(balaur.ua.RegisterNodesRequest { request_header: h.clone(), nodes_to_register: .Some([t_id("Speed")]) })?,
+        h_bytes(balaur.ua.UnregisterNodesRequest { request_header: h.clone(), nodes_to_unregister: .Some([t_id("Speed")]) })?,
+        h_bytes(balaur.ua.CreateSubscriptionRequest {
+            request_header: h.clone(), requested_publishing_interval: nan, requested_lifetime_count: most, requested_max_keep_alive_count: most, max_notifications_per_publish: 1,
+            publishing_enabled: true, priority: 255,
+        })?,
+        h_bytes(balaur.ua.ModifySubscriptionRequest { request_header: h.clone(), subscription_id: subscription, requested_publishing_interval: 1e308, requested_lifetime_count: 1, requested_max_keep_alive_count: most })?,
+        h_bytes(balaur.ua.SetPublishingModeRequest { request_header: h.clone(), publishing_enabled: true, subscription_ids: .Some([subscription, 0]) })?,
+        h_bytes(balaur.ua.CreateMonitoredItemsRequest { request_header: h.clone(), subscription_id: subscription, timestamps_to_return: .Both, items_to_create: .Some([
+            balaur.ua.MonitoredItemCreateRequest { item_to_monitor: value.clone(), monitoring_mode: .Reporting, requested_parameters: wishes.clone() },
+            balaur.ua.MonitoredItemCreateRequest { item_to_monitor: part, monitoring_mode: .Sampling, requested_parameters: plain.clone() },
+            balaur.ua.MonitoredItemCreateRequest { item_to_monitor: balaur.ua.ReadValueId { node_id: t_id("Any"), attribute_id: 13 }, monitoring_mode: .Reporting, requested_parameters: plain },
+        ]) })?,
+        h_bytes(balaur.ua.ModifyMonitoredItemsRequest { request_header: h.clone(), subscription_id: subscription, timestamps_to_return: .Server, items_to_modify: .Some([
+            balaur.ua.MonitoredItemModifyRequest { monitored_item_id: items[0], requested_parameters: wishes },
+        ]) })?,
+        h_bytes(balaur.ua.SetMonitoringModeRequest { request_header: h.clone(), subscription_id: subscription, monitoring_mode: .Reporting, monitored_item_ids: .Some(items.clone()) })?,
+        h_bytes(balaur.ua.DeleteMonitoredItemsRequest { request_header: h.clone(), subscription_id: subscription, monitored_item_ids: .Some([items[0], items[0], most]) })?,
+        h_bytes(balaur.ua.PublishRequest { request_header: h.clone(), subscription_acknowledgements: .Some([balaur.ua.SubscriptionAcknowledgement { subscription_id: subscription, sequence_number: 1 }]) })?,
+        h_bytes(balaur.ua.PublishRequest { request_header: h.clone() })?,
+        h_bytes(balaur.ua.RepublishRequest { request_header: h.clone(), subscription_id: subscription, retransmit_sequence_number: 1 })?,
+        h_bytes(balaur.ua.TransferSubscriptionsRequest { request_header: h.clone(), subscription_ids: .Some([subscription, 0]), send_initial_values: true })?,
+        h_bytes(balaur.ua.DeleteSubscriptionsRequest { request_header: h.clone(), subscription_ids: .Some([subscription, subscription]) })?,
+        h_bytes(balaur.ua.CreateSessionRequest { request_header: h.clone(), endpoint_url: .Some(T_URL), client_nonce: .Some(Vec.filled(32, 1)), requested_session_timeout: 1e308, max_response_message_size: 0 })?,
+        h_bytes(balaur.ua.ActivateSessionRequest { request_header: h.clone() })?,
+        h_bytes(balaur.ua.GetEndpointsRequest { request_header: h.clone(), endpoint_url: .Some(T_URL), profile_uris: .Some([.Some("x"), .None]) })?,
+        h_bytes(balaur.ua.FindServersRequest { request_header: h.clone(), endpoint_url: .Some(T_URL), server_uris: .Some([.Some(T_URI), .None]) })?,
+        h_bytes(balaur.ua.CloseSessionRequest { request_header: h.clone(), delete_subscriptions: false })?,
+    ]
+    all
+}
+
+priv fn h_handle(mut r: Raw, body: Vec<u8>) -> Vec<u8> needs { Nodes, std.sys.Random } {
+    provide { balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody } {
+        r.request += 1
+        r.s.fate = .Now
+        let a = handle(mut r.s, balaur.Now { ns: r.ns }, 0, body.clone(), r.request)
+        r_collect(mut r)
+        a
+    }
+}
+
+/// A server with a session, and in it a subscription with items and a Publish request.
+priv fn h_ready(mut r: Raw) -> (u32, Vec<u32>) needs { Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+    let made: balaur.ua.CreateSessionResponse = balaur.decode_message(r_ask(mut r, balaur.ua.CreateSessionRequest { requested_session_timeout: 60_000.0 })?, balaur.Limits {})?
+    r.token = made.authentication_token.clone()
+    let _: balaur.ua.ActivateSessionResponse = balaur.decode_message(r_ask(mut r, balaur.ua.ActivateSessionRequest { request_header: r_header(r) })?, balaur.Limits {})?
+    let id = r_subscribe(mut r, 100.0, 3, 30)?.subscription_id
+    for name in ["Speed", "Any", "Table"] { r_watch(mut r, id, name)? }
+    r_publish(mut r, [])?
+    (id, [1, 2, 3])
+}
+
+/// What the server keeps is within its limits, and its own sums are right.
+priv fn h_sound(r: Raw) {
+    let s = r.s
+    let c = s.config
+    assert s.sessions.len() <= c.max_sessions && s.late.len() <= 1000
+    assert s.subscriptions.len() <= c.max_sessions * c.max_subscriptions.to_u64()
+    for x in s.sessions {
+        assert x.waiting.len() <= c.max_publish_requests.to_u64() + c.max_subscriptions.to_u64() && x.points.len() <= c.max_continuation_points.to_u64()
+        assert watches_of(s, x.id).len() <= c.max_subscriptions.to_u64()
+    }
+    for w in s.subscriptions {
+        assert w.items.len() <= c.max_items.to_u64() && w.sent.len() <= 2 * c.max_publish_requests.to_u64()
+        let held: u64 = 0
+        let kept: u64 = 0
+        let last: u32 = 0
+        for i in w.items {
+            assert i.queue.len() <= i.room && i.room <= c.max_queue.to_u64() && i.id > last && i.sampling_ms >= 50.0
+            last = i.id
+            if i.last is .Some(k) { kept += k.size; assert i.queue.len() == 0 }
+            for n in 0..i.queue.len() { if i.queue.get(n) is .Some(k) { held += k.size } }
+        }
+        assert held == w.held && kept == w.kept
+        assert w.interval_ms >= 50.0 && w.publisher.lifetime >= 1 && w.publisher.lifetime <= w.publisher.max_lifetime
+    }
+}
+
+test "every request, cut short anywhere, is a decoding error, and whole it isn't" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+        let r = r_new(h_config())?
+        for k in 0..24u64 {
+            r.s.sessions = []
+            r.s.subscriptions = []
+            let (id, items) = h_ready(mut r)?
+            let body = h_requests(r, id, items)?[k].clone()
+            // The header is 4 bytes for the type; what's shorter than the request's own header has no handle.
+            for n in 0..body.len() {
+                assert r_status(h_handle(mut r, body[0..n].to_vec()))? == balaur.status.BAD_DECODING_ERROR
+            }
+            let before = r.late.len()
+            let a = h_handle(mut r, body)
+            if a.len() == 0 { assert r.s.sessions.any({ x => x.waiting.len() > 0 }) || r.late.len() > before; continue }
+            let fault = try r_status(a)
+            // Without a continuation point and with a used number there's nothing to find, but the request was understood.
+            assert fault is .Err(_) || fault == .Ok(balaur.status.BAD_MESSAGE_NOT_AVAILABLE)
+            h_sound(r)
+        }
+    }
+}
+
+/// Numbers from a seed.
+priv struct Dice { priv seed: u64, priv at: u64 = 0 }
+
+priv fn h_roll(mut d: Dice, below: u64) -> u64 {
+    d.at += 1
+    let b = std.rand.stream_bytes(d.seed * 1_000_003 + d.at, 4)
+    (b[0].to_u64() | b[1].to_u64() << 8 | b[2].to_u64() << 16 | b[3].to_u64() << 24) % below
+}
+
+priv fn h_damage(mut d: Dice, body: Vec<u8>, from: u64) -> Vec<u8> {
+    let out = body.clone()
+    let odd: [u8; 8] = [0, 1, 2, 0x7f, 0x80, 0xff, 13, 24]
+    for _ in 0..1 + h_roll(mut d, 4) {
+        if out.len() <= from { break }
+        let i = from + h_roll(mut d, out.len() - from)
+        match h_roll(mut d, 5) {
+            0 | 1 => out[i] = odd[h_roll(mut d, 8)]
+            2 => out[i] = h_roll(mut d, 256).to_u8()
+            3 => for n in 0..8u64 { if i + n < out.len() { out[i + n] = if n == 7 { 0x7f } else { 0xff } } }
+            _ => { let rest = out[i..out.len()].to_vec(); out.truncate(i); out.push(h_roll(mut d, 256).to_u8()); out.append_move(move rest) }
+        }
+    }
+    out
+}
+
+test "damaged requests, thousands of them, leave the server as sound as before" {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+        let r = r_new(h_config())?
+        let d = Dice { seed: 5 }
+        let (id, items) = h_ready(mut r)?
+        let understood: u64 = 0
+        for round in 0..6000u64 {
+            // The session or the subscription may have gone.
+            if !r.s.subscriptions.any({ x => x.id == id && !is_orphan(x) }) || round % 200 == 0 {
+                while r.s.sessions.len() > 1 { end_session(mut r.s, balaur.Now { ns: r.ns }, 0, false) }
+                let (a, b) = h_ready(mut r)?
+                id = a
+                items = b
+            }
+            let all = h_requests(r, id, items)?
+            let k = h_roll(mut d, all.len())
+            // Mostly behind the header with the session's token, or nothing would get far.
+            let token = h_bytes(balaur.ua.CloseSessionRequest { request_header: r_header(r) })?.len() - 1
+            let from = if h_roll(mut d, 10) == 0 { 0 } else { token }
+            let body = if h_roll(mut d, 8) == 0 { all[k].clone() } else { h_damage(mut d, all[k], from) }
+            let a = h_handle(mut r, body)
+            if a.len() > 0 && (try r_status(a)) is .Err(_) { understood += 1 }
+            if round % 3 == 0 {
+                // Also hours, and back to small steps.
+                r.ns += if h_roll(mut d, 50) == 0 { 3_600_000 * T_MS } else { h_roll(mut d, 400) * T_MS }
+                let now = balaur.Now { ns: r.ns }
+                expire_sessions(mut r.s, now)
+                run_subscriptions(mut r.s, now)
+                r_collect(mut r)
+            }
+            for (_, body) in std.mem.replace(mut r.late, []) { assert body.len() > 4 }
+            h_sound(r)
+        }
+        // So they weren't all refused at the door.
+        assert understood > 1000
+    }
+}

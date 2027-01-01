@@ -20,6 +20,20 @@ pub linear enum Wire {
     Handle(u64)
 }
 
+/// For a `Link` of another package that keeps its streams itself and numbers them.
+pub fn Wire.handle(number: u64) -> Wire { .Handle(number) }
+
+/// What `Wire.handle` got; `.None` for a socket.
+pub fn Wire.number(w: Wire) -> Option<u64> { match w { .Handle(n) => .Some(n), .Socket(_) => .None } }
+
+/// Closes the socket, if there is one.
+pub fn Wire.end(move w: Wire) needs { std.sys.Net } {
+    match move w {
+        .Handle(_) => {}
+        .Socket(fd) => std.sys.Net.close_quiet(move fd)
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub struct Turn {
     pub sent: u64
@@ -93,12 +107,7 @@ pub layer Link.Tcp: Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys
         }
     }
 
-    fn close(move wire: Wire) {
-        match move wire {
-            .Handle(_) => {}
-            .Socket(fd) => std.sys.Net.close_quiet(move fd)
-        }
-    }
+    fn close(move wire: Wire) { wire.end() }
 }
 
 priv fn addresses(host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } fails { LinkError } {
