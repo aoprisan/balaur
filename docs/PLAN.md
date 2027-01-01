@@ -100,3 +100,4 @@ AWS-LC stays the one to use. Results and limits: `docs/phase6.md`. Nothing was p
 - [x] Pausing single items of a subscription
 - [x] Values from text, in the type of the variable; example: `write`
 - [x] `find_servers`, registered nodes, parts of arrays
+- [x] 0.3.0: all of these together

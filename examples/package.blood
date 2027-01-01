@@ -1,6 +1,6 @@
 Package {
     name: "examples"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     // No symbols of its own; needed to provide `balaur_awslc.AwsLc` outside of `main`.
     ffi: Ffi { symbols: [] }
