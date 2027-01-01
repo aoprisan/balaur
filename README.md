@@ -26,7 +26,7 @@ blood run examples.subscribe.main -- opc.tcp://localhost:4840 60 /0:Server/0:Ser
 ```
 
 It prints each change for a minute, and reconnects if the connection breaks. Node ids such as `"ns=2;s=Pump"` work, too.
-Structures that only the server knows are shown with their fields by `browse`; [types](docs/types.md) tells how to read and write them.
+Structures that only the server knows are shown with their fields; [types](docs/types.md) tells how to read and write them.
 
 ```sh
 blood run examples.write.main -- opc.tcp://localhost:4840 /2:Hall/2:Pump Speed=2.5 Mode=Service
@@ -46,7 +46,7 @@ says that the server isn't trusted; [phase5](docs/phase5.md) tells what to do th
 Without security, `balaur` is enough:
 
 ```sh
-blood pkg add github:aoprisan/balaur@v0.2.0 --path=balaur --caps Clock,Net,Random
+blood pkg add github:aoprisan/balaur@v0.3.0 --path=balaur --caps Clock,Net,Random
 ```
 
 For encrypted connections, write the packages into `package.blood` and run `blood pkg lock`:
@@ -58,15 +58,25 @@ Package {
     // Lets functions outside of `main` provide `balaur_awslc.AwsLc`.
     ffi: Ffi { symbols: [] }
     deps: [
-        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.2.0", path: "balaur" }, caps: [.Clock, .Net, .Random] },
-        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.2.0", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
-        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.2.0", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
+        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.3.0", path: "balaur" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.3.0", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.3.0", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
     ]
     grants: [Grant { via: ["balaur_certs", "tls"], source: .Blood, caps: [.Fs] }]
 }
 ```
 
 v0.1.0 doesn't work as a dependency: it didn't declare the capabilities that it needs.
+
+New in 0.3.0:
+
+- Structures, enumerations and option sets that only the server knows: [types](docs/types.md).
+- Values and arrays from text in the type of the variable (`TypeBook.parse`, `parse_array`), node ids and paths from text, and the example `write`.
+- Login with a user certificate: [phase5](docs/phase5.md).
+- `find_servers`, registered nodes, parts of arrays, deadband filters, and pausing single items of a subscription.
+
+What may need a change in your program: a `match` on `Identity` needs the new `.Certificate`, and a `UaCrypto` layer of
+your own needs `user_certificate` and `user_sign`, which can just fail with `.Unsupported`.
 
 New in 0.2.0: revocation lists, see [revocation](docs/revocation.md). If you call `balaur_certs.check` yourself, it
 now takes the lists, too, and a `match` on `TrustError` needs the new `.Revoked`.
@@ -82,6 +92,7 @@ now takes the lists, too, and a `match` on `TrustError` needs the new `.Revoked`
 | Basic256Sha256; SignAndEncrypt | Eclipse Milo | as above | the same, with passwords: passed |
 
 With a certificate from a CA and its revocation lists: asyncua and open62541, passed.
+Structures that only the server knows: all three, without security, passed.
 
 What exactly was tested: [docs/interop.md](docs/interop.md).
 
