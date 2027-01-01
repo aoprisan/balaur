@@ -26,6 +26,8 @@ pub shareable service Nodes {
     fn write(caller: Caller, node: balaur.NodeId, value: balaur.DataValue) fails { balaur.StatusCode }
     /// What this user may do with a node that has the access level `level`: that, or less.
     fn access(_caller: Caller, _node: balaur.NodeId, level: u8) -> u8 { level }
+    /// Whether this user gets to know the events and alarms of this source, which is null for an event without one.
+    fn hears(_caller: Caller, _source: balaur.NodeId) -> bool { true }
 }
 
 /// The program's side of `Nodes.Memory`.

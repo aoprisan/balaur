@@ -166,7 +166,7 @@ balaur's client also stayed away until its session had ended, and took the subsc
 - A value that doesn't fit into any message that the client takes arrives as the status `Bad_ResponseTooLarge`, so that it doesn't hold up the others.
 - Subscriptions outlive their session until their lifetime ends, at most `max_lifetime_ms`. Only the same user can take one over. Anonymous clients need
   the same certificate for that, so without security they can't, and balaur's client creates a new one.
-- **Not there:** triggering (SetTriggering gets `Bad_ServiceUnsupported`), deadbands in percent, events and alarms. Items for events are refused rather than left silent.
+- **Not there:** triggering (SetTriggering gets `Bad_ServiceUnsupported`), deadbands in percent. Events came with S7.
 - **Found on the way:** a client's `maxResponseMessageSize` was stored but not applied. Now a longer response becomes `Bad_ResponseTooLarge`.
 
 ### S5: hardening, then a release
@@ -208,7 +208,38 @@ Done, except for the Compliance Test Tool, which nobody here has. So whether the
 - If the client names the type's method, but the object has one of its own with the same name, that one runs, with its own rights.
 - **Not there:** optional arguments (HasOptionalInputArgumentDescription), diagnostic texts, and the standard's own methods on the Server object, such as GetMonitoredItems.
 
-Later, if wanted: events and alarms, structures of the program's own, loading a node set from a file.
+### S7: events and alarms
+
+- [x] Events from the program, with filters, through all objects above their source
+- [x] Alarms: acknowledge, confirm, comment, switch off and on, and ConditionRefresh
+- [x] The example `serve` has both, and balaur's own `alarms` shows them
+- [x] Interop with all three clients, and with balaur's own
+
+```blood
+s.event_source(tank, level)?              // who watches the tank gets the events of its level
+server.report(now, Event { event_type, source: level, message: "..", severity: 100 })?
+server.add_alarm(now, AlarmInfo { condition, name: "High", alarm_type, source: level })?
+server.set_alarm(now, condition, AlarmChange { active: true, severity: 600, message: ".." })?
+```
+
+- **The program's loop reports, between two calls of `Host.turn`.** A method runs in the middle of the server and can't reach it, so it leaves a note for the loop, like
+  `Pending` in `interop/server/main.blood`.
+- `set_alarm` may be called as often as the program likes: it makes an event only if something has changed. Give a limit two thresholds, or a value close to it raises the
+  alarm again and again. `AddressSpace.event_type` makes event types of the program's own, with fields.
+- An object reports events if it's the Server, or if `event_source` has made it one; others get `Bad_NotSupported`. `Nodes.hears` decides which user gets the events of which source, and
+  `Methods.handles` who may acknowledge and so on. By default everybody hears everything and may do all but switch an alarm off and on.
+- Filters can use all comparisons, `Like`, `Between`, `InList`, `OfType`, `And`, `Or` and `Not`. **`Cast`, `BitwiseAnd` and `BitwiseOr` are missing**, though the specification allows them
+  for events; they get `Bad_FilterOperatorUnsupported`. A filter has limits: `max_filter_elements`, 16 KiB, and a number of steps for each event.
+- **Events are lost only in an item's queue, and that is marked** with an event of the type EventQueueOverflowEventType. If a condition's event was among them, a RefreshRequired follows.
+- ConditionRefresh fills at most half of a queue at a time and goes on when the client has taken that, so it doesn't push out what is new.
+- Only a condition's newest event can be acknowledged, confirmed or commented on; an older one gets `Bad_EventIdUnknown`.
+- Fields that the standard calls mandatory, but that the program doesn't give in `fields`, such as the limits of a limit alarm, are null.
+- **Different from the standard:** ClientUserId is `certificate` and the thumbprint for users with a certificate. It should be the subject's name, which the server can't read without a
+  parser for certificates.
+- **Not there:** branches, which would keep an older state that nobody has acknowledged; shelving, suppressing and silencing; audit events; conditions as nodes to browse; a history.
+  **The state of alarms is gone when the program ends.** One that is active is reported anew after the start, and has to be acknowledged again.
+
+Later, if wanted: structures of the program's own, loading a node set from a file.
 
 ## What is harder than in the client
 

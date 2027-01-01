@@ -166,7 +166,7 @@ priv fn descriptive(s: Server, who: Caller, at: u64, attribute: u32) -> balaur.V
     if kind is .Object { event_notifier } && attribute == balaur.ids.ATTRIBUTE_EVENT_NOTIFIER { return .Byte(event_notifier) }
     if kind is .Method(info) {
         if attribute == balaur.ids.ATTRIBUTE_EXECUTABLE { return .Boolean(info.executable) }
-        if attribute == balaur.ids.ATTRIBUTE_USER_EXECUTABLE { return .Boolean(info.executable && Methods.allows(who, node.id)) }
+        if attribute == balaur.ids.ATTRIBUTE_USER_EXECUTABLE { return .Boolean(info.executable && (node.id.namespace_index == 0 || Methods.allows(who, node.id))) }
     }
     if kind is .Variable(info) | .VariableType { info, .. } {
         if attribute == balaur.ids.ATTRIBUTE_DATA_TYPE { return .NodeId(info.data_type.clone()) }

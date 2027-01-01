@@ -67,6 +67,16 @@ asyncua has no methods for acknowledging, and its condition is of ConditionType 
 `call`, `alarms` and `check` were run against all three. open62541 is built with its full namespace 0 and its
 support for alarms, which it calls experimental.
 
+## Events and alarms of balaur's server
+
+`just interop-server`, next to everything else that it runs. The server has one object that reports events, an event type of its own and one alarm.
+
+1. balaur's client does the same as with open62541 above.
+2. asyncua reads the fields of the event type from the server's nodes and watches only that type, then makes 30 events for a queue of 10: one of the 11 that arrive says that
+   others were lost. Then it refreshes, acknowledges and confirms the alarm.
+3. open62541 filters by severity and with `Like`. Acknowledging twice is refused.
+4. Milo sees the same event of the alarm again in a refresh, between its start and its end.
+
 ## What phase 4 runs
 
 One session writes a variable, another watches it, with an interval of 100 ms:

@@ -1,0 +1,391 @@
+/// Events (Part 3, 4.7; Part 4, 7.22.3): what a program reports, and its way into the queues of those who watch. Conditions, which have a state, are in
+/// `conditions.blood`.
+namespace balaur_server
+
+/// Something that happened, for `Server.report`.
+@derive(Eq, Show)
+pub struct Event {
+    /// A type of events that isn't one of conditions. Your own ones come from `AddressSpace.event_type`.
+    pub event_type: balaur.NodeId = balaur.NodeId { id: .Numeric(2041) }
+    /// The object or variable that it's about. Clients that watch an object get the events of everything below it, by the references that
+    /// `AddressSpace.event_source` adds. Null if there's none: then only those who watch the Server object get it.
+    pub source: balaur.NodeId = balaur.NodeId {}
+    /// For people. Without it, it's the display name of the source.
+    pub source_name: str = ""
+    pub message: str
+    /// From 1, for information only, to 1000, for a catastrophe.
+    pub severity: u16
+    /// When it happened. Without it, it's now.
+    pub time: balaur.DateTime = balaur.DATE_TIME_MIN
+    /// What events of this type have besides, such as `2:Speed` or `2:Pump/2:Speed`, where the number before a name is its namespace. What's missing is null.
+    pub fields: Vec<(str, balaur.Variant)> = []
+}
+
+/// What is wrong with an event or an alarm.
+@derive(Eq, Show)
+pub enum EventError {
+    /// There's no such type, or the server itself makes events of this type, or it's one of alarms and has to be the other way round.
+    BadType
+    /// There's no such node, or it's neither an object nor a variable.
+    BadSource
+    /// Not from 1 to 1000.
+    BadSeverity
+    /// Events of this type don't have this field, or the server fills it in, or the value has another type.
+    BadField(str)
+    /// More than 64 KiB of fields.
+    TooLarge
+    /// The id belongs to a node or to another alarm.
+    Duplicate
+    /// The id has a namespace that this address space doesn't have, or the one of the specification.
+    BadNamespace
+    /// More than `ServerConfig.max_alarms`.
+    TooMany
+    /// There's no such alarm.
+    UnknownAlarm
+}
+
+/// An event with all its fields, by their paths as `key_of` writes them.
+priv struct Happening {
+    /// Place of its type.
+    priv kind: u64
+    priv source: balaur.NodeId
+    /// Place of the source, if there's one.
+    priv from: Option<u64>
+    priv condition: Option<balaur.NodeId> = .None
+    priv fields: Map<str, balaur.Variant>
+}
+
+/// An event as one item wants it, on its way to the client.
+priv struct Told {
+    priv values: Vec<balaur.Variant>
+    /// About as many bytes as it has in a message.
+    priv size: u64
+    /// Says that something was lost, and is in addition to what the queue has room for.
+    priv is_marker: bool = false
+    /// Without it the client would have a wrong idea of the conditions.
+    priv of_condition: bool = false
+}
+
+/// Most bytes of the fields of one event.
+priv const MAX_EVENT: u64 = 65_536
+/// A queue for events has at least so much room, if `max_queue` has.
+priv const LEAST_EVENTS: u64 = 10
+/// What fits into a field whatever the limits are.
+priv const SMALL_FIELD: u64 = 64
+
+/// Tells everybody who watches for it.
+pub fn Server.report(mut s: Server, now: balaur.Now, event: Event) needs { Nodes } fails { EventError } {
+    let kind = place(s.space, event.event_type) ?? { fail .BadType }
+    if !is_a(s.space, kind, ns0(balaur.ids.BASE_EVENT_TYPE)) || is_a(s.space, kind, ns0(balaur.ids.CONDITION_TYPE)) { fail .BadType }
+    for id in OWN_EVENTS { if event.event_type == ns0(id) { fail .BadType } }
+    if event.severity == 0 || event.severity > 1000 { fail .BadSeverity }
+    let from = source_place(s, event.source)?
+    let name = source_name(s, from, event.source_name)
+    let h = new_event(mut s, now, kind, event.source, from, name, event.message, event.severity)
+    if event.time != balaur.DATE_TIME_MIN { h.fields.insert(TIME.clone(), .DateTime(event.time)) }
+    let more = checked_fields(mut s, h, event.fields)?
+    add_fields(mut h, more)?
+    spread(mut s, now, h)
+}
+
+priv const OWN_EVENTS: [u32; 4] = [
+    balaur.ids.EVENT_QUEUE_OVERFLOW_EVENT_TYPE
+    balaur.ids.REFRESH_START_EVENT_TYPE
+    balaur.ids.REFRESH_END_EVENT_TYPE
+    balaur.ids.REFRESH_REQUIRED_EVENT_TYPE
+]
+
+priv const TIME: str = "0:4:Time/"
+
+/// The key of a path that has only names of namespace 0.
+priv fn key0(path: str) -> str {
+    let out = ""
+    for name in path.split("/") { out.push("0:${name.len()}:$name/") }
+    out
+}
+
+priv fn source_place(s: Server, source: balaur.NodeId) -> Option<u64> fails { EventError } {
+    if is_null(source) { return .None }
+    let at = place(s.space, source) ?? { fail .BadSource }
+    if !(s.space.nodes[at].kind is .Object { .. } | .Variable(_)) { fail .BadSource }
+    .Some(at)
+}
+
+priv fn source_name(s: Server, from: Option<u64>, given: str) -> str {
+    if !given.is_empty() { return given.clone() }
+    if from is .Some(at) { (s.space.nodes[at].display_name.text ?? "").clone() } else { "" }
+}
+
+/// No other event has it, not even of this server after a restart.
+priv fn new_event_id(mut s: Server) -> Vec<u8> {
+    s.event_count += 1
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(s.event_prefix)
+    out.push_u64_le(s.event_count)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn new_event(mut s: Server, now: balaur.Now, kind: u64, source: balaur.NodeId, from: Option<u64>, name: str, message: str, severity: u16) -> Happening {
+    let fields: Map<str, balaur.Variant> = Map.new()
+    fields.insert(key0("EventId"), .ByteString(.Some(new_event_id(mut s))))
+    fields.insert(key0("EventType"), .NodeId(s.space.nodes[kind].id.clone()))
+    fields.insert(key0("SourceNode"), .NodeId(source.clone()))
+    fields.insert(key0("SourceName"), .Text(.Some(name.clone())))
+    fields.insert(TIME.clone(), .DateTime(now.wall))
+    fields.insert(key0("ReceiveTime"), .DateTime(now.wall))
+    fields.insert(key0("Message"), .LocalizedText(balaur.LocalizedText.new(message)))
+    fields.insert(key0("Severity"), .UInt16(severity))
+    Happening { kind, source: source.clone(), from, fields }
+}
+
+/// The program's own fields for an event, by key.
+priv fn checked_fields(mut s: Server, h: Happening, fields: [(str, balaur.Variant)]) -> Vec<(str, balaur.Variant)> fails { EventError } {
+    learn_fields(mut s)
+    let out: Vec<(str, balaur.Variant)> = []
+    for (path, value) in fields {
+        let operand = balaur.event_field(path) catch { _ => fail .BadField(path.clone()) }
+        let key = key_of(operand.browse_path ?? []) ?? { fail .BadField(path.clone()) }
+        let at = declared_for(s, h.kind, key) ?? { fail .BadField(path.clone()) }
+        let .Variable(info) = s.space.nodes[at].kind else { fail .BadField(path.clone()) }
+        if h.fields.lookup(key) is .Some(_) { fail .BadField(path.clone()) }
+        if !(value is .Empty) { check_type(s, info, value) catch { _ => fail .BadField(path.clone()) } }
+        out.push((key, value.clone()))
+    }
+    out
+}
+
+priv fn add_fields(mut h: Happening, more: [(str, balaur.Variant)]) fails { EventError } {
+    for (key, value) in more { h.fields.insert(key.clone(), value.clone()) }
+    let size: u64 = 0
+    for (_, value) in h.fields.entries() { size += field_size(value, balaur.Limits {}) ?? { fail .TooLarge } }
+    if size > MAX_EVENT { fail .TooLarge }
+}
+
+/// Encoded bytes. `.None` if it can't be encoded.
+priv fn field_size(v: balaur.Variant, limits: balaur.Limits) -> Option<u64> {
+    let e = balaur.Encoder.new(limits)
+    if (try balaur.Codec.encode(v, mut e)) is .Err(_) { return .None }
+    let n = e.len()
+    if (try e.finish()) is .Err(_) { return .None }
+    .Some(n)
+}
+
+// ---- to those who watch
+
+/// Gives an event to every item that wants it.
+priv fn spread(mut s: Server, now: balaur.Now, h: Happening) needs { Nodes } {
+    let above: Vec<u64> = if h.from is .Some(at) { notifiers_of(s.space, at) } else { [] }
+    // All events of the server are there (Part 3, 7.17).
+    if place(s.space, ns0(balaur.ids.SERVER)) is .Some(root) { above.push(root) }
+    for k in 0..s.subscriptions.len() {
+        if !s.subscriptions[k].items.any({ x => x.is_event && x.mode != .Disabled }) { continue }
+        if !Nodes.hears(s.subscriptions[k].who, h.source) { continue }
+        for i in 0..s.subscriptions[k].items.len() {
+            let x = s.subscriptions[k].items[i]
+            if !x.is_event || x.mode == .Disabled || !above.contains(x.at) || !passes(s, h, x.wishes.tests) { continue }
+            offer(mut s, now, k, i, h)
+        }
+    }
+}
+
+priv fn told_of(s: Server, h: Happening, clauses: [Clause]) -> Told {
+    let limits = limits_of(s)
+    let values: Vec<balaur.Variant> = []
+    let size = AROUND_VALUE
+    for c in clauses {
+        let v = field_of(s, h, c)
+        let n = field_size(v, limits) ?? { v = .StatusCode(balaur.status.BAD_ENCODING_LIMITS_EXCEEDED); SMALL_FIELD }
+        // The same large field can be asked for again and again.
+        if n > SMALL_FIELD && size + n > 4 * MAX_EVENT { v = .StatusCode(balaur.status.BAD_ENCODING_LIMITS_EXCEEDED); n = SMALL_FIELD }
+        size += n
+        values.push(v)
+    }
+    Told { values, size, of_condition: h.condition is .Some(_) }
+}
+
+/// The same event without its large fields, or if that isn't enough, without any. The client sees that it happened.
+priv fn shrink(mut t: Told, room: u64) {
+    for most in [SMALL_FIELD, 0] {
+        if t.size <= room { return }
+        t.size = AROUND_VALUE
+        for i in 0..t.values.len() {
+            let n = field_size(t.values[i], balaur.Limits {}) ?? SMALL_FIELD + 1
+            if n > most && !(t.values[i] is .Empty) { t.values[i] = .StatusCode(balaur.status.BAD_ENCODING_LIMITS_EXCEEDED); n = 5 }
+            t.size += n
+        }
+    }
+}
+
+/// Puts an event into the queue of one item, without asking its where clause.
+priv fn offer(mut s: Server, now: balaur.Now, k: u64, i: u64, h: Happening) {
+    let t = told_of(s, h, s.subscriptions[k].items[i].wishes.clauses)
+    put_in(mut s, now, k, i, t)
+}
+
+/// An event that the server makes about the queue or a refresh.
+priv fn own_event(mut s: Server, now: balaur.Now, id: u32, message: str) -> Happening {
+    let server = ns0(balaur.ids.SERVER)
+    let from = place(s.space, server)
+    let kind = place(s.space, ns0(id)) ?? 0
+    new_event(mut s, now, kind, server, from, "Server", message, 100)
+}
+
+priv fn put_in(mut s: Server, now: balaur.Now, k: u64, i: u64, move t: Told) {
+    let all = all_bytes(s)
+    let (held, kept) = (s.subscriptions[k].held, s.subscriptions[k].kept)
+    let room = std.num.min<u64>(std.u64.saturating_sub(s.config.max_value_bytes, held + kept), std.u64.saturating_sub(s.config.max_all_bytes, all))
+    shrink(mut t, room)
+    let full = all >= s.config.max_all_bytes || held >= s.config.max_queued_bytes
+    let waiting = s.subscriptions[k].items[i].told.len() - s.subscriptions[k].items[i].markers
+    if waiting == 0 || waiting < s.subscriptions[k].items[i].room && !full {
+        s.subscriptions[k].held += t.size
+        s.subscriptions[k].items[i].told.push_back(t)
+        return
+    }
+    if s.subscriptions[k].items[i].discard_oldest {
+        s.subscriptions[k].held += t.size
+        s.subscriptions[k].items[i].told.push_back(t)
+        drop_events(mut s, now, k, i, waiting)
+        return
+    }
+    if t.of_condition { s.subscriptions[k].items[i].missed = true }
+    say_overflow(mut s, now, k, i, false)
+}
+
+/// Discards the oldest or the newest events until only `room` are left, and leaves the event that says so in their place (Part 4, 7.22.3).
+priv fn drop_events(mut s: Server, now: balaur.Now, k: u64, i: u64, room: u64) {
+    let oldest = s.subscriptions[k].items[i].discard_oldest
+    let lost = false
+    while s.subscriptions[k].items[i].told.len() - s.subscriptions[k].items[i].markers > room {
+        let gone = (if oldest { s.subscriptions[k].items[i].told.pop_front() } else { s.subscriptions[k].items[i].told.pop_back() }) ?? { break }
+        s.subscriptions[k].held -= gone.size
+        if gone.is_marker { s.subscriptions[k].items[i].markers -= 1 }
+        if gone.of_condition { s.subscriptions[k].items[i].missed = true }
+        lost = true
+    }
+    if lost { say_overflow(mut s, now, k, i, oldest) }
+}
+
+priv fn say_overflow(mut s: Server, now: balaur.Now, k: u64, i: u64, in_front: bool) {
+    let next = if in_front { s.subscriptions[k].items[i].told.front() } else { s.subscriptions[k].items[i].told.back() }
+    if next is .Some(t) && t.is_marker { return }
+    put_marker(mut s, now, k, i, in_front, balaur.ids.EVENT_QUEUE_OVERFLOW_EVENT_TYPE, "Events were lost, because the queue was full")
+}
+
+priv fn put_marker(mut s: Server, now: balaur.Now, k: u64, i: u64, in_front: bool, id: u32, message: str) {
+    let h = own_event(mut s, now, id, message)
+    let t = told_of(s, h, s.subscriptions[k].items[i].wishes.clauses)
+    t.is_marker = true
+    s.subscriptions[k].held += t.size
+    s.subscriptions[k].items[i].markers += 1
+    if in_front { s.subscriptions[k].items[i].told.push_front(t) } else { s.subscriptions[k].items[i].told.push_back(t) }
+}
+
+/// The next event for the client. Once it has taken everything after a loss of conditions, it has to ask for them anew (Part 9, 5.11.4).
+priv fn next_told(mut s: Server, now: balaur.Now, k: u64, i: u64) -> Option<Told> {
+    if s.subscriptions[k].items[i].told.len() == 0 && wants_refresh(s.subscriptions[k].items[i]) {
+        s.subscriptions[k].items[i].missed = false
+        put_marker(mut s, now, k, i, false, balaur.ids.REFRESH_REQUIRED_EVENT_TYPE, "Conditions were lost")
+    }
+    let t = s.subscriptions[k].items[i].told.pop_front() ?? { return .None }
+    if t.is_marker { s.subscriptions[k].items[i].markers -= 1 }
+    s.subscriptions[k].held -= t.size
+    .Some(t)
+}
+
+priv fn put_back(mut s: Server, k: u64, i: u64, move t: Told) {
+    if t.is_marker { s.subscriptions[k].items[i].markers += 1 }
+    s.subscriptions[k].held += t.size
+    s.subscriptions[k].items[i].told.push_front(t)
+}
+
+/// While a refresh is going on, the client couldn't start another one.
+priv fn wants_refresh(x: Item) -> bool { x.missed && !x.refreshing }
+
+priv fn forget_events(mut s: Server, k: u64, i: u64) {
+    while s.subscriptions[k].items[i].told.pop_front() is .Some(t) { s.subscriptions[k].held -= t.size }
+    s.subscriptions[k].items[i].markers = 0
+    s.subscriptions[k].items[i].missed = false
+    s.subscriptions[k].items[i].refreshing = false
+}
+
+// ---- refresh
+
+/// Conditions to look at in one tick, for all refreshes together.
+priv const MAX_REFRESHED: u64 = 1000
+
+/// Repeats the conditions that matter now, for all event items of a subscription or for one of them (Part 9, 5.5.7 and 5.5.8).
+priv fn refresh(mut s: Server, now: balaur.Now, session: balaur.NodeId, subscription: u32, only: Option<u32>) fails { balaur.StatusCode } {
+    let k = s.subscriptions.find_index({ x => x.id == subscription }) ?? { fail balaur.status.BAD_SUBSCRIPTION_ID_INVALID }
+    if !owns(session, s.subscriptions[k]) { fail balaur.status.BAD_USER_ACCESS_DENIED }
+    let chosen: Vec<u64> = []
+    if only is .Some(id) {
+        let i = item_at(s.subscriptions[k], id) ?? { fail balaur.status.BAD_MONITORED_ITEM_ID_INVALID }
+        if !s.subscriptions[k].items[i].is_event { fail balaur.status.BAD_MONITORED_ITEM_ID_INVALID }
+        chosen.push(i)
+    } else { for i in 0..s.subscriptions[k].items.len() { chosen.push(i) } }
+    chosen.retain({ i => s.subscriptions[k].items[i].is_event && s.subscriptions[k].items[i].mode != .Disabled })
+    if chosen.len() == 0 { fail balaur.status.BAD_NOTHING_TO_DO }
+    if s.subscriptions[k].items.any({ x => x.refreshing }) { fail balaur.status.BAD_REFRESH_IN_PROGRESS }
+    hear(mut s.subscriptions[k].publisher)
+    let start = own_event(mut s, now, balaur.ids.REFRESH_START_EVENT_TYPE, "Refresh starts")
+    let end = new_event_id(mut s)
+    for i in chosen {
+        // What was lost until now comes again.
+        s.subscriptions[k].items[i].missed = false
+        let t = told_of(s, start, s.subscriptions[k].items[i].wishes.clauses)
+        t.of_condition = true
+        put_in(mut s, now, k, i, t)
+        s.subscriptions[k].items[i].refreshing = true
+        s.subscriptions[k].items[i].refresh_at = 0
+        s.subscriptions[k].items[i].refresh_end = end.clone()
+    }
+}
+
+/// Room for conditions that come again. Half of the queue is for what happens in the meantime.
+priv fn can_go_on(s: Server, k: u64, i: u64) -> bool {
+    let x = s.subscriptions[k].items[i]
+    x.refreshing && (x.told.len() == 0 || x.told.len() < x.room / 2 && s.subscriptions[k].held < s.config.max_queued_bytes / 2)
+}
+
+priv fn is_refreshing(s: Server, k: u64) -> bool {
+    for i in 0..s.subscriptions[k].items.len() { if can_go_on(s, k, i) { return true } }
+    false
+}
+
+priv fn run_refreshes(mut s: Server, now: balaur.Now) needs { Nodes } {
+    let left = MAX_REFRESHED
+    let n = s.subscriptions.len()
+    let start = if s.refresh_turn < n { s.refresh_turn } else { 0 }
+    for step in 0..n {
+        let k = (start + step) % n
+        for i in 0..s.subscriptions[k].items.len() {
+            while can_go_on(s, k, i) {
+                if left == 0 { s.refresh_turn = k + 1; return }
+                left -= 1
+                refresh_next(mut s, now, k, i)
+            }
+        }
+    }
+}
+
+/// One condition, or the end.
+priv fn refresh_next(mut s: Server, now: balaur.Now, k: u64, i: u64) needs { Nodes } {
+    let at = s.subscriptions[k].items[i].refresh_at
+    if at >= s.alarms.len() {
+        s.subscriptions[k].items[i].refreshing = false
+        let h = own_event(mut s, now, balaur.ids.REFRESH_END_EVENT_TYPE, "Refresh ends")
+        h.fields.insert(key0("EventId"), .ByteString(.Some(s.subscriptions[k].items[i].refresh_end.clone())))
+        let t = told_of(s, h, s.subscriptions[k].items[i].wishes.clauses)
+        t.of_condition = true
+        put_in(mut s, now, k, i, t)
+        return
+    }
+    s.subscriptions[k].items[i].refresh_at = at + 1
+    let .Some(h) = s.alarms[at].last else { return }
+    if !is_retained(s.alarms[at]) || !Nodes.hears(s.subscriptions[k].who, h.source) { return }
+    let node = s.subscriptions[k].items[i].at
+    let everything = s.space.nodes[node].id == ns0(balaur.ids.SERVER)
+    if !everything && !(if h.from is .Some(from) { notifiers_of(s.space, from).contains(node) } else { false }) { return }
+    if passes(s, h, s.subscriptions[k].items[i].wishes.tests) { offer(mut s, now, k, i, h) }
+}

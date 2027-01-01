@@ -40,7 +40,7 @@ analysis, and a server that lies in its values. Also enough computers to use up 
 | Subscriptions | `balaur/sequence.blood`, `subscription.blood` | nothing lost without a notice |
 | The server's channel | `balaur/server_channel.blood`, `proofs.blood` | the order of trusting, decrypting and verifying; tokens; what a stranger can cost |
 | The server's sessions and logins | `balaur_server/session.blood`, `users.blood`, `handle.blood` | tokens, moving to another channel, delays and lockout |
-| The server's services | `balaur_server/access.blood`, `browse.blood`, `methods.blood`, `items.blood`, `subscriptions.blood` | access rights, limits, lost values |
+| The server's services | `balaur_server/access.blood`, `browse.blood`, `methods.blood`, `items.blood`, `subscriptions.blood`, `filter.blood`, `events.blood`, `conditions.blood` | access rights, limits, lost values |
 | The server's loop | `balaur_server/host.blood` | one thread for everybody: whoever holds it up holds up all |
 
 `balaur_experimental_crypto` isn't meant to be used and needs no audit. `codegen/` only matters for its output,
@@ -70,7 +70,9 @@ And for the server:
 14. Everything that a client can make has a limit: connections, sessions, nodes in a request, continuation points, subscriptions, items,
     queues, bytes that wait, Publish requests, messages to send again, and late answers.
 15. A value that is dropped from a queue leaves the overflow bit behind, and a message that is dropped a gap in the numbers.
+    An event that is dropped leaves an EventQueueOverflowEventType.
 16. A refused login doesn't say whether the user exists. It comes after the same delay whatever was wrong. Only a login that can't be read has another code.
+17. A user gets events only from sources that `Nodes.hears` allows, also in a refresh. A filter costs a limited number of steps for each event.
 
 ## Checking it
 

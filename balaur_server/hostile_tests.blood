@@ -15,6 +15,35 @@ priv fn h_config() -> ServerConfig {
 
 priv fn h_bytes<T: balaur.Codec + balaur.Structure>(x: T) -> Vec<u8> fails { balaur.EncodeError } { balaur.encode_message(x, balaur.Limits {})? }
 
+/// The newest event of the alarm.
+priv fn h_event_id(r: Raw) -> balaur.Variant {
+    if r.s.alarms.len() > 0 && r.s.alarms[0].last is .Some(h) { h.fields.lookup(key0("EventId")) ?? .Empty } else { .Empty }
+}
+
+/// A filter with every kind of operand, and most operators.
+priv fn h_filter() -> balaur.ExtensionObject {
+    f_pack(balaur.ua.EventFilter {
+        select_clauses: .Some([f_field("EventId"), f_field("EventType"), f_field("Message"), f_field("SourceName", 2041, 13, "0:2"), f_field("AckedState/Id", 2881), f_field("Nothing")]),
+        where_clause: f_where([
+            (.Or, [f_element(1), f_element(2)]), (.OfType, [f_literal(.NodeId(ns0(2782)))]), (.And, [f_element(3), f_element(4)]),
+            (.Between, [f_pack(f_field("Severity")), f_number(1), f_number(1000)]), (.Not, [f_element(5)]), (.Like, [f_pack(f_field("SourceName")), f_literal(.Text(.Some("[a-c]%x_")))]),
+        ]),
+    })
+}
+
+/// An alarm, and now and then it happens.
+priv fn h_alarm(mut r: Raw) fails { EventError } {
+    r.s.add_alarm(balaur.Now { ns: 0 }, AlarmInfo { condition: t_id("Hot"), name: "Hot", source: t_id("Speed"), needs_confirm: true })?
+}
+
+priv fn h_happens(mut r: Raw, n: u64) needs { Nodes } {
+    let now = balaur.Now { ns: r.ns }
+    for k in 0..n {
+        let change = AlarmChange { active: k % 2 == 0, severity: (1 + n * 7 % 1000).to_u16(), message: "Hot $k" }
+        if (try r.s.set_alarm(now, t_id("Hot"), change)) is .Err(_) || (try r.s.report(now, Event { message: "x".repeat(k * 20), severity: 1 })) is .Err(_) { assert false }
+    }
+}
+
 /// One of each, all of them valid, with numbers at their ends.
 priv fn h_requests(r: Raw, subscription: u32, items: Vec<u32>) -> Vec<Vec<u8>> fails { balaur.EncodeError } {
     let h = r_header(r, 5000)
@@ -68,6 +97,23 @@ priv fn h_requests(r: Raw, subscription: u32, items: Vec<u32>) -> Vec<Vec<u8>> f
         h_bytes(balaur.ua.ActivateSessionRequest { request_header: h.clone() })?,
         h_bytes(balaur.ua.GetEndpointsRequest { request_header: h.clone(), endpoint_url: .Some(T_URL), profile_uris: .Some([.Some("x"), .None]) })?,
         h_bytes(balaur.ua.FindServersRequest { request_header: h.clone(), endpoint_url: .Some(T_URL), server_uris: .Some([.Some(T_URI), .None]) })?,
+        h_bytes(balaur.ua.CreateMonitoredItemsRequest { request_header: h.clone(), subscription_id: subscription, timestamps_to_return: .Both, items_to_create: .Some([
+            balaur.ua.MonitoredItemCreateRequest {
+                item_to_monitor: balaur.ua.ReadValueId { node_id: ns0(balaur.ids.SERVER), attribute_id: 12 }, monitoring_mode: .Reporting,
+                requested_parameters: balaur.ua.MonitoringParameters { client_handle: 9, filter: h_filter(), queue_size: most, discard_oldest: true },
+            },
+        ]) })?,
+        h_bytes(balaur.ua.ModifyMonitoredItemsRequest { request_header: h.clone(), subscription_id: subscription, timestamps_to_return: .Server, items_to_modify: .Some([
+            balaur.ua.MonitoredItemModifyRequest { monitored_item_id: 4, requested_parameters: balaur.ua.MonitoringParameters { filter: h_filter(), queue_size: 3 } },
+        ]) })?,
+        h_bytes(balaur.ua.CallRequest { request_header: h.clone(), methods_to_call: .Some([
+            balaur.ua.CallMethodRequest { object_id: ns0(2782), method_id: ns0(3875), input_arguments: .Some([.UInt32(subscription)]) },
+            balaur.ua.CallMethodRequest { object_id: ns0(2782), method_id: ns0(12912), input_arguments: .Some([.UInt32(subscription), .UInt32(4)]) },
+            balaur.ua.CallMethodRequest { object_id: t_id("Hot"), method_id: ns0(9111), input_arguments: .Some([h_event_id(r), .LocalizedText(balaur.LocalizedText.new("seen"))]) },
+            balaur.ua.CallMethodRequest { object_id: t_id("Hot"), method_id: ns0(9113), input_arguments: .Some([h_event_id(r), .LocalizedText(balaur.LocalizedText {})]) },
+            balaur.ua.CallMethodRequest { object_id: t_id("Hot"), method_id: ns0(9028), input_arguments: .Some([]) },
+        ]) })?,
+        // The last one, because then nothing works any more.
         h_bytes(balaur.ua.CloseSessionRequest { request_header: h.clone(), delete_subscriptions: false })?,
     ]
     all
@@ -90,6 +136,12 @@ priv fn h_ready(mut r: Raw) -> (u32, Vec<u32>) needs { Methods, Nodes, std.sys.R
     let _: balaur.ua.ActivateSessionResponse = balaur.decode_message(r_ask(mut r, balaur.ua.ActivateSessionRequest { request_header: r_header(r) })?, balaur.Limits {})?
     let id = r_subscribe(mut r, 100.0, 3, 30)?.subscription_id
     for name in ["Speed", "Any", "Table"] { r_watch(mut r, id, name)? }
+    let events = balaur.ua.MonitoredItemCreateRequest {
+        item_to_monitor: balaur.ua.ReadValueId { node_id: ns0(balaur.ids.SERVER), attribute_id: 12 }, monitoring_mode: .Reporting,
+        requested_parameters: balaur.ua.MonitoringParameters { client_handle: 1, queue_size: 10, filter: h_filter() },
+    }
+    let made: balaur.ua.CreateMonitoredItemsResponse = balaur.decode_message(r_ask(mut r, balaur.ua.CreateMonitoredItemsRequest { request_header: r_header(r), subscription_id: id, items_to_create: .Some([events]) })?, balaur.Limits {})?
+    assert (made.results ?? [])[0].monitored_item_id == 4
     r_publish(mut r, [])?
     (id, [1, 2, 3])
 }
@@ -110,10 +162,13 @@ priv fn h_sound(r: Raw) {
         let kept: u64 = 0
         let last: u32 = 0
         for i in w.items {
-            assert i.queue.len() <= i.room && i.room <= c.max_queue.to_u64() && i.id > last && i.sampling_ms >= 50.0
+            assert i.queue.len() <= i.room && i.room <= c.max_queue.to_u64() && i.id > last && (i.is_event || i.sampling_ms >= 50.0)
             last = i.id
             if i.last is .Some(k) { kept += k.size; assert i.queue.len() == 0 }
             for n in 0..i.queue.len() { if i.queue.get(n) is .Some(k) { held += k.size } }
+            let markers: u64 = 0
+            for n in 0..i.told.len() { if i.told.get(n) is .Some(t) { held += t.size; if t.is_marker { markers += 1 } } }
+            assert markers == i.markers && i.told.len() - markers <= i.room && (i.is_event || i.told.len() == 0)
         }
         assert held == w.held && kept == w.kept
         assert w.interval_ms >= 50.0 && w.publisher.lifetime >= 1 && w.publisher.lifetime <= w.publisher.max_lifetime
@@ -123,7 +178,9 @@ priv fn h_sound(r: Raw) {
 test "every request, cut short anywhere, is a decoding error, and whole it isn't" {
     provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Mixing() } {
         let r = r_new(h_config())?
-        for k in 0..25u64 {
+        h_alarm(mut r)?
+        h_happens(mut r, 1)
+        for k in 0..28u64 {
             r.s.sessions = []
             r.s.subscriptions = []
             let (id, items) = h_ready(mut r)?
@@ -172,9 +229,10 @@ test "damaged requests, thousands of them, leave the server as sound as before" 
     provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Mixing() } {
         let r = r_new(h_config())?
         let d = Dice { seed: 5 }
+        h_alarm(mut r)?
         let (id, items) = h_ready(mut r)?
         let understood: u64 = 0
-        for round in 0..6000u64 {
+        for round in 0..8000u64 {
             // The session or the subscription may have gone.
             if !r.s.subscriptions.any({ x => x.id == id && !is_orphan(x) }) || round % 200 == 0 {
                 while r.s.sessions.len() > 1 { end_session(mut r.s, balaur.Now { ns: r.ns }, 0, false) }
@@ -190,6 +248,7 @@ test "damaged requests, thousands of them, leave the server as sound as before" 
             let body = if h_roll(mut d, 8) == 0 { all[k].clone() } else { h_damage(mut d, all[k], from) }
             let a = h_handle(mut r, body)
             if a.len() > 0 && (try r_status(a)) is .Err(_) { understood += 1 }
+            if round % 5 == 0 { h_happens(mut r, h_roll(mut d, 30)) }
             if round % 3 == 0 {
                 // Also hours, and back to small steps.
                 r.ns += if h_roll(mut d, 50) == 0 { 3_600_000 * T_MS } else { h_roll(mut d, 400) * T_MS }

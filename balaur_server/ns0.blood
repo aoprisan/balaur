@@ -90,10 +90,10 @@ R|56|HasHistoricalConfiguration||0,0||HistoricalConfigurationOf
 R|24136|HasStructuredComponent||0,0||IsStructuredComponentOf
 R|24137|AssociatedWith||0,1||
 R|32407|HasKeyValueDescription||0,0||KeyValueDescriptionOf
-O|58|BaseObjectType||0|45:61 45:77 45:2004 45:2013 45:2020 45:2026 45:2033 45:2034 45:2041|
-O|61|FolderType||0|45:11564|
+O|58|BaseObjectType||0|45:61 45:77 45:2004 45:2013 45:2020 45:2026 45:2033 45:2034 45:2041 45:2299 45:11163|
+O|61|FolderType||0|45:11564 45:16405|
 V|62|BaseVariableType||24,-2,1,|45:63 45:68|
-V|63|BaseDataVariableType||24,-2,0,|45:2138 45:3051 45:2150 45:2171 45:2196 45:2243 45:2365|
+V|63|BaseDataVariableType||24,-2,0,|45:2138 45:3051 45:2150 45:2171 45:2196 45:2243 45:17986 45:2755 45:2762 45:2365 45:9002|
 V|68|PropertyType||24,-2,0,||
 D|120|NamingRuleType||0||
 O|77|ModellingRuleType||0||
@@ -125,7 +125,7 @@ O|2034|ServerRedundancyType||0||
 D|32417|RedundantServerMode||0|46:32418|
 v|32418|EnumStrings||21,1,1,4|40:68|PrimaryWithBackup;PrimaryOnly;BackupReady;BackupNotReady
 O|11564|OperationLimitsType||0||
-O|2041|BaseEventType||1|46:2042 46:2043 46:2044 46:2045 46:2046 46:2047 46:3190 46:2050 46:2051 46:31771 46:31772 46:31773 46:31774|
+O|2041|BaseEventType||1|46:2042 46:2043 46:2044 46:2045 46:2046 46:2047 46:3190 46:2050 46:2051 46:31771 46:31772 46:31773 46:31774 45:2130 45:3035 45:2782|
 v|2042|EventId||15,-1,0,|40:68 37:78|
 v|2043|EventType||17,-1,0,|40:68 37:78|
 v|2044|SourceNode||17,-1,0,|40:68 37:78|
@@ -139,12 +139,16 @@ v|31771|ConditionClassId||17,-1,0,|40:68 37:80|
 v|31772|ConditionClassName||21,-1,0,|40:68 37:80|
 v|31773|ConditionSubClassId||17,1,0,0|40:68 37:80|
 v|31774|ConditionSubClassName||21,1,0,0|40:68 37:80|
+O|2130|SystemEventType||1|45:2131 45:2787 45:2788 45:2789|
+O|2131|DeviceFailureEventType||1||
+O|3035|EventQueueOverflowEventType||1||
 V|2138|ServerStatusType||862,-1,0,||
 V|3051|BuildInfoType||338,-1,0,||
 V|2150|ServerDiagnosticsSummaryType||859,-1,0,||
 V|2171|SubscriptionDiagnosticsArrayType||874,1,0,0||
 V|2196|SessionDiagnosticsArrayType||865,1,0,0||
 V|2243|SessionSecurityDiagnosticsArrayType||868,1,0,0||
+V|17986|AudioVariableType||16307,-1,0,||
 o|2253|Server||1|46:2254 46:2255 47:2256 46:2267 46:2994 47:2268 47:2274 47:2295 47:2296 40:2004|
 v|2254|ServerArray||12,1,1,0|40:68|
 v|2255|NamespaceArray||12,1,1,0|40:68|
@@ -163,7 +167,7 @@ v|2992|SecondsTillShutdown||7,-1,1,|40:63|
 v|2993|ShutdownReason||21,-1,1,|40:63|
 v|2267|ServiceLevel||3,-1,1,|40:68|
 v|2994|Auditing||1,-1,1,|40:68|
-o|2268|ServerCapabilities||0|46:2269 46:2271 46:2272 46:2735 46:2736 46:2737 46:3704 46:11702 46:11703 46:12911 47:11704 47:2996 47:2997 46:24095 46:24096 46:24097 46:24098 46:24104 46:31916 40:2013|
+o|2268|ServerCapabilities||0|46:2269 46:2271 46:2272 46:2735 46:2736 46:2737 46:3704 46:11702 46:11703 46:12911 47:11704 47:2996 47:2997 46:24095 46:24096 46:24097 46:24098 46:24104 46:24099 46:24100 46:31916 40:2013|
 v|2269|ServerProfileArray||12,1,1,0|40:68|
 v|2271|LocaleIdArray||295,1,1,0|40:68|
 v|2272|MinSupportedSampleRate||290,-1,1,|40:68|
@@ -189,6 +193,8 @@ v|24096|MaxSubscriptions||7,-1,1,|40:68|
 v|24097|MaxMonitoredItems||7,-1,1,|40:68|
 v|24098|MaxSubscriptionsPerSession||7,-1,1,|40:68|
 v|24104|MaxMonitoredItemsPerSubscription||7,-1,1,|40:68|
+v|24099|MaxSelectClauseParameters||7,-1,1,|40:68|
+v|24100|MaxWhereClauseParameters||7,-1,1,|40:68|
 v|31916|MaxMonitoredItemsQueueSize||7,-1,1,|40:68|
 o|2274|ServerDiagnostics||0|47:2275 47:2290 47:3706 46:2294 40:2020|
 v|2275|ServerDiagnosticsSummary||859,-1,1,|47:2276 47:2277 47:2278 47:2279 47:3705 47:2281 47:2282 47:2284 47:2285 47:2286 47:2287 47:2288 40:2150|
@@ -228,6 +234,12 @@ D|17548|EphemeralKeyType||0||
 D|15528|EndpointType||0||
 D|31917|Handle||0||
 D|31918|TrimmedString||0||
+O|2299|StateMachineType||0|45:2771|
+V|2755|StateVariableType||21,-1,0,|45:2760 45:8995|
+V|2762|TransitionVariableType||21,-1,0,|45:2767|
+O|2771|FiniteStateMachineType||1|45:2929 45:9318|
+V|2760|FiniteStateVariableType||21,-1,0,||
+V|2767|FiniteTransitionVariableType||21,-1,0,||
 R|15112|HasGuard||0,0||GuardOf
 D|32421|BitFieldDefinition||0||
 D|18806|RationalNumber||0||
@@ -301,11 +313,200 @@ v|32437|EnumStrings||21,1,1,3|40:68|NoConversion;Limited;Unlimited
 D|32438|QuantityDimension||0||
 R|32558|HasEngineeringUnitDetails||0,0||EngineeringUnitDetailsOf
 R|32559|HasQuantity||0,0||QuantityOf
+V|8995|TwoStateVariableType||21,-1,0,||
+V|9002|ConditionVariableType||24,-2,0,||
 R|9004|HasTrueSubState||0,0||IsTrueSubStateOf
 R|9005|HasFalseSubState||0,0||IsFalseSubStateOf
 R|16361|HasAlarmSuppressionGroup||0,0||IsAlarmSuppressionGroupOf
 R|16362|AlarmGroupMember||0,0|45:32059|MemberOfAlarmGroup
 R|32059|AlarmSuppressionGroupMember||0,0||MemberOfAlarmSuppressionGroup
+O|2782|ConditionType||1|46:11112 46:11113 46:16363 46:16364 46:9009 46:9010 46:3874 47:9011 47:9020 47:9022 47:9024 46:9026 47:9028 47:9027 47:9029 47:3875 47:12912 45:2881|
+v|11112|ConditionClassId||17,-1,0,|40:68 37:78|
+v|11113|ConditionClassName||21,-1,0,|40:68 37:78|
+v|16363|ConditionSubClassId||17,1,0,0|40:68 37:80|
+v|16364|ConditionSubClassName||21,1,0,0|40:68 37:80|
+v|9009|ConditionName||12,-1,0,|40:68 37:78|
+v|9010|BranchId||17,-1,0,|40:68 37:78|
+v|3874|Retain||1,-1,0,|40:68 37:78|
+v|9011|EnabledState||21,-1,0,|46:9012 46:9015 46:9016 46:9017 46:9018 46:9019 40:8995 37:78|
+v|9012|Id||1,-1,0,|40:68 37:78|
+v|9015|EffectiveDisplayName||21,-1,0,|40:68 37:80|
+v|9016|TransitionTime||294,-1,0,|40:68 37:80|
+v|9017|EffectiveTransitionTime||294,-1,0,|40:68 37:80|
+v|9018|TrueState||21,-1,0,|40:68|
+v|9019|FalseState||21,-1,0,|40:68|
+v|9020|Quality||19,-1,0,|46:9021 40:9002 37:78|
+v|9021|SourceTimestamp||294,-1,0,|40:68 37:78|
+v|9022|LastSeverity||5,-1,0,|46:9023 40:9002 37:78|
+v|9023|SourceTimestamp||294,-1,0,|40:68 37:78|
+v|9024|Comment||21,-1,0,|46:9025 40:9002 37:78|
+v|9025|SourceTimestamp||294,-1,0,|40:68 37:78|
+v|9026|ClientUserId||12,-1,0,|40:68 37:78|
+m|9028|Disable|||37:78|
+m|9027|Enable|||37:78|
+m|9029|AddComment|||46:9030 37:78|
+v|9030|InputArguments||296,1,1,2|40:68 37:78|EventId=15=The identifier for the event to comment.;Comment=21=The comment to add to the condition.
+m|3875|ConditionRefresh|||46:3876 3065:2787 3065:2788|
+v|3876|InputArguments||296,1,1,1|40:68 37:78|SubscriptionId=288=The identifier for the subscription to refresh.
+m|12912|ConditionRefresh2|||46:12913 3065:2787 3065:2788|
+v|12913|InputArguments||296,1,1,2|40:68 37:78|SubscriptionId=288=The identifier for the subscription to refresh.;MonitoredItemId=288=The identifier for the monitored item to refresh.
+O|2881|AcknowledgeableConditionType||0|47:9073 47:9093 47:9102 47:9111 47:9113 45:2915|
+v|9073|EnabledState||21,-1,0,|46:9074 9004:9093 9004:9102 40:8995 37:78|
+v|9074|Id||1,-1,0,|40:68 37:78|
+v|9093|AckedState||21,-1,0,|46:9094 46:9098 46:9100 46:9101 40:8995 37:78|
+v|9094|Id||1,-1,0,|40:68 37:78|
+v|9098|TransitionTime||294,-1,0,|40:68 37:80|
+v|9100|TrueState||21,-1,0,|40:68|
+v|9101|FalseState||21,-1,0,|40:68|
+v|9102|ConfirmedState||21,-1,0,|46:9103 46:9107 46:9109 46:9110 40:8995 37:80|
+v|9103|Id||1,-1,0,|40:68 37:78|
+v|9107|TransitionTime||294,-1,0,|40:68 37:80|
+v|9109|TrueState||21,-1,0,|40:68|
+v|9110|FalseState||21,-1,0,|40:68|
+m|9111|Acknowledge|||46:9112 37:78|
+v|9112|InputArguments||296,1,1,2|40:68 37:78|EventId=15=The identifier for the event to comment.;Comment=21=The comment to add to the condition.
+m|9113|Confirm|||46:9114 37:80|
+v|9114|InputArguments||296,1,1,2|40:68 37:78|EventId=15=The identifier for the event to comment.;Comment=21=The comment to add to the condition.
+O|2915|AlarmConditionType||0|47:9118 47:9160 46:11120 47:9169 47:16371 47:9178 46:9215 46:9216 46:16389 47:16390 47:16380 46:16395 46:16396 47:16397 47:16398 47:18190 46:16400 47:16401 45:2955 45:10523 45:17080|
+v|9118|EnabledState||21,-1,0,|46:9119 9004:9160 9004:9169 9004:9178 40:8995 37:78|
+v|9119|Id||1,-1,0,|40:68 37:78|
+v|9160|ActiveState||21,-1,0,|46:9161 46:9164 46:9165 46:9166 46:9167 46:9168 40:8995 37:78|
+v|9161|Id||1,-1,0,|40:68 37:78|
+v|9164|EffectiveDisplayName||21,-1,0,|40:68 37:80|
+v|9165|TransitionTime||294,-1,0,|40:68 37:80|
+v|9166|EffectiveTransitionTime||294,-1,0,|40:68 37:80|
+v|9167|TrueState||21,-1,0,|40:68|
+v|9168|FalseState||21,-1,0,|40:68|
+v|11120|InputNode||17,-1,0,|40:68 37:78|
+v|9169|SuppressedState||21,-1,0,|46:9170 46:9174 46:9176 46:9177 40:8995 37:80|
+v|9170|Id||1,-1,0,|40:68 37:78|
+v|9174|TransitionTime||294,-1,0,|40:68 37:80|
+v|9176|TrueState||21,-1,0,|40:68|
+v|9177|FalseState||21,-1,0,|40:68|
+v|16371|OutOfServiceState||21,-1,0,|46:16372 46:16376 46:16378 46:16379 40:8995 37:80|
+v|16372|Id||1,-1,0,|40:68 37:78|
+v|16376|TransitionTime||294,-1,0,|40:68 37:80|
+v|16378|TrueState||21,-1,0,|40:68|
+v|16379|FalseState||21,-1,0,|40:68|
+o|9178|ShelvingState||0|47:9179 47:9184 46:9189 40:2929 37:80|
+v|9179|CurrentState||21,-1,0,|46:9180 40:2760 37:78|
+v|9180|Id||17,-1,0,|40:68 37:78|
+v|9184|LastTransition||21,-1,0,|46:9185 46:9188 40:2767 37:80|
+v|9185|Id||17,-1,0,|40:68 37:78|
+v|9188|TransitionTime||294,-1,0,|40:68 37:80|
+v|9189|UnshelveTime||290,-1,0,|40:68 37:78|
+v|9215|SuppressedOrShelved||1,-1,0,|40:68 37:78|
+v|9216|MaxTimeShelved||290,-1,0,|40:68 37:80|
+v|16389|AudibleEnabled||1,-1,0,|40:68 37:80|
+v|16390|AudibleSound||16307,-1,0,|40:17986 37:80|
+v|16380|SilenceState||21,-1,0,|46:16381 46:16385 46:16387 46:16388 40:8995 37:80|
+v|16381|Id||1,-1,0,|40:68 37:78|
+v|16385|TransitionTime||294,-1,0,|40:68 37:80|
+v|16387|TrueState||21,-1,0,|40:68|
+v|16388|FalseState||21,-1,0,|40:68|
+v|16395|OnDelay||290,-1,0,|40:68 37:80|
+v|16396|OffDelay||290,-1,0,|40:68 37:80|
+v|16397|FirstInGroupFlag||1,-1,0,|40:63 37:80|
+o|16398|FirstInGroup||0|40:16405 37:80|
+v|18190|LatchedState||21,-1,0,|46:18191 46:18195 46:18197 46:18198 40:8995 37:80|
+v|18191|Id||1,-1,0,|40:68 37:78|
+v|18195|TransitionTime||294,-1,0,|40:68 37:80|
+v|18197|TrueState||21,-1,0,|40:68|
+v|18198|FalseState||21,-1,0,|40:68|
+v|16400|ReAlarmTime||290,-1,0,|40:68 37:80|
+v|16401|ReAlarmRepeatCount||4,-1,0,|40:63 37:80|
+O|16405|AlarmGroupType||0||
+O|2929|ShelvedStateMachineType||0||
+O|2955|LimitAlarmType||0|46:11124 46:11125 46:11126 46:11127 46:16572 46:16573 46:16574 46:16575 46:24770 46:24771 46:24772 46:24773 46:24774 46:24775 46:24776 46:24777 45:9341 45:9906|
+v|11124|HighHighLimit||11,-1,0,|40:68 37:80|
+v|11125|HighLimit||11,-1,0,|40:68 37:80|
+v|11126|LowLimit||11,-1,0,|40:68 37:80|
+v|11127|LowLowLimit||11,-1,0,|40:68 37:80|
+v|16572|BaseHighHighLimit||11,-1,0,|40:68 37:80|
+v|16573|BaseHighLimit||11,-1,0,|40:68 37:80|
+v|16574|BaseLowLimit||11,-1,0,|40:68 37:80|
+v|16575|BaseLowLowLimit||11,-1,0,|40:68 37:80|
+v|24770|SeverityHighHigh||5,-1,0,|40:68 37:80|
+v|24771|SeverityHigh||5,-1,0,|40:68 37:80|
+v|24772|SeverityLow||5,-1,0,|40:68 37:80|
+v|24773|SeverityLowLow||5,-1,0,|40:68 37:80|
+v|24774|HighHighDeadband||11,-1,0,|40:68 37:80|
+v|24775|HighDeadband||11,-1,0,|40:68 37:80|
+v|24776|LowDeadband||11,-1,0,|40:68 37:80|
+v|24777|LowLowDeadband||11,-1,0,|40:68 37:80|
+O|9318|ExclusiveLimitStateMachineType||0||
+O|9341|ExclusiveLimitAlarmType||0|47:9398 47:9455 45:9482 45:9764 45:9623|
+v|9398|ActiveState||21,-1,0,|46:9399 9004:9455 40:8995 37:78|
+v|9399|Id||1,-1,0,|40:68 37:78|
+o|9455|LimitState||0|47:9456 47:9461 40:9318 37:78|
+v|9456|CurrentState||21,-1,0,|46:9457 40:2760 37:78|
+v|9457|Id||17,-1,0,|40:68 37:78|
+v|9461|LastTransition||21,-1,0,|46:9462 46:9465 40:2767 37:80|
+v|9462|Id||17,-1,0,|40:68 37:78|
+v|9465|TransitionTime||294,-1,0,|40:68 37:80|
+O|9906|NonExclusiveLimitAlarmType||0|47:9963 47:10020 47:10029 47:10038 47:10047 45:10060 45:10368 45:10214|
+v|9963|ActiveState||21,-1,0,|46:9964 9004:10020 9004:10029 9004:10038 9004:10047 40:8995 37:78|
+v|9964|Id||1,-1,0,|40:68 37:78|
+v|10020|HighHighState||21,-1,0,|46:10021 46:10025 46:10027 46:10028 40:8995 37:80|
+v|10021|Id||1,-1,0,|40:68 37:78|
+v|10025|TransitionTime||294,-1,0,|40:68 37:80|
+v|10027|TrueState||21,-1,0,|40:68|
+v|10028|FalseState||21,-1,0,|40:68|
+v|10029|HighState||21,-1,0,|46:10030 46:10034 46:10036 46:10037 40:8995 37:80|
+v|10030|Id||1,-1,0,|40:68 37:78|
+v|10034|TransitionTime||294,-1,0,|40:68 37:80|
+v|10036|TrueState||21,-1,0,|40:68|
+v|10037|FalseState||21,-1,0,|40:68|
+v|10038|LowState||21,-1,0,|46:10039 46:10043 46:10045 46:10046 40:8995 37:80|
+v|10039|Id||1,-1,0,|40:68 37:78|
+v|10043|TransitionTime||294,-1,0,|40:68 37:80|
+v|10045|TrueState||21,-1,0,|40:68|
+v|10046|FalseState||21,-1,0,|40:68|
+v|10047|LowLowState||21,-1,0,|46:10048 46:10052 46:10054 46:10055 40:8995 37:80|
+v|10048|Id||1,-1,0,|40:68 37:78|
+v|10052|TransitionTime||294,-1,0,|40:68 37:80|
+v|10054|TrueState||21,-1,0,|40:68|
+v|10055|FalseState||21,-1,0,|40:68|
+O|10060|NonExclusiveLevelAlarmType||0||
+O|9482|ExclusiveLevelAlarmType||0||
+O|10368|NonExclusiveDeviationAlarmType||0|46:10522 46:16776|
+v|10522|SetpointNode||17,-1,0,|40:68 37:78|
+v|16776|BaseSetpointNode||17,-1,0,|40:68 37:80|
+O|10214|NonExclusiveRateOfChangeAlarmType||0|46:16858|
+v|16858|EngineeringUnits||887,-1,0,|40:68 37:80|
+O|9764|ExclusiveDeviationAlarmType||0|46:9905 46:16817|
+v|9905|SetpointNode||17,-1,0,|40:68 37:78|
+v|16817|BaseSetpointNode||17,-1,0,|40:68 37:80|
+O|9623|ExclusiveRateOfChangeAlarmType||0|46:16899|
+v|16899|EngineeringUnits||887,-1,0,|40:68 37:80|
+O|10523|DiscreteAlarmType||0|45:10637|
+O|10637|OffNormalAlarmType||0|46:11158 45:11753 45:10751 45:18347 45:18496|
+v|11158|NormalState||17,-1,0,|40:68 37:78|
+O|11753|SystemOffNormalAlarmType||0|45:13225 45:19297|
+O|10751|TripAlarmType||0||
+O|18347|InstrumentDiagnosticAlarmType||0||
+O|18496|SystemDiagnosticAlarmType||0||
+O|13225|CertificateExpirationAlarmType||0|46:13325 46:14900 46:13326 46:13327|
+v|13325|ExpirationDate||13,-1,0,|40:68 37:78|
+v|14900|ExpirationLimit||290,-1,0,|40:68 37:80|
+v|13326|CertificateType||17,-1,0,|40:68 37:78|
+v|13327|Certificate||15,-1,0,|40:68 37:78|
+O|17080|DiscrepancyAlarmType||0|46:17215 46:17216 46:17217|
+v|17215|TargetValueNode||17,-1,0,|40:68 37:78|
+v|17216|ExpectedTime||290,-1,0,|40:68 37:78|
+v|17217|Tolerance||11,-1,0,|40:68 37:80|
+O|11163|BaseConditionClassType||1|45:11164 45:11165 45:11166 45:17218 45:17219 45:17220 45:18665 45:17221 45:19370|
+O|11164|ProcessConditionClassType||1||
+O|11165|MaintenanceConditionClassType||1||
+O|11166|SystemConditionClassType||1||
+O|17218|SafetyConditionClassType||1||
+O|17219|HighlyManagedAlarmConditionClassType||1||
+O|17220|TrainingConditionClassType||1||
+O|18665|StatisticalConditionClassType||1||
+O|17221|TestingConditionClassType||1||
+O|2787|RefreshStartEventType||1||
+O|2788|RefreshEndEventType||1||
+O|2789|RefreshRequiredEventType||1||
 R|9006|HasCondition||0,0||IsConditionOf
 R|17276|HasEffectDisable||0,0||MayBeDisabledBy
 R|17983|HasEffectEnable||0,0||MayBeEnabledBy
@@ -317,6 +518,10 @@ R|32634|HasCurrentEvent||0,0||HasHistoricalEvent
 D|23564|TrustListValidationOptions||0||
 D|12552|TrustListMasks||0||
 D|12554|TrustListDataType||0||
+O|19297|TrustListOutOfDateAlarmType||0|46:19446 46:19447 46:19448|
+v|19446|TrustListId||17,-1,0,|40:68 37:78|
+v|19447|LastUpdateTime||294,-1,0,|40:68 37:78|
+v|19448|UpdateFrequency||290,-1,0,|40:68 37:78|
 D|15434|BaseConfigurationDataType||1|45:23743|
 D|15435|BaseConfigurationRecordDataType||1|45:15436 45:15556 45:15557 45:15559 45:15560 45:23744|
 D|15436|CertificateGroupDataType||0||
@@ -486,6 +691,7 @@ D|19746|SpanContextDataType||0|45:19747|
 D|19747|TraceContextDataType||0||
 D|19748|NameValuePair||0||
 D|19749|LogRecordMask||0||
+O|19370|LogEntryConditionClassType||1||
 D|256|IdType||0|46:7591|
 v|7591|EnumStrings||21,1,1,4|40:68|Numeric;String;Guid;Opaque
 D|257|NodeClass||0||

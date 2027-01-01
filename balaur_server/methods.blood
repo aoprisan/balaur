@@ -13,6 +13,10 @@ pub enum MethodError {
     Uncertain { status: balaur.StatusCode, outputs: Vec<balaur.Variant> }
 }
 
+/// What a client can do with an alarm.
+@derive(Copy, Eq, Show)
+pub enum AlarmAction { Acknowledge, Confirm, Comment, Enable, Disable }
+
 /// What the program's methods do. All of this runs in the server's only thread: until a method is done, everybody waits. For what takes long, start it here
 /// and show in a variable how it's going.
 pub shareable service Methods default Methods.None {
@@ -22,6 +26,8 @@ pub shareable service Methods default Methods.None {
     fn call(caller: Caller, object: balaur.NodeId, method: balaur.NodeId, arguments: [balaur.Variant]) -> Vec<balaur.Variant> fails { MethodError }
     /// Whether this user may call the method.
     fn allows(_caller: Caller, _method: balaur.NodeId) -> bool { true }
+    /// Whether this user may do this with the alarm `_condition`. Unless the program says otherwise, nobody can disable alarms, and everybody who got in may do the rest.
+    fn handles(_caller: Caller, _condition: balaur.NodeId, action: AlarmAction) -> bool { action != .Enable && action != .Disable }
 }
 
 /// For a program without methods.
@@ -43,7 +49,7 @@ priv fn has_room(s: Server, call: Call, bytes: u64) -> bool {
     bytes <= limits_of(s).max_message && bytes <= most_for_call(s, call) && s.lines[call.line].channel.fits(bytes)
 }
 
-priv fn call_methods(mut s: Server, call: Call, q: balaur.ua.CallRequest) -> Vec<u8> needs { Methods } fails { balaur.StatusCode } {
+priv fn call_methods(mut s: Server, call: Call, q: balaur.ua.CallRequest) -> Vec<u8> needs { Methods, Nodes } fails { balaur.StatusCode } {
     let who = caller(s.sessions[active_session(mut s, call)?])
     let calls = q.methods_to_call ?? []
     if calls.len() == 0 { fail balaur.status.BAD_NOTHING_TO_DO }
@@ -54,7 +60,7 @@ priv fn call_methods(mut s: Server, call: Call, q: balaur.ua.CallRequest) -> Vec
     if !has_room(s, call, size) { fail balaur.status.BAD_RESPONSE_TOO_LARGE }
     let results: Vec<balaur.ua.CallMethodResult> = []
     for x in calls {
-        let result = call_one(s, who, x)
+        let result = call_one(mut s, call.now, who, x)
         if result.output_arguments is .Some(_) {
             let e = balaur.Encoder.new(limits_of(s))
             let encoded = try balaur.Codec.encode(result, mut e)
@@ -67,15 +73,24 @@ priv fn call_methods(mut s: Server, call: Call, q: balaur.ua.CallRequest) -> Vec
 
 priv fn refused(status: balaur.StatusCode) -> balaur.ua.CallMethodResult { balaur.ua.CallMethodResult { status_code: status } }
 
-priv fn call_one(s: Server, who: Caller, q: balaur.ua.CallMethodRequest) -> balaur.ua.CallMethodResult needs { Methods } {
+priv fn call_one(mut s: Server, now: balaur.Now, who: Caller, q: balaur.ua.CallMethodRequest) -> balaur.ua.CallMethodResult needs { Methods, Nodes } {
+    if deed_of(q.method_id) is .Some(deed) { return do_deed(mut s, now, who, deed, q) }
     let at = method_at(s.space, q.object_id, q.method_id) catch { status => return refused(status) }
     let node = s.space.nodes[at]
     let .Method(info) = node.kind else { return refused(balaur.status.BAD_METHOD_INVALID) }
     if !info.executable { return refused(balaur.status.BAD_NOT_EXECUTABLE) }
     if !Methods.allows(who, node.id) { return refused(balaur.status.BAD_USER_ACCESS_DENIED) }
-    let arguments = q.input_arguments ?? []
-    if arguments.len() < info.inputs.len() { return refused(balaur.status.BAD_ARGUMENTS_MISSING) }
-    if arguments.len() > info.inputs.len() { return refused(balaur.status.BAD_TOO_MANY_ARGUMENTS) }
+    let (arguments, problem) = arguments_for(s, info, q)
+    if problem is .Some(result) { return result }
+    let outputs = Methods.call(who, q.object_id, node.id, arguments) catch { e => return failed_with(s, info, arguments.len(), e) }
+    finished(s, info, balaur.StatusCode {}, outputs)
+}
+
+/// The arguments, and the answer if they aren't what the method wants.
+priv fn arguments_for(s: Server, info: MethodInfo, q: balaur.ua.CallMethodRequest) -> (Vec<balaur.Variant>, Option<balaur.ua.CallMethodResult>) {
+    let arguments = (q.input_arguments ?? []).clone()
+    if arguments.len() < info.inputs.len() { return (arguments, .Some(refused(balaur.status.BAD_ARGUMENTS_MISSING))) }
+    if arguments.len() > info.inputs.len() { return (arguments, .Some(refused(balaur.status.BAD_TOO_MANY_ARGUMENTS))) }
     let checked: Vec<balaur.StatusCode> = []
     for i in 0..arguments.len() {
         let p = info.inputs[i]
@@ -84,9 +99,8 @@ priv fn call_one(s: Server, who: Caller, q: balaur.ua.CallMethodRequest) -> bala
         let done = try check_parameter(s, p, arguments[i])
         checked.push(if done is .Err(status) { status } else { balaur.StatusCode {} })
     }
-    if checked.any({ x => x.is_bad() }) { return wrong_arguments(checked) }
-    let outputs = Methods.call(who, q.object_id, node.id, arguments) catch { e => return failed_with(s, info, arguments.len(), e) }
-    finished(s, info, balaur.StatusCode {}, outputs)
+    if checked.any({ x => x.is_bad() }) { return (arguments, .Some(wrong_arguments(checked))) }
+    (arguments, .None)
 }
 
 priv fn wrong_arguments(checked: Vec<balaur.StatusCode>) -> balaur.ua.CallMethodResult {

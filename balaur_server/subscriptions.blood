@@ -320,7 +320,7 @@ priv fn release_all(mut s: Server, call: Call, i: u64, status: balaur.StatusCode
     while s.sessions[i].waiting.pop_front() is .Some(w) { refuse(mut s, call, w, status) }
 }
 
-priv fn has_news(c: Watch) -> bool { c.items.any({ x => x.mode == .Reporting && x.queue.len() > 0 }) }
+priv fn has_news(c: Watch) -> bool { c.items.any({ x => x.mode == .Reporting && (x.queue.len() > 0 || x.told.len() > 0 || wants_refresh(x)) }) }
 
 priv fn ask_now(mut s: Server, k: u64) -> Say {
     let news = has_news(s.subscriptions[k])
@@ -373,11 +373,13 @@ priv fn tell(mut s: Server, call: Call, i: u64, k: u64, say: Say) {
     if say == .News {
         let w = s.sessions[i].waiting.front() ?? { return }
         // Of this much, which isn't there yet, nothing can be said.
-        let values = gather(mut s, k, line_at(s, w.line), most_for(s.sessions[i]), 8 * s.config.max_publish_requests.to_u64() + 5 * w.results.len())
-        let x = balaur.ua.DataChangeNotification { monitored_items: .Some(values) }
+        let (values, events) = gather(mut s, call.now, k, line_at(s, w.line), most_for(s.sessions[i]), 8 * s.config.max_publish_requests.to_u64() + 5 * w.results.len())
+        let all: Vec<balaur.ExtensionObject> = []
         // Each value was encoded before within the same limits, except for those on the number of elements in a message.
-        let data = balaur.ExtensionObject.from(x, unbound(limits_of(s))) ?? { return }
-        message.notification_data = .Some([data])
+        let limits = unbound(limits_of(s))
+        if values.len() > 0 { all.push(balaur.ExtensionObject.from(balaur.ua.DataChangeNotification { monitored_items: .Some(values) }, limits) ?? { return }) }
+        if events.len() > 0 { all.push(balaur.ExtensionObject.from(balaur.ua.EventNotificationList { events: .Some(events) }, limits) ?? { return }) }
+        message.notification_data = .Some(all)
         s.subscriptions[k].sequence = message.sequence_number
         keep(mut s, k, message)
     }
@@ -416,8 +418,9 @@ priv fn forget_waiting(mut s: Server, line: u32) {
     }
 }
 
-/// Takes values out of the queues, as many as fit into a message on that line, and notes whether that was all.
-priv fn gather(mut s: Server, k: u64, line: Option<u64>, longest: u64, extra: u64) -> Vec<balaur.ua.MonitoredItemNotification> {
+/// Takes values and events out of the queues, as many as fit into a message on that line, and notes whether that was all.
+priv fn gather(mut s: Server, now: balaur.Now, k: u64, line: Option<u64>, longest: u64, extra: u64) -> (Vec<balaur.ua.MonitoredItemNotification>, Vec<balaur.ua.EventFieldList>) {
+    let events: Vec<balaur.ua.EventFieldList> = []
     let out: Vec<balaur.ua.MonitoredItemNotification> = []
     let most = s.subscriptions[k].max_notifications.to_u64()
     if most == 0 { most = std.u64.MAX }
@@ -429,13 +432,28 @@ priv fn gather(mut s: Server, k: u64, line: Option<u64>, longest: u64, extra: u6
     for step in 0..n {
         let i = (start + step) % n
         if s.subscriptions[k].items[i].mode != .Reporting { continue }
+        while s.subscriptions[k].items[i].is_event {
+            let t = next_told(mut s, now, k, i) ?? { break }
+            let fits = size + t.size <= limit && (if line is .Some(l) { s.lines[l].channel.fits(size + t.size) } else { true })
+            let first = out.len() + events.len() == 0
+            if out.len() + events.len() == most || !fits && !first {
+                put_back(mut s, k, i, t)
+                s.subscriptions[k].turn = i
+                s.subscriptions[k].publisher.more = true
+                return (out, events)
+            }
+            // Even alone it's too much for this client, and would be for ever.
+            if !fits { shrink(mut t, 0) }
+            size += t.size
+            events.push(balaur.ua.EventFieldList { client_handle: s.subscriptions[k].items[i].handle, event_fields: .Some(t.values.clone()) })
+        }
         while s.subscriptions[k].items[i].queue.pop_front() is .Some(x) {
             let fits = size + x.size <= limit && (if line is .Some(l) { s.lines[l].channel.fits(size + x.size) } else { true })
-            if out.len() == most || !fits && out.len() > 0 {
+            if out.len() + events.len() == most || !fits && out.len() + events.len() > 0 {
                 s.subscriptions[k].items[i].queue.push_front(x)
                 s.subscriptions[k].turn = i
                 s.subscriptions[k].publisher.more = true
-                return out
+                return (out, events)
             }
             s.subscriptions[k].held -= x.size
             let value = x.value.clone()
@@ -455,7 +473,7 @@ priv fn gather(mut s: Server, k: u64, line: Option<u64>, longest: u64, extra: u6
         }
     }
     s.subscriptions[k].turn = 0
-    out
+    (out, events)
 }
 
 /// More than a Publish response has besides its values, acknowledgements and sequence numbers.
@@ -476,6 +494,7 @@ priv fn send_message(mut s: Server, call: Call, i: u64, subscription: u32, numbe
 priv fn run_subscriptions(mut s: Server, now: balaur.Now) needs { Methods, Nodes } {
     let call = Call { now, line: 0, request: 0, header: balaur.ua.RequestHeader {} }
     sample_all(mut s, call)
+    run_refreshes(mut s, now)
     // Those that go first get the requests, if there are too few.
     while true {
         let best: Option<u64> = .None
@@ -516,6 +535,15 @@ priv fn change_user(mut s: Server, call: Call, i: u64) {
         s.subscriptions[k].next_look = 0
         for n in 0..s.subscriptions[k].items.len() {
             if s.subscriptions[k].items[n].queue.len() > 0 { s.subscriptions[k].items[n].gap = true }
+            if s.subscriptions[k].items[n].is_event {
+                let lost = s.subscriptions[k].items[n].told.len() > 0 || s.subscriptions[k].items[n].missed || s.subscriptions[k].items[n].refreshing
+                forget_events(mut s, k, n)
+                if lost {
+                    say_overflow(mut s, call.now, k, n, false)
+                    s.subscriptions[k].items[n].missed = true
+                }
+                continue
+            }
             empty_item(mut s, k, n)
             if s.subscriptions[k].items[n].mode != .Disabled { s.subscriptions[k].items[n].next = call.now.ns }
         }
@@ -531,6 +559,10 @@ priv fn leave_subscriptions(mut s: Server, session: balaur.NodeId, delete: bool)
 
 priv fn next_subscription(s: Server) -> Option<u64> {
     let first: Option<u64> = .None
-    for c in s.subscriptions { first = earlier(first, .Some(std.num.min<u64>(c.next_cycle, std.num.max<u64>(c.next_look, s.rest_until)))) }
+    for k in 0..s.subscriptions.len() {
+        let c = s.subscriptions[k]
+        if is_refreshing(s, k) { return .Some(0) }
+        first = earlier(first, .Some(std.num.min<u64>(c.next_cycle, std.num.max<u64>(c.next_look, s.rest_until))))
+    }
     first
 }

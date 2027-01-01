@@ -12,9 +12,13 @@ safe_port=24811 safe=opc.tcp://127.0.0.1:24811
 
 blood build interop_server.main -o "$work/server" > /dev/null
 blood build interop_client.main -o "$work/client" > /dev/null
+# Side by side, as linking takes a minute for each.
+building=()
 for c in interop/clients/*.c; do
-    cc -O1 -o "$work/$(basename "$c" .c)" "$c" -I"$inst/include" "$inst"/lib*/libopen62541.a -lssl -lcrypto -lpthread
+    cc -O1 -o "$work/$(basename "$c" .c)" "$c" -I"$inst/include" "$inst"/lib*/libopen62541.a -lssl -lcrypto -lpthread &
+    building+=($!)
 done
+for b in "${building[@]}"; do wait "$b"; done
 
 # Key and certificate, as the other servers have them in interop/run.sh. With `ca`, signed by that.
 certificate() { # file name purposes subjectAltName... [ca]
@@ -85,6 +89,11 @@ step session-milo java -cp "$work/milo-lib/*" interop/clients/MiloSession.java "
 step subscriptions-asyncua "$work/venv/bin/python" interop/clients/asyncua_subscriptions.py "$url"
 step subscriptions-open62541 "$work/open62541_subscriptions" "$url"
 step subscriptions-milo java -cp "$work/milo-lib/*" interop/clients/MiloSubscriptions.java "$url"
+
+step events-balaur "$work/client" "$url" events 1:Numbers/1:Level
+step events-asyncua "$work/venv/bin/python" interop/clients/asyncua_events.py "$url"
+step events-open62541 "$work/open62541_events" "$url"
+step events-milo java -cp "$work/milo-lib/*" interop/clients/MiloEvents.java "$url"
 
 step load "$work/venv/bin/python" interop/clients/load.py "$url" "$server"
 step descriptors "$work/venv/bin/python" interop/clients/descriptors.py opc.tcp://127.0.0.1:24812 "$few"

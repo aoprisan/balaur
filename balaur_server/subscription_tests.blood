@@ -126,7 +126,7 @@ test "filters decide what is news" {
             for m in c.monitor(key, [item, text, percent, class, events])? { status.push(m.status) }
             assert status == [
                 balaur.StatusCode {}, balaur.status.BAD_FILTER_NOT_ALLOWED, balaur.status.BAD_MONITORED_ITEM_FILTER_UNSUPPORTED, balaur.status.BAD_FILTER_NOT_ALLOWED,
-                balaur.status.BAD_MONITORED_ITEM_FILTER_UNSUPPORTED,
+                balaur.status.BAD_FILTER_NOT_ALLOWED,
             ]
             let got = ""
             for x in [10.0f64, 15.0, 15.1, 20.0, 20.2, 10.0, 0.0 / 0.0, 0.0 / 0.0, 10.0] { t_speed(x); got.push("[${t_heard(mut c, 250)?}]") }

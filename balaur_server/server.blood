@@ -64,6 +64,11 @@ pub struct ServerConfig {
     pub max_all_items: u32 = 100_000
     /// Most values that wait in the queue of one item.
     pub max_queue: u32 = 1000
+    /// Items that watch events, for all subscriptions together. Each event is tested with the filter of each of them.
+    pub max_event_items: u32 = 1000
+    /// Most fields, and most tests, in the filter of one of these.
+    pub max_filter_elements: u32 = 200
+    pub max_alarms: u32 = 10_000
     /// About how many bytes of values may wait for the client of one subscription, and as many for sending them again. Beyond that values are discarded as if the
     /// item's queue were full.
     pub max_queued_bytes: u64 = 4_194_304
@@ -164,6 +169,17 @@ pub struct Server {
     priv rest_until: u64
     /// Index of the subscription to look at first.
     priv look_turn: u64
+    /// The same for refreshes.
+    priv refresh_turn: u64
+    /// Where types of events declare which fields, and how many nodes there were then.
+    priv fields: Map<str, Vec<Declared>>
+    priv fields_at: u64
+    /// The ids of events are this one and a number.
+    priv event_prefix: u64
+    priv event_count: u64
+    priv alarms: Vec<Alarm>
+    /// By condition.
+    priv alarm_places: Map<balaur.NodeId, u64>
 }
 
 /// `space` has to be made with the same application URI.
@@ -181,7 +197,7 @@ pub fn Server.new(now: balaur.Now, config: ServerConfig, move space: AddressSpac
     let c = config
     let some = [c.max_connections, c.max_sessions, c.max_sessions_per_connection, c.max_nodes.to_u64(), c.max_calls.to_u64(), c.max_references.to_u64(), c.max_continuation_points.to_u64(),
         c.max_subscriptions.to_u64(), c.max_publish_requests.to_u64(), c.min_publishing_ms.to_u64(), c.min_sampling_ms.to_u64(), c.max_items.to_u64(), c.max_queue.to_u64(),
-        c.max_lifetime_ms.to_u64()]
+        c.max_lifetime_ms.to_u64(), c.max_filter_elements.to_u64()]
     if some.any({ n => n == 0 }) || !c.channel.is_valid() { fail .BadLimit }
     if c.min_publishing_ms > c.max_publishing_ms { fail .BadLimit }
     if c.min_session_timeout_ms == 0 || c.min_session_timeout_ms > c.max_session_timeout_ms { fail .BadLimit }
@@ -193,6 +209,7 @@ pub fn Server.new(now: balaur.Now, config: ServerConfig, move space: AddressSpac
     Server {
         config: own, certificate, lines: [], last_line: random_u32()?, space, sessions: [], last_session: random_u32()?, started: now.wall, requests: 0,
         late: [], strikes: [], fate: .Now, ready: std.VecDeque.new(), subscriptions: [], last_subscription: random_u32()?, turns: 0, looked: 0, rest_until: 0, look_turn: 0,
+        refresh_turn: 0, fields: Map.new(), fields_at: 0, event_prefix: (random_u32()?.to_u64() << 32) | random_u32()?.to_u64(), event_count: 0, alarms: [], alarm_places: Map.new(),
     }
 }
 
