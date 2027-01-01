@@ -6,7 +6,7 @@ on:
   schedule:
     - cron: "23 4 * * 1"
   pull_request:
-    paths: ["interop/**", ".github/workflows/interop.yml"]
+    paths: ["interop/**", "balaur/toy_*", ".github/workflows/interop.yml"]
 
 permissions:
   contents: read

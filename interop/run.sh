@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the reference servers into out/interop (once), starts them on this machine, and runs
-# interop/client against each, also while the server restarts. Usage: interop/run.sh [asyncua] [open62541] [milo]
+# interop/client against each, also while the server restarts. `simulator` is the other way round: asyncua as
+# the client of balaur's own test server. Usage: interop/run.sh [asyncua] [open62541] [milo] [simulator]
 # BALAUR_CRYPTO=experimental uses balaur_experimental_crypto instead of AWS-LC, to try it out.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -11,7 +12,7 @@ OPEN62541_COMMIT=0efcedd79fde32de822acac48d1fc38007cea9ea
 work=$PWD/out/interop
 mkdir -p "$work"
 servers=("$@")
-[ ${#servers[@]} -gt 0 ] || servers=(asyncua open62541 milo)
+[ ${#servers[@]} -gt 0 ] || servers=(asyncua open62541 milo simulator)
 
 layer=()
 [ "${BALAUR_CRYPTO:-}" != experimental ] || layer=(experimental)
@@ -22,6 +23,11 @@ stop() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
 build_asyncua() {
     [ -x "$work/venv/bin/python" ] || python3 -m venv "$work/venv"
     "$work/venv/bin/pip" install -q "asyncua==$ASYNCUA"
+}
+
+build_simulator() {
+    # Two at once in the same folder would get in each other's way.
+    [[ " ${servers[*]} " == *" asyncua "* ]] || build_asyncua
 }
 
 build_open62541() {
@@ -44,14 +50,15 @@ build_milo() {
 }
 
 command_of() { # name; sets url, port, seconds, level and command
+    # Ports stay below 32768: Linux takes those above for outgoing connections, and then they can't be used here.
     # `level` is the path from Objects to an Int32 variable that can be written.
     # Milo's own certificate has the name of this machine, but not localhost.
     # Milo gives tokens at least 60 s, so its first renewal comes after 45 s.
     case $1 in
-        asyncua) url=opc.tcp://127.0.0.1:48401/asyncua port=48401 seconds=5 level=1:Numbers/1:Level
-            command=("$work/venv/bin/python" interop/servers/asyncua_server.py 48401 "$work/asyncua-own") ;;
-        open62541) url=opc.tcp://localhost:48402 port=48402 seconds=5 level=1:Numbers/1:Level
-            command=("$work/open62541_server" 48402 "$work/open62541-own") ;;
+        asyncua) url=opc.tcp://127.0.0.1:24801/asyncua port=24801 seconds=5 level=1:Numbers/1:Level
+            command=("$work/venv/bin/python" interop/servers/asyncua_server.py 24801 "$work/asyncua-own") ;;
+        open62541) url=opc.tcp://localhost:24802 port=24802 seconds=5 level=1:Numbers/1:Level
+            command=("$work/open62541_server" 24802 "$work/open62541-own") ;;
         milo) url=opc.tcp://$(hostname):12686/milo port=12686 seconds=48 level=2:HelloWorld/2:ScalarTypes/2:Int32
             mkdir -p "$work/milo-tmp"
             command=(java -Djava.io.tmpdir="$work/milo-tmp" -cp "$work/milo-lib/*" org.eclipse.milo.examples.server.ExampleServer) ;;
@@ -147,7 +154,7 @@ start() { # name port command...
     shift 2
     "$@" >> "$work/$name.log" 2>&1 &
     pids+=($!)
-    for _ in $(seq 100); do
+    for _ in $(seq 300); do
         (exec 3<> "/dev/tcp/127.0.0.1/$port") 2>/dev/null && return
         kill -0 "${pids[-1]}" 2>/dev/null || break
         sleep 0.2
@@ -218,9 +225,21 @@ exercise() { # name
     return $result
 }
 
+# balaur's test server, which Blood can only start as a test. It ends by itself and then checks the client.
+simulator() {
+    pids=()
+    trap stop EXIT
+    : > "$work/simulator.log"
+    start simulator 24804 env BLOOD_NO_VERDICT_CACHE=1 blood test --tag simulator
+    "$work/venv/bin/python" interop/simulator.py opc.tcp://127.0.0.1:24804 2> "$work/simulator-client.log" ||
+        { cat "$work/simulator-client.log"; return 1; }
+    wait "${pids[0]}" || { cat "$work/simulator.log"; return 1; }
+    echo "  seen from the server: ok"
+}
+
 runs=()
 for s in "${servers[@]}"; do
-    (exercise "$s") > "$work/$s.txt" 2>&1 &
+    (if [ "$s" = simulator ]; then simulator; else exercise "$s"; fi) > "$work/$s.txt" 2>&1 &
     runs+=($!)
 done
 

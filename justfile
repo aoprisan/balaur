@@ -10,8 +10,9 @@ all: check test lint gen-check check-bindings
 check:
     blood check --all-errors
 
+# The test with this tag is a server that waits for a client: see `interop/run.sh simulator`
 test:
-    blood test
+    blood test --skip-tag simulator
 
 lint:
     blood lint
@@ -40,7 +41,7 @@ crypto-vectors:
 check-timing:
     interop/timing/run.sh
 
-# Run against real servers: all of them, or those named (asyncua, open62541, milo)
+# Run against real servers, and a real client against the test server: all, or those named (asyncua, open62541, milo, simulator)
 interop *servers:
     interop/run.sh {{servers}}
 

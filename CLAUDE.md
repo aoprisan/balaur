@@ -30,7 +30,7 @@ override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocat
 | `balaur_experimental_crypto/` | `UaCrypto` in pure Blood. An unaudited experiment: never a default, a fallback or in an example. No FFI |
 | `codegen/` | generates `balaur/ua/` from the official schemas in `codegen/schemas/` |
 | `examples/` | browse, subscribe, secure |
-| `interop/` | `run.sh` builds and starts reference servers, `client/` is the program that runs against them; `timing/` looks for timing leaks |
+| `interop/` | `simulator.py` runs asyncua against the test server; `run.sh` builds and starts reference servers, `client/` is the program that runs against them; `timing/` looks for timing leaks |
 | `docs/phase0-probe/` | throwaway AWS-LC probe, its own workspace; not part of the build |
 
 Pure functions in the middle, I/O behind services, no host access chosen by the library.
@@ -44,6 +44,7 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 
 - `Session` owns a `Connection`. Services use `exchange`, which adds the request header and turns
   faults into errors. Test them against `ToyLink` in `toy_server_tests.blood` and `toy_subscriptions_tests.blood`.
+  `toy_socket_tests.blood` puts that server behind a socket. It stays test code: a real server would be a package of its own.
 - `Feed` in `subscription.blood` holds a session's subscriptions, and `Sequencer` (pure) the order of their
   messages. Every sequence number leaves it as a message or as lost.
 

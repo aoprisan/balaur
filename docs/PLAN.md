@@ -92,3 +92,4 @@ AWS-LC stays the one to use. Results and limits: `docs/phase6.md`. Nothing was p
 
 - [x] 0.1.1: usable as a dependency; `just outside`
 - [x] 0.2.0: revocation lists (`docs/revocation.md`)
+- [x] The test server over TCP, also checked by asyncua (`docs/interop.md`). A real server stays out of scope.

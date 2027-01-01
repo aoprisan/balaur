@@ -26,6 +26,8 @@ priv enum ToyOp {
     Queued
     MostQueued
     Connections
+    /// Tokens that the channel has had.
+    Tokens
     /// The counter of all nodes.
     Counter
     /// Sends a StatusChangeNotification, and ends the subscriptions if it's bad.
@@ -103,6 +105,7 @@ priv fn toy_act(mut t: Toy, now: u64, op: ToyOp) -> u64 {
         .Queued => t.feed.asks.len()
         .MostQueued => t.feed.most
         .Connections => t.connection
+        .Tokens => (t.token - T_TOKEN).to_u64()
         .Counter => t.feed.counter.to_u64()
         .Status(code) => { for i in 0..t.feed.subs.len() { t.feed.subs[i].status = .Some(code) }; 0 }
         .Forget => { t.feed.subs = []; 0 }
