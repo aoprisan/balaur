@@ -31,7 +31,7 @@ priv fn n_msg(line: u32, n: u32, body: [u8]) -> Vec<u8> { n_frame("MSGF", [n_wor
 priv fn n_total(out: Vec<Output>) -> u64 { let n: u64 = 0; for x in out { if x is .Send { bytes, .. } { n += bytes.len() } }; n }
 
 priv fn n_watch(mut r: Raw, subscription: u32, target: balaur.ua.ReadValueId, n: u64) -> Vec<balaur.StatusCode>
-    needs { Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+    needs { Methods, Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
     let item = balaur.ua.MonitoredItemCreateRequest {
         item_to_monitor: target.clone(), monitoring_mode: .Reporting, requested_parameters: balaur.ua.MonitoringParameters { client_handle: 1, queue_size: 5 },
     }
@@ -45,7 +45,7 @@ priv fn n_value(name: str) -> balaur.ua.ReadValueId { balaur.ua.ReadValueId { no
 priv fn n_bytes(n: u64) -> balaur.Variant { .ByteString(.Some(Vec.filled(n, 7u8))) }
 
 /// Another session on the same line.
-priv fn n_session(mut r: Raw) needs { Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+priv fn n_session(mut r: Raw) needs { Methods, Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
     r.token = balaur.NodeId {}
     let made: balaur.ua.CreateSessionResponse = balaur.decode_message(r_ask(mut r, balaur.ua.CreateSessionRequest { requested_session_timeout: 3_600_000.0 })?, balaur.Limits {})?
     r.token = made.authentication_token.clone()
@@ -61,7 +61,7 @@ priv fn n_news(x: balaur.ua.PublishResponse) -> Vec<balaur.ua.MonitoredItemNotif
 }
 
 test "many requests at once are answered bit by bit, and all of them" {
-    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
         let config = t_config()
         config.name = std.text.from_utf8(Vec.filled(50_000, 120u8))?
         let s = t_server(config)?
@@ -95,7 +95,7 @@ test "many requests at once are answered bit by bit, and all of them" {
 }
 
 priv fn n_many(mut h: Host, mut s: Server, mut fds: Vec<std.os.Fd>, hello: Vec<u8>, body: Vec<u8>)
-    needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    needs { balaur.UaCrypto, balaur.Trust, Methods, Nodes, Users, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let at = std.sys.SocketAddr.localhost(h.port()?)
     for _ in 0..8 {
         let fd = std.sys.Net.connect(at, .None)?
@@ -126,7 +126,7 @@ priv fn n_many(mut h: Host, mut s: Server, mut fds: Vec<std.os.Fd>, hello: Vec<u
 
 test "real sockets: who was sent away can't stay by reading slowly, and who doesn't read can't pile up answers" {
     provide {
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None,
     } {
         let config = t_config()
         config.max_connections = 2
@@ -144,7 +144,7 @@ test "real sockets: who was sent away can't stay by reading slowly, and who does
 }
 
 test "values for which there's no memory are reported as such, and come when there's room again" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let config = t_config()
         config.max_value_bytes = 350_000
         let r = r_new(config)?
@@ -174,7 +174,7 @@ test "values for which there's no memory are reported as such, and come when the
 }
 
 test "looking at large values leaves time for everybody else" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let r = r_new(t_config())?
         let big = r_subscribe(mut r, 1000.0, 1, 1000)?.subscription_id
         let small = r_subscribe(mut r, 1000.0, 1, 1000)?.subscription_id
@@ -197,7 +197,7 @@ test "looking at large values leaves time for everybody else" {
 }
 
 test "a Read stops as soon as it's too much" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let r = r_new(t_config())?
         Values.set(t_id("Any"), n_bytes(2_000_000))
         let small = n_value("Any")
@@ -213,7 +213,7 @@ test "a Read stops as soon as it's too much" {
 }
 
 test "of a Publish request that waits only what the answer needs is kept" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let r = r_new(t_config())?
         r_subscribe(mut r, 1000.0, 1, 1000)?
         let h = r_header(r)
@@ -226,7 +226,7 @@ test "of a Publish request that waits only what the answer needs is kept" {
 }
 
 test "what nobody can come back to makes room" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let config = t_config()
         config.max_all_items = 100
         config.max_sessions = 3
@@ -264,7 +264,7 @@ test "what nobody can come back to makes room" {
 }
 
 test "a subscription left alone ends after its own lifetime" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let r = r_new(t_config())?
         r.s.sessions[0].user = .Named("miha")
         r_subscribe(mut r, 100.0, 1, 50)?
@@ -277,7 +277,7 @@ test "a subscription left alone ends after its own lifetime" {
 }
 
 test "a subscription that was late gets the requests of the session that takes it over" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let r = r_new(t_config())?
         r.s.sessions[0].user = .Named("miha")
         let a = r_subscribe(mut r, 100.0, 100, 1000)?.subscription_id
@@ -297,7 +297,7 @@ test "a subscription that was late gets the requests of the session that takes i
 }
 
 test "a ByteString is an array of Byte, and a path needs every name" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let r = r_new(t_config())?
         r.s.space.variable(t_id("Mixer"), t_id("Raw"), "Raw", VariableInfo { data_type: ns0(3), value_rank: 1, access: READ | WRITE })?
         for (range, v) in [(Option<str>.None, n_bytes(3)), (.Some("1:2"), .ByteString(.Some([1, 2])))] {
@@ -318,7 +318,7 @@ test "a ByteString is an array of Byte, and a path needs every name" {
 }
 
 test "one value that can't be sent doesn't take the others with it, and nothing is said about items that are gone" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let r = r_new(t_config())?
         let id = r_subscribe(mut r, 100.0, 1, 1000)?.subscription_id
         t_speed(5.0)

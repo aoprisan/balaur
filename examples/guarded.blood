@@ -31,7 +31,7 @@ priv fn run(dir: str, name: str, secret: Vec<u8>, port: u16)
     for policy in [balaur.SecurityPolicy.Basic256Sha256, .Aes256Sha256RsaPss] {
         config.securities.push(balaur.ChannelSecurity { policy, mode: .SignAndEncrypt })
     }
-    provide { balaur_awslc.AwsLc(own), balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}), OneUser(name.clone(), secret.clone()) } {
+    provide { balaur_awslc.AwsLc(own), balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}), OneUser(name.clone(), secret.clone()), examples.serve.TankMethods } {
         examples.serve.serve(port, config)?
     }
 }

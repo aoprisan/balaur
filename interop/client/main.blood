@@ -98,6 +98,7 @@ priv fn run(url: str, part: str, extra: str)
             let _ = exercise_subscriptions(url, extra)?
         }
         "events" => exercise_events(url, extra)?
+        "methods" => exercise_methods(url, extra)?
         "restart" => survive_restart(url, extra)?
         "shifted-restart" => exercise_shift(url)?
         _ => fail Broken { step: "arguments", why: "no part $part" }

@@ -7,7 +7,7 @@ priv const T_URI: str = "urn:mixer.example.com:test"
 priv const T_NS: u16 = 2
 
 /// Objects/Mixer with Speed (Double, writable), Name (String), Table (Int32[3], writable), State (enumeration ServerState), Any, and a folder Many
-/// with 25 variables.
+/// with 25 variables. Its methods are Mix (Double, Byte[]; gives a Double and a Byte[]), and Stop, without arguments.
 priv fn t_space() -> AddressSpace fails { SpaceError } {
     let s = AddressSpace.new(T_URI)
     let ns = s.namespace("urn:mixer")
@@ -19,6 +19,11 @@ priv fn t_space() -> AddressSpace fails { SpaceError } {
     s.variable(mixer, t_id("State"), "State", VariableInfo { data_type: ns0(852), access: rw })?
     s.variable(mixer, t_id("Any"), "Any", VariableInfo { value_rank: -2, access: rw })?
     s.variable(mixer, t_id("Hidden"), "Hidden", VariableInfo { data_type: ns0(6), access: WRITE })?
+    s.method(mixer, t_id("Mix"), "Mix", MethodInfo {
+        inputs: [Parameter { name: "Speed", data_type: ns0(11) }, Parameter { name: "Recipe", data_type: ns0(3), value_rank: 1, dimensions: .Some([0]), description: "What goes in" }],
+        outputs: [Parameter { name: "Speed", data_type: ns0(11) }, Parameter { name: "Recipe", data_type: ns0(3), value_rank: 1 }],
+    })?
+    s.method(mixer, t_id("Stop"), "Stop", MethodInfo {})?
     let many = s.folder(mixer, t_id("Many"), "Many")?
     for i in 0..25 { s.variable(many, balaur.NodeId.numeric(ns, i.to_u32()), "V$i", VariableInfo { data_type: ns0(28) })? }
     s
@@ -83,7 +88,7 @@ priv service Peephole {
 priv fn t_hosted(server: Server) -> std.sync.Shared<std.sync.Mutex<Hosted>> { std.sync.Shared.new_mutex(Hosted { server: server.clone() }) }
 
 priv layer ServerLink(move server: Server): balaur.Link, Peephole
-    needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    needs { balaur.UaCrypto, balaur.Trust, Methods, Nodes, Users, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let state: std.sync.Shared<std.sync.Mutex<Hosted>> = t_hosted(server)
 
     fn lines() -> u64 { state.with_mutex { mut h => h.server.lines() } }

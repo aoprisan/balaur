@@ -32,6 +32,10 @@ priv fn h_requests(r: Raw, subscription: u32, items: Vec<u32>) -> Vec<Vec<u8>> f
             balaur.ua.WriteValue { node_id: t_id("Any"), attribute_id: 13, value: t_data(balaur.Variant.matrix(.Int32(.Some([1, 2, 3, 4])), [2, 2])?) },
             balaur.ua.WriteValue { node_id: t_id("Speed"), attribute_id: 13, value: t_data(.Double(nan)) },
         ]) })?,
+        h_bytes(balaur.ua.CallRequest { request_header: h.clone(), methods_to_call: .Some([
+            balaur.ua.CallMethodRequest { object_id: t_id("Mixer"), method_id: t_id("Mix"), input_arguments: .Some([.Double(nan), .ByteString(.Some([1, 2]))]) },
+            balaur.ua.CallMethodRequest { object_id: t_id("Mixer"), method_id: t_id("Speed"), input_arguments: .Some([balaur.Variant.matrix(.Int32(.Some([1, 2, 3, 4])), [2, 2])?]) },
+        ]) })?,
         h_bytes(balaur.ua.BrowseRequest { request_header: h.clone(), requested_max_references_per_node: 2, nodes_to_browse: .Some([
             balaur.ua.BrowseDescription { node_id: t_id("Many"), browse_direction: .Both, reference_type_id: ns0(33), include_subtypes: true, node_class_mask: 0, result_mask: 63 },
         ]) })?,
@@ -69,7 +73,7 @@ priv fn h_requests(r: Raw, subscription: u32, items: Vec<u32>) -> Vec<Vec<u8>> f
     all
 }
 
-priv fn h_handle(mut r: Raw, body: Vec<u8>) -> Vec<u8> needs { Nodes, std.sys.Random } {
+priv fn h_handle(mut r: Raw, body: Vec<u8>) -> Vec<u8> needs { Methods, Nodes, std.sys.Random } {
     provide { balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody } {
         r.request += 1
         r.s.fate = .Now
@@ -80,7 +84,7 @@ priv fn h_handle(mut r: Raw, body: Vec<u8>) -> Vec<u8> needs { Nodes, std.sys.Ra
 }
 
 /// A server with a session, and in it a subscription with items and a Publish request.
-priv fn h_ready(mut r: Raw) -> (u32, Vec<u32>) needs { Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+priv fn h_ready(mut r: Raw) -> (u32, Vec<u32>) needs { Methods, Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
     let made: balaur.ua.CreateSessionResponse = balaur.decode_message(r_ask(mut r, balaur.ua.CreateSessionRequest { requested_session_timeout: 60_000.0 })?, balaur.Limits {})?
     r.token = made.authentication_token.clone()
     let _: balaur.ua.ActivateSessionResponse = balaur.decode_message(r_ask(mut r, balaur.ua.ActivateSessionRequest { request_header: r_header(r) })?, balaur.Limits {})?
@@ -117,9 +121,9 @@ priv fn h_sound(r: Raw) {
 }
 
 test "every request, cut short anywhere, is a decoding error, and whole it isn't" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Mixing() } {
         let r = r_new(h_config())?
-        for k in 0..24u64 {
+        for k in 0..25u64 {
             r.s.sessions = []
             r.s.subscriptions = []
             let (id, items) = h_ready(mut r)?
@@ -165,7 +169,7 @@ priv fn h_damage(mut d: Dice, body: Vec<u8>, from: u64) -> Vec<u8> {
 }
 
 test "damaged requests, thousands of them, leave the server as sound as before" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Mixing() } {
         let r = r_new(h_config())?
         let d = Dice { seed: 5 }
         let (id, items) = h_ready(mut r)?

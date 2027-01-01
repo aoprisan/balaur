@@ -25,11 +25,32 @@ pub struct VariableInfo {
     pub minimum_sampling_ms: f64 = -1.0
 }
 
-/// What a node has beyond its names, by its class. Methods and views are missing so far.
+/// One argument of a method, going in or coming out.
+@derive(Eq, Show)
+pub struct Parameter {
+    pub name: str
+    pub data_type: balaur.NodeId
+    /// As in `VariableInfo`.
+    pub value_rank: i32 = -1
+    pub dimensions: Option<Vec<u32>> = .None
+    /// For people.
+    pub description: str = ""
+}
+
+@derive(Eq, Show)
+pub struct MethodInfo {
+    pub inputs: Vec<Parameter> = []
+    pub outputs: Vec<Parameter> = []
+    /// Whether anybody can call it at all. What a user may call is up to `Methods.allows`.
+    pub executable: bool = true
+}
+
+/// What a node has beyond its names, by its class. Views are missing so far.
 @derive(Eq, Show)
 pub enum NodeKind {
     Object { event_notifier: u8 }
     Variable(VariableInfo)
+    Method(MethodInfo)
     ObjectType { is_abstract: bool }
     VariableType { info: VariableInfo, is_abstract: bool }
     DataType { is_abstract: bool }
@@ -65,12 +86,14 @@ pub enum SpaceError {
     BadNamespace
     /// A reference type, data type or type definition of the wrong class, or an abstract or not hierarchical reference type.
     WrongClass
+    /// A method whose arguments can't be encoded.
+    TooLarge
 }
 
 pub struct AddressSpace {
     priv uris: Vec<str>
     priv nodes: Vec<Node>
-    /// Values that never change, such as the names of an enumeration, by place.
+    /// Values that never change, such as the names of an enumeration or the arguments of a method, by place.
     priv fixed: Map<u64, balaur.Variant>
     priv arrows: Vec<Vec<Arrow>>
     priv places: Map<balaur.NodeId, u64>
@@ -174,7 +197,8 @@ pub fn AddressSpace.node(s: AddressSpace, id: balaur.NodeId) -> Option<Node> {
 pub fn AddressSpace.len(s: AddressSpace) -> u64 { s.nodes.len() }
 
 /// Adds a node below `parent`. `reference` is a hierarchical reference type such as `balaur.ids.ORGANIZES`. Objects and variables need a
-/// `type_definition`, others must not have one.
+/// `type_definition`, others must not have one. A method goes below an object or an object type, with HasComponent, and brings the properties
+/// that describe its arguments along.
 pub fn AddressSpace.add(mut s: AddressSpace, move node: Node, parent: balaur.NodeId, reference: balaur.NodeId, type_definition: Option<balaur.NodeId>)
     fails { SpaceError } {
     let ns = node.id.namespace_index.to_u64()
@@ -195,8 +219,13 @@ pub fn AddressSpace.add(mut s: AddressSpace, move node: Node, parent: balaur.Nod
         _ => if type_definition is .Some(_) { fail .WrongClass }
     }
     if node.kind is .Variable(info) | .VariableType { info, .. } {
-        let t = place(s, info.data_type) ?? { fail .Unknown }
-        if !(s.nodes[t].kind is .DataType { .. }) { fail .WrongClass }
+        check_data_type(s, info.data_type)?
+    }
+    let described: Vec<(balaur.NodeId, str, balaur.Variant)> = []
+    if node.kind is .Method(info) {
+        if !(s.nodes[above].kind is .Object { .. } | .ObjectType { .. }) || !is_a(s, kind, ns0(balaur.ids.HAS_COMPONENT)) { fail .WrongClass }
+        if describe(s, node.id, "InputArguments", info.inputs)? is .Some(x) { described.push(x.clone()) }
+        if describe(s, node.id, "OutputArguments", info.outputs)? is .Some(x) { described.push(x.clone()) }
     }
     let at = push_node(mut s, move node)
     connect(mut s, kind, above, at)
@@ -204,6 +233,49 @@ pub fn AddressSpace.add(mut s: AddressSpace, move node: Node, parent: balaur.Nod
         // Every address space has it.
         connect(mut s, place(s, ns0(balaur.ids.HAS_TYPE_DEFINITION)) ?? 0, at, t)
     }
+    for (id, name, value) in described {
+        let length = if value is .Array(a) { a.values.len().to_u32() } else { 0 }
+        let info = VariableInfo { data_type: ns0(TYPE_ARGUMENT), value_rank: 1, dimensions: .Some([length]) }
+        // The names are the specification's.
+        let property = push_node(mut s, Node { browse_name: balaur.QualifiedName { name: .Some(name.clone()) }, ..named_node(id, name, .Variable(info)) })
+        connect(mut s, place(s, ns0(balaur.ids.HAS_PROPERTY)) ?? 0, at, property)
+        connect(mut s, place(s, ns0(balaur.ids.HAS_TYPE_DEFINITION)) ?? 0, property, place(s, ns0(balaur.ids.PROPERTY_TYPE)) ?? 0)
+        s.fixed.insert(property, value.clone())
+    }
+}
+
+priv const TYPE_ARGUMENT: u32 = 296
+
+priv fn check_data_type(s: AddressSpace, id: balaur.NodeId) fails { SpaceError } {
+    let t = place(s, id) ?? { fail .Unknown }
+    if !(s.nodes[t].kind is .DataType { .. }) { fail .WrongClass }
+}
+
+/// The id of a method's property, such as `Mixer.Start.InputArguments`, or `i=7.InputArguments` if the method has a number.
+priv fn below(id: balaur.NodeId, name: str) -> balaur.NodeId {
+    let front = if id.id is .Text(.Some(t)) { t.clone() } else { "${balaur.NodeId { id: id.id.clone() }}" }
+    balaur.NodeId.text(id.namespace_index, "$front.$name")
+}
+
+/// The property for one side of a method, or nothing if there are no arguments.
+priv fn describe(s: AddressSpace, method: balaur.NodeId, name: str, list: [Parameter]) -> Option<(balaur.NodeId, str, balaur.Variant)> fails { SpaceError } {
+    if list.len() == 0 { return .None }
+    for p in list { check_data_type(s, p.data_type)? }
+    let id = below(method, name)
+    if s.has(id) { fail .Duplicate }
+    .Some((id, name.clone(), arguments_value(list)?))
+}
+
+priv fn arguments_value(list: [Parameter]) -> balaur.Variant fails { SpaceError } {
+    let out: Vec<balaur.ExtensionObject> = []
+    for p in list {
+        let a = balaur.ua.Argument {
+            name: .Some(p.name.clone()), data_type: p.data_type.clone(), value_rank: p.value_rank, array_dimensions: p.dimensions.clone(),
+            description: if p.description.is_empty() { balaur.LocalizedText {} } else { balaur.LocalizedText { text: .Some(p.description.clone()) } },
+        }
+        out.push(balaur.ExtensionObject.from(a, balaur.Limits {}) catch { _ => fail .TooLarge })
+    }
+    balaur.Variant.array(.ExtensionObject(.Some(out)))
 }
 
 /// Adds a folder, and gives its id back.
@@ -231,6 +303,13 @@ pub fn AddressSpace.variable(mut s: AddressSpace, parent: balaur.NodeId, id: bal
 pub fn AddressSpace.property(mut s: AddressSpace, parent: balaur.NodeId, id: balaur.NodeId, name: str, info: VariableInfo) -> balaur.NodeId
     fails { SpaceError } {
     s.add(named_node(id, name, .Variable(info.clone())), parent, ns0(balaur.ids.HAS_PROPERTY), .Some(ns0(balaur.ids.PROPERTY_TYPE)))?
+    id.clone()
+}
+
+/// Adds a method, and gives its id back. What it does comes from `Methods`.
+pub fn AddressSpace.method(mut s: AddressSpace, parent: balaur.NodeId, id: balaur.NodeId, name: str, info: MethodInfo) -> balaur.NodeId
+    fails { SpaceError } {
+    s.add(named_node(id, name, .Method(info.clone())), parent, ns0(balaur.ids.HAS_COMPONENT), .None)?
     id.clone()
 }
 

@@ -178,7 +178,7 @@ balaur's client also stayed away until its session had ended, and took the subsc
 
 Done, except for the Compliance Test Tool, which nobody here has. So whether the server conforms is only known as far as the tests and the four foreign clients go.
 
-- `balaur_server/hostile_tests.blood` sends each of the 24 requests cut short at every byte, then 6,000 damaged ones, and checks after each that what the server keeps is
+- `balaur_server/hostile_tests.blood` sends each of the 25 requests cut short at every byte, then 6,000 damaged ones, and checks after each that what the server keeps is
   within its limits. That found a response limit that was taken from the wrong session.
 - Two reviews by AI models, one of logins and trust and one of the network side, found 23 defects, none of them a trap. They're in [audit.md](audit.md), and
   `review_tests.blood` and `limits_tests.blood` have the tests.
@@ -190,7 +190,27 @@ Done, except for the Compliance Test Tool, which nobody here has. So whether the
 - Values have a budget: an item whose value has no room in `max_value_bytes` or `max_all_bytes` gets `Bad_OutOfMemory` and is tried again at each look. Beyond 16 MB of values in
   one turn the others have to wait for 50 ms, so with many large values sampling gets slower than asked for.
 
-Later, if wanted: methods, events and alarms, structures of the program's own, loading a node set from a file.
+### S6: methods
+
+Not released yet.
+
+- [x] Nodes for methods, with their arguments; Call with all checks; rights for each user
+- [x] The example `serve` has a method, and balaur's own `call` uses it
+- [x] Interop with all three clients, and with balaur's own
+
+`AddressSpace.method` adds a method below an object or an object type, and a layer for the service `Methods` does the work. See `TankMethods` in `examples/serve.blood`.
+
+- **The server checks first:** that the object or its type has the method, that it's executable, that `Methods.allows` lets the user call it, and that the arguments have the declared
+  number and types. The program only has to look at their values, and says with `MethodError.Arguments` which one won't do.
+- It checks the outputs, too. If they aren't what was declared, the client gets `Bad_InternalError`, **although the method has run**.
+- **A method runs in the server's only thread**, so everybody waits until it's done. What takes long should be started by the method, with its progress in a variable. There is no
+  way to answer later. `max_calls`, 100, limits the calls in one request.
+- The client always gets to know what has run: if the response has no room for all statuses, nothing runs, and if the outputs of one method have no room, only that one gets
+  `Bad_ResponseTooLarge`. The exception is a connection that breaks.
+- If the client names the type's method, but the object has one of its own with the same name, that one runs, with its own rights.
+- **Not there:** optional arguments (HasOptionalInputArgumentDescription), diagnostic texts, and the standard's own methods on the Server object, such as GetMonitoredItems.
+
+Later, if wanted: events and alarms, structures of the program's own, loading a node set from a file.
 
 ## What is harder than in the client
 

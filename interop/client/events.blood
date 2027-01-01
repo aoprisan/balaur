@@ -127,6 +127,13 @@ priv fn alarms(mut s: balaur.Session, level: str) needs { balaur.Link, balaur.Ua
     say("alarms: ok, ${first.name ?? "?"} with severity ${first.severity}, active ${first.active}, acknowledging: $seen")
 }
 
+priv fn exercise_methods(url: str, level: str) needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let s = open(url, balaur.SessionConfig {}, .Anonymous)?
+    let result = try methods(mut s, level)
+    let _ = s.close()
+    result?
+}
+
 priv fn exercise_events(url: str, level: str) needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     let s = open(url, balaur.SessionConfig {}, .Anonymous)?
     let result: Result<(), Broken> = try {

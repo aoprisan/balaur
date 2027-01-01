@@ -69,6 +69,20 @@ int main(int argc, char **argv) {
     if (code != UA_STATUSCODE_GOOD || class != UA_NODECLASS_REFERENCETYPE) return failed("read the class", code);
     printf("  open62541, read and write: ok\n");
 
+    UA_Double numbers[2] = {1.0, 4.0};
+    UA_Variant inputs[2], *outputs;
+    for (int i = 0; i < 2; i++) UA_Variant_setScalar(&inputs[i], &numbers[i], &UA_TYPES[UA_TYPES_DOUBLE]);
+    UA_NodeId object = UA_NODEID_STRING(1, "numbers"), method = UA_NODEID_STRING(1, "divide");
+    code = UA_Client_call(client, object, method, 2, inputs, &n, &outputs);
+    if (code != UA_STATUSCODE_GOOD || n != 1 || !UA_Variant_hasScalarType(outputs, &UA_TYPES[UA_TYPES_DOUBLE]) || *(UA_Double *)outputs->data != 0.25) return failed("call", code);
+    UA_Array_delete(outputs, n, &UA_TYPES[UA_TYPES_VARIANT]);
+    code = UA_Client_call(client, object, method, 1, inputs, &n, &outputs);
+    if (code != UA_STATUSCODE_BADARGUMENTSMISSING) return failed("call with one argument", code);
+    numbers[1] = 0.0;
+    code = UA_Client_call(client, object, method, 2, inputs, &n, &outputs);
+    if (code != UA_STATUSCODE_BADINVALIDARGUMENT) return failed("divide by nothing", code);
+    printf("  open62541, methods: ok\n");
+
     // The session goes on over a new channel.
     UA_Client_disconnectSecureChannel(client);
     UA_SecureChannelState channel;

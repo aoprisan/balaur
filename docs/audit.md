@@ -40,7 +40,7 @@ analysis, and a server that lies in its values. Also enough computers to use up 
 | Subscriptions | `balaur/sequence.blood`, `subscription.blood` | nothing lost without a notice |
 | The server's channel | `balaur/server_channel.blood`, `proofs.blood` | the order of trusting, decrypting and verifying; tokens; what a stranger can cost |
 | The server's sessions and logins | `balaur_server/session.blood`, `users.blood`, `handle.blood` | tokens, moving to another channel, delays and lockout |
-| The server's services | `balaur_server/access.blood`, `browse.blood`, `items.blood`, `subscriptions.blood` | access rights, limits, lost values |
+| The server's services | `balaur_server/access.blood`, `browse.blood`, `methods.blood`, `items.blood`, `subscriptions.blood` | access rights, limits, lost values |
 | The server's loop | `balaur_server/host.blood` | one thread for everybody: whoever holds it up holds up all |
 
 `balaur_experimental_crypto` isn't meant to be used and needs no audit. `codegen/` only matters for its output,

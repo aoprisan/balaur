@@ -46,6 +46,19 @@ public class MiloSession {
         check(status.getState() == ServerState.Running, "status: " + status);
         System.out.println("  Milo, read and write: ok, matrix " + got.get(3).getValue().getValue());
 
+        NodeId numbers = new NodeId(1, "numbers"), divide = new NodeId(1, "divide");
+        CallMethodResult[] called = client.call(List.of(
+            new CallMethodRequest(numbers, divide, new Variant[] {new Variant(1.0), new Variant(4.0)}),
+            new CallMethodRequest(numbers, divide, new Variant[] {new Variant(1.0), new Variant(0.0)}),
+            new CallMethodRequest(numbers, new NodeId(1, "locked"), new Variant[] {}))).getResults();
+        check(called[0].getStatusCode().isGood() && called[0].getOutputArguments()[0].getValue().equals(0.25), "call: " + called[0]);
+        check(called[1].getStatusCode().getValue() == StatusCodes.Bad_InvalidArgument && called[1].getInputArgumentResults()[0].isGood()
+            && called[1].getInputArgumentResults()[1].getValue() == StatusCodes.Bad_OutOfRange, "call: " + called[1]);
+        check(called[2].getStatusCode().getValue() == StatusCodes.Bad_NotExecutable, "call: " + called[2]);
+        var arguments = client.getAddressSpace().getObjectNode(numbers).getMethod(new QualifiedName(1, "divide")).getInputArguments();
+        check(arguments.length == 2 && arguments[1].getName().equals("b") && arguments[1].getDescription().text().equals("not 0"), "arguments");
+        System.out.println("  Milo, methods: ok");
+
         client.disconnect();
         System.out.println("  Milo, disconnect: ok");
         System.exit(0);

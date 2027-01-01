@@ -16,7 +16,7 @@ priv layer OnlyNamed(): Nodes {
 }
 
 test "another user of the session sees nothing of what the one before could" {
-    provide { std.sys.Clock.Test, t_random(), OnlyNamed() } {
+    provide { std.sys.Clock.Test, t_random(), OnlyNamed(), Methods.None } {
         let r = r_new(t_config())?
         // As if somebody had logged in.
         r.s.sessions[0].user = .Named("miha")
@@ -46,7 +46,7 @@ test "another user of the session sees nothing of what the one before could" {
 }
 
 test "hanging up doesn't make guessing faster" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory(), Methods.None } {
         provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
             let sc = t_secure_config()
             sc.unsecured = true
@@ -66,7 +66,7 @@ test "hanging up doesn't make guessing faster" {
 }
 
 test "a login of one's own doesn't buy more guesses at somebody else" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory(), Methods.None } {
         provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
             provide { ServerLink(t_secure_server(t_secure_config())?) } {
                 provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {
@@ -94,7 +94,7 @@ test "a login of one's own doesn't buy more guesses at somebody else" {
 }
 
 test "a client whose certificate is revoked loses its channel at the next renewal" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory(), Methods.None } {
         provide { ToyCrypto(toy_certificate("server"), []), ShortTrust(), ToyUsers() } {
             provide { ServerLink(t_secure_server(t_secure_config())?) } {
                 provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {

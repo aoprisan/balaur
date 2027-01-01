@@ -473,7 +473,7 @@ priv fn send_message(mut s: Server, call: Call, i: u64, subscription: u32, numbe
 }
 
 /// Time went by: looks at the items that are due, and then does the publishing cycles.
-priv fn run_subscriptions(mut s: Server, now: balaur.Now) needs { Nodes } {
+priv fn run_subscriptions(mut s: Server, now: balaur.Now) needs { Methods, Nodes } {
     let call = Call { now, line: 0, request: 0, header: balaur.ua.RequestHeader {} }
     sample_all(mut s, call)
     // Those that go first get the requests, if there are too few.

@@ -16,7 +16,8 @@ pub struct Failed { pub why: str }
 
 priv fn tank_id(name: str) -> balaur.NodeId { balaur.NodeId.text(2, name) }
 
-/// Objects/Tank with Level, in litres, and two variables that clients can write: Inflow, in litres per second, and Valve.
+/// Objects/Tank with Level, in litres, two variables that clients can write, Inflow, in litres per second, and Valve, and the method Fill, which pours
+/// some litres in at once and gives the new level.
 priv fn tank() -> balaur_server.AddressSpace fails { balaur_server.SpaceError } {
     let s = balaur_server.AddressSpace.new(URI)
     // Its index is 2: after the standard's and the server's own.
@@ -28,6 +29,10 @@ priv fn tank() -> balaur_server.AddressSpace fails { balaur_server.SpaceError } 
     s.variable(tank, tank_id("Tank.Level"), "Level", balaur_server.VariableInfo { data_type: double.clone() })?
     s.variable(tank, tank_id("Tank.Inflow"), "Inflow", balaur_server.VariableInfo { data_type: double, access: rw })?
     s.variable(tank, tank_id("Tank.Valve"), "Valve", balaur_server.VariableInfo { data_type: boolean, access: rw })?
+    s.method(tank, tank_id("Tank.Fill"), "Fill", balaur_server.MethodInfo {
+        inputs: [balaur_server.Parameter { name: "Litres", data_type: balaur.NodeId.numeric(0, 11), description: "0 or more, as long as they fit" }],
+        outputs: [balaur_server.Parameter { name: "Level", data_type: balaur.NodeId.numeric(0, 11) }],
+    })?
     s
 }
 
@@ -45,9 +50,23 @@ priv fn step() needs { balaur_server.Values } {
     balaur_server.Values.set(tank_id("Tank.Level"), .Double(next))
 }
 
+/// What the tank's method does.
+pub layer TankMethods: balaur_server.Methods needs { balaur_server.Values } {
+    fn call(_caller: balaur_server.Caller, _object: balaur.NodeId, method: balaur.NodeId, arguments: [balaur.Variant]) -> Vec<balaur.Variant>
+        fails { balaur_server.MethodError } {
+        // The server has checked their number and types already.
+        if method != tank_id("Tank.Fill") || !(arguments[0] is .Double(_)) { fail .Status(balaur.status.BAD_NOT_IMPLEMENTED) }
+        let litres = if arguments[0] is .Double(x) { x } else { 0.0 }
+        let level = number("Tank.Level") + litres
+        if !(litres >= 0.0 && level <= FULL) { fail .Arguments([balaur.status.BAD_OUT_OF_RANGE]) }
+        balaur_server.Values.set(tank_id("Tank.Level"), .Double(level))
+        [.Double(level)]
+    }
+}
+
 /// Runs the tank. `config` says who may come in.
 pub fn serve(port: u16, move config: balaur_server.ServerConfig)
-    needs { balaur.UaCrypto, balaur.Trust, balaur_server.Nodes, balaur_server.Users, balaur_server.Values, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { balaur.UaCrypto, balaur.Trust, balaur_server.Methods, balaur_server.Nodes, balaur_server.Users, balaur_server.Values, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { Failed } {
     let space = tank() catch { e => fail Failed { why: "the nodes: $e" } }
     for (name, value) in [("Tank.Level", balaur.Variant.Double(50.0)), ("Tank.Inflow", .Double(2.0)), ("Tank.Valve", .Boolean(true))] {
@@ -82,7 +101,7 @@ pub fn main() -> u8 {
         let config = config(port.to_u16())
         config.unsecured = true
         config.anonymous = true
-        serve(port.to_u16(), config) catch { Failed { why } => { std.sys.Stdio.eprintln("error: $why"); return 1 } }
+        try { provide { TankMethods } { serve(port.to_u16(), config)? } } catch { Failed { why } => { std.sys.Stdio.eprintln("error: $why"); return 1 } }
         0
     }
 }
