@@ -82,9 +82,9 @@ priv fn start(mut s: Session, settings: SubscriptionSettings, items: u32) -> Wat
 }
 
 /// Listens to three items for `ms`.
-priv fn run_plain(ms: u64, config: SessionConfig, settings: SubscriptionSettings) -> Ledger
+priv fn run_plain(ms: u64, config: SessionConfig, settings: SubscriptionSettings, url: str = T_URL) -> Ledger
     needs { Link, UaCrypto, Trust, std.sys.Clock } fails { ClientError } {
-    let s = Session.open(T_URL, .Anonymous, config)?
+    let s = Session.open(url, .Anonymous, config)?
     let l = Ledger {}
     let done: Result<(), ClientError> = try {
         let b = start(mut s, settings, 3)?
@@ -380,9 +380,9 @@ test "answers that don't fit are errors" {
 }
 
 /// Listens for a while, does `ops`, waits for the error, reconnects and listens again.
-priv fn over(ops: [ToyOp], mut l: Ledger, away_ms: u64, config: SessionConfig = SessionConfig {}) -> Result<Reconnected, ClientError>
+priv fn over(ops: [ToyOp], mut l: Ledger, away_ms: u64, config: SessionConfig = SessionConfig {}, url: str = T_URL) -> Result<Reconnected, ClientError>
     needs { Link, UaCrypto, Trust, ToyLog, std.sys.Clock, std.sys.Random } {
-    let s = match move (try Session.open(T_URL, .Anonymous, config)) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let s = match move (try Session.open(url, .Anonymous, config)) { .Ok(s) => move s, .Err(e) => return .Err(e) }
     let done: Result<Reconnected, ClientError> = try {
         let b = start(mut s, FAST, 3)?
         listen_for(mut s, mut l, b.handles, 1000)?

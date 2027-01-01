@@ -92,9 +92,25 @@ lists. The servers' keys have 2048 bits, open62541's 4096.
 ## Not covered by a real server
 
 Sequence numbers that wrap, abort chunks, Error messages, use of the old token after a renewal,
-renewals that fail, and responses that come out of order. These have unit tests with a simulated
-server only. The same goes for late and wrong answers in a session, and for lost and late notifications. No server disagreed, so nothing
-was captured with Wireshark.
+renewals that fail, and responses that come out of order. The same goes for late and wrong answers in a
+session, and for lost and late notifications. All of these are tested with balaur's own test server: in
+memory, and since 2027-01-01 over TCP too. No server disagreed, so nothing was captured with Wireshark.
+
+## The test server
+
+`balaur/toy_server_tests.blood` can misbehave on request, and `balaur/toy_socket_tests.blood` puts it behind a
+socket on this machine. It's test code: it isn't part of the library, knows no names, has no Objects folder
+and serves one connection at a time, over TCP only without security.
+
+- `just test` runs balaur against it over TCP, with the faults above. Some runs split the server's bytes
+  into pieces of 1 or 7.
+- `interop/run.sh simulator` runs asyncua against it, to find mistakes that the client and its test server
+  share: endpoints, reading, writing, continuation points, and a subscription for 4 s without a gap, while
+  tokens are renewed, the old one is used a little longer and the sequence numbers wrap. In the end the server
+  checks that all continuation points were released and messages acknowledged.
+
+It found one on the first day: the test server left `CreatedAt` in its security tokens empty. balaur doesn't
+use that field, but asyncua does, and ended the connection after the first renewal.
 
 ## Revocation lists
 

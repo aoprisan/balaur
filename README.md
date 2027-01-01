@@ -91,8 +91,8 @@ just check-bindings   # only the C declarations, against the AWS-LC headers
 just check-timing   # the experimental cryptography under Valgrind
 just gen    # regenerate balaur/ua/ from the official schemas
 just outside   # build the examples in a project of their own, from the last commit, which has to be on GitHub
-just interop asyncua   # run against a real server; without a name, against all three
+just interop asyncua   # run against a real server; without a name, against all of them
 ```
 
 GitHub Actions runs `just all`, `just check-timing` and `just outside` on every pull request, and the servers
-every Monday and when `interop/` changes.
+every Monday and when `interop/` or the test server changes.

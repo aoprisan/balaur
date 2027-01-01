@@ -18,6 +18,20 @@ priv enum Mischief {
     /// A message of another type.
     WrongType
     HangUp
+    /// Starts the answer, then gives it up with an abort chunk.
+    Abort
+    /// An Error message instead of the answer, then the end of the connection.
+    Error
+}
+
+/// What the server does when the client asks for a new token.
+@derive(Copy, Eq, Show)
+priv enum ToyRenewal {
+    Give
+    /// Gives it, but seals this many more messages with the old one, as Part 6, 6.7.4 allows.
+    Linger(u32)
+    Refuse
+    Ignore
 }
 
 priv struct ToyConfig {
@@ -48,6 +62,9 @@ priv struct ToyConfig {
     /// The first Republish requests that get no answer.
     priv mute_republish: u64 = 0
     priv token_ms: u32 = 3_600_000
+    priv renewal: ToyRenewal = .Give
+    /// The sequence number before the first one.
+    priv number: u32 = 50
     /// A second endpoint, besides the one without security.
     priv secured: Option<(SecurityPolicy, SecurityMode)> = .None
     priv certificate: Vec<u8> = toy_server()
@@ -96,6 +113,12 @@ priv struct Toy {
     priv peak: u64
     /// The connection is broken.
     priv gone: bool
+    /// It breaks as soon as `out` is empty.
+    priv ending: bool
+    /// The time of day when bytes last came.
+    priv wall: DateTime
+    /// Messages still to be sealed with the old token.
+    priv lingering: u32
     /// Counts connections. Only the newest one works.
     priv connection: u64
     priv refuse: u64
@@ -198,7 +221,11 @@ priv layer ToyLink(move config: ToyConfig): Link, ToyLog needs { std.sys.Clock, 
         let mine: u64 = match wire { .Handle(n) => n, .Socket(_) => 0 }
         if state.with_mutex({ mut t => t.connection != mine }) { return Turn { sent: 0, received: 0, ended: true } }
         if out.len() > 0 {
-            state.with_mutex { mut t => toy_take(mut t, now, out) }
+            let wall = DateTime.from_timestamp(std.sys.Clock.wall())
+            state.with_mutex { mut t =>
+                t.wall = wall
+                toy_take(mut t, now, out)
+            }
             return Turn { sent: out.len(), received: 0, ended: false }
         }
         let got: Vec<u8> = []
@@ -224,8 +251,8 @@ priv layer ToyLink(move config: ToyConfig): Link, ToyLog needs { std.sys.Clock, 
 
 priv fn new_toy(config: ToyConfig) -> std.sync.Shared<std.sync.Mutex<Toy>> {
     std.sync.Shared.new_mutex(Toy {
-        config: config.clone(), reader: FrameReader { held: [] }, partial: [], number: 50, due: [], out: [], requests: [], open: [],
-        last_point: 0, peak: 0, gone: false, connection: 0, refuse: 0, token: T_TOKEN, sessions: [], last_session: 0, feed: ToyFeed {},
+        config: config.clone(), reader: FrameReader { held: [] }, partial: [], number: config.number, due: [], out: [], requests: [], open: [],
+        last_point: 0, peak: 0, gone: false, ending: false, lingering: 0, wall: DATE_TIME_MIN, connection: 0, refuse: 0, token: T_TOKEN, sessions: [], last_session: 0, feed: ToyFeed {},
         client: [], keys: [], nonces: 0, session_nonce: [],
     })
 }
@@ -239,6 +266,8 @@ priv fn toy_connect(mut t: Toy, now: u64) -> u64 {
     t.due = []
     t.out = []
     t.gone = false
+    t.ending = false
+    t.lingering = 0
     t.token = T_TOKEN
     t.client = []
     t.keys = []
@@ -262,7 +291,17 @@ priv fn toy_give(mut t: Toy, now: u64, max: u64, mut got: Vec<u8>) -> u64 {
     let n = std.num.min<u64>(t.out.len(), max)
     got.append_copy(t.out[0..n].to_vec())
     t.out.drop_front(n)
+    if t.ending && t.out.len() == 0 { t.gone = true }
     next
+}
+
+/// One chunk, with the next sequence number.
+priv fn toy_chunk(mut t: Toy, id: u32, flag: u8, body: [u8]) {
+    let sequence = Sequence { number: toy_number(mut t), request_id: id }
+    let old: u32 = if t.lingering > 0 { 1 } else { 0 }
+    t.lingering -= old
+    let head = SymmetricHeader { channel_id: T_CHANNEL, token_id: t.token - 1 - old, sequence }
+    t.out.append_move(toy_seal_chunk(t, flag, head, body))
 }
 
 /// Sends an answer in small chunks, to have several. Sequence numbers follow the order of sending.
@@ -271,9 +310,7 @@ priv fn toy_frames(mut t: Toy, id: u32, answer: [u8]) {
     while true {
         let end = std.num.min<u64>(answer.len(), at + 8000)
         let flag = if end == answer.len() { FINAL } else { INTERMEDIATE }
-        let sequence = Sequence { number: toy_number(mut t), request_id: id }
-        let head = SymmetricHeader { channel_id: T_CHANNEL, token_id: t.token - 1, sequence }
-        t.out.append_move(toy_seal_chunk(t, flag, head, answer[at..end]))
+        toy_chunk(mut t, id, flag, answer[at..end])
         at = end
         if flag == FINAL { return }
     }
@@ -291,6 +328,18 @@ priv fn toy_take(mut t: Toy, now: u64, bytes: [u8]) {
             .Open => {
                 let opened = toy_read_open(mut t, f) ?? { return }
                 let id = opened.sequence.request_id
+                if t.token > T_TOKEN {
+                    match t.config.renewal {
+                        .Give => ()
+                        .Linger(n) => t.lingering = n
+                        .Refuse => {
+                            let sequence = Sequence { number: toy_number(mut t), request_id: id }
+                            t.out.append_move(toy_seal_open(t, sequence, t_fault(balaur.status.BAD_TOO_MANY_OPERATIONS.code)))
+                            continue
+                        }
+                        .Ignore => continue
+                    }
+                }
                 let token = t.token
                 t.token += 1
                 let nonce: Option<Vec<u8>> = .None
@@ -306,7 +355,7 @@ priv fn toy_take(mut t: Toy, now: u64, bytes: [u8]) {
                 }
                 let body = encode_message(balaur.ua.OpenSecureChannelResponse {
                     security_token: balaur.ua.ChannelSecurityToken {
-                        channel_id: T_CHANNEL, token_id: token, revised_lifetime: t.config.token_ms,
+                        channel_id: T_CHANNEL, token_id: token, created_at: t.wall, revised_lifetime: t.config.token_ms,
                     },
                     server_nonce: nonce,
                 }, Limits {}) ?? []
@@ -341,6 +390,16 @@ priv fn toy_request(mut t: Toy, now: u64, id: u32, body: Vec<u8>) {
     match mischief {
         .Some(.HangUp) => { t.gone = true; return }
         .Some(.Silence) => return
+        .Some(.Abort) => {
+            toy_chunk(mut t, id, INTERMEDIATE, [1, 2, 3])
+            toy_chunk(mut t, id, ABORT, error_body(balaur.status.BAD_RESPONSE_TOO_LARGE.code, "too much"))
+            return
+        }
+        .Some(.Error) => {
+            t.out.append_move(error_frame(balaur.status.BAD_TCP_INTERNAL_ERROR.code, "going down"))
+            t.ending = true
+            return
+        }
         .Some(.Late(ms)) => due = now + ms * T_MS
         _ => ()
     }

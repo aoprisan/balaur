@@ -1,0 +1,297 @@
+/// The server in `toy_server_tests.blood` behind a real socket, in real time. So the faults that no real
+/// server showed (docs/interop.md) go through the TCP layer, and another client can check the server itself:
+/// `interop/run.sh simulator`. It serves one connection at a time, without security, to this machine only.
+namespace balaur
+
+/// The server without its `Link`, for whoever has the sockets.
+priv shareable service ToyHost {
+    /// The number of the new connection, or 0 if it's refused.
+    fn accepted() -> u64
+    /// Takes what came and gives what is due. The second is true if the server ends the connection.
+    fn exchange(came: [u8]) -> (Vec<u8>, bool)
+}
+
+priv layer ToyPort(move config: ToyConfig): ToyHost, ToyLog needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Toy>> = new_toy(config)
+
+    fn requests() -> Vec<Vec<u8>> { state.with_mutex { mut t => t.requests.clone() } }
+    fn open_points() -> u64 { state.with_mutex { mut t => t.open.len() } }
+    fn peak_points() -> u64 { state.with_mutex { mut t => t.peak } }
+    fn act(op: ToyOp) -> u64 {
+        let now = std.sys.Clock.now()
+        state.with_mutex { mut t => toy_act(mut t, now, op) }
+    }
+
+    fn accepted() -> u64 {
+        let now = std.sys.Clock.now()
+        state.with_mutex { mut t => toy_connect(mut t, now) }
+    }
+
+    fn exchange(came: [u8]) -> (Vec<u8>, bool) {
+        let now = std.sys.Clock.now()
+        let wall = DateTime.from_timestamp(std.sys.Clock.wall())
+        state.with_mutex { mut t =>
+            t.wall = wall
+            if came.len() > 0 { toy_take(mut t, now, came) }
+            let out: Vec<u8> = []
+            let _ = toy_give(mut t, now, 1_000_000, mut out)
+            (out, t.gone)
+        }
+    }
+}
+
+/// How often the server looks around if no bytes come.
+priv const LOOK_NS: u64 = 5_000_000
+
+/// Serves one connection until either side ends it. Sends at most `piece` bytes at a time.
+priv fn toy_talk(fd: std.os.Fd, stop: std.sync.Atomic<bool>, piece: u64) needs { ToyHost, std.sys.Net, std.sys.Poll } fails { LinkError } {
+    let out: Vec<u8> = []
+    while !stop.load(.Acquire) {
+        let came = std.bytes.Bytes.new()
+        if try_receive(fd, mut came, 65_536)? == .Some(0) { return }
+        let (more, ended) = ToyHost.exchange(came.into_vec())
+        out.append_copy(more)
+        while out.len() > 0 {
+            let sent = try_send(fd, out[0..std.num.min<u64>(piece, out.len())])?
+            out.drop_front(sent)
+            if sent == 0 { break }
+        }
+        if ended && out.len() == 0 { return }
+        wait_ready(fd, true, out.len() > 0, LOOK_NS)?
+    }
+}
+
+/// Serves one connection after another until `stop`.
+priv fn toy_serve(listener: std.os.Fd, stop: std.sync.Atomic<bool>, piece: u64) -> Result<(), LinkError>
+    needs { ToyHost, std.sys.Net, std.sys.Poll } {
+    try {
+        std.sys.Net.set_nonblocking(listener, true) catch { e => fail link_error(e) }
+        while !stop.load(.Acquire) {
+            wait_ready(listener, true, false, LOOK_NS)?
+            let fd = std.sys.Net.accept_nonblocking(listener) catch { e => if try_later(e) { continue } else { fail link_error(e) } }
+            // A client that breaks the connection isn't the server's failure.
+            if ToyHost.accepted() != 0 { let _ = try toy_talk(fd, stop, piece) }
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+}
+
+/// Runs `client` with the address of a server that listens meanwhile, on any free port if `port` is 0.
+priv fn beside<T>(piece: u64, client: str -> T, port: u16 = 0) -> T needs { ToyHost, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = "opc.tcp://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { toy_serve(listener, stop, piece) }
+        let result = client(url)
+        stop.store(true, .Release)
+        assert std.tasks.Task.join(move server) == .Ok(.Ok(()))
+        result
+    }
+}
+
+/// An encoded GetEndpoints request.
+priv fn t_question() -> Vec<u8> { t_encoded(balaur.ua.GetEndpointsRequest {}) }
+
+/// Waits for the results of two requests that were sent together, and for another one after that.
+priv fn ask_twice(url: str, config: ChannelConfig) -> Vec<Result<Vec<u8>, ChannelError>>
+    needs { Link, UaCrypto, std.sys.Clock } fails { ChannelError } {
+    let c = Connection.open(url, config)?
+    let first = c.request(t_question(), 1500)
+    let second = c.request(t_question(), 1500)
+    // Whichever comes first.
+    let _ = try c.poll(1500)
+    let early = c.take(first) is .Some(_)
+    let results = [try c.wait(second)].to_vec()
+    // The second one may come first only if nothing is known about this one yet.
+    results.push(if early { .Err(.Unexpected) } else { try c.wait(first) })
+    let third = c.request(t_question(), 1500)
+    results.push(try c.wait(third))
+    c.close()
+    results
+}
+
+/// Keeps a channel busy for `ms` with one request after another, and counts its renewals.
+priv fn keep_asking(url: str, config: ChannelConfig, ms: u64) -> u64 needs { Link, UaCrypto, std.sys.Clock } fails { ChannelError } {
+    let c = Connection.open(url, config)?
+    let until = std.sys.Clock.now() + ms * T_MS
+    let done: Result<(), ChannelError> = try {
+        while std.sys.Clock.now() < until {
+            let ticket = c.request(t_question(), 1500)
+            let _ = c.wait(ticket)?
+            c.poll(20)?
+        }
+    }
+    let renewals = c.renewals()
+    c.close()
+    done?
+    renewals
+}
+
+test "over TCP: answers out of order, and one that is given up" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks, UaCrypto.Unsupported, Link.Tcp } {
+        for piece in [1u64, 100_000] {
+            provide { ToyPort(ToyConfig { mischief: .Some((0, .Late(300))) }) } {
+                let got = beside(piece, { url => try ask_twice(url, ChannelConfig {}) })?
+                let results = got?
+                assert results.len() == 3 && results.all({ r => r is .Ok(_) })
+            }
+            provide { ToyPort(ToyConfig { mischief: .Some((1, .Abort)) }) } {
+                let got = beside(piece, { url => try ask_twice_aborted(url) })?
+                let (aborted, after) = got?
+                assert aborted is .Err(.Aborted(e)) && e.status == balaur.status.BAD_RESPONSE_TOO_LARGE
+                assert after is .Ok(_)
+            }
+        }
+    }
+}
+
+/// The second of three requests, and the third.
+priv fn ask_twice_aborted(url: str) -> (Result<Vec<u8>, ChannelError>, Result<Vec<u8>, ChannelError>)
+    needs { Link, UaCrypto, std.sys.Clock } fails { ChannelError } {
+    let c = Connection.open(url, ChannelConfig {})?
+    let _ = c.request(t_question(), 1500)
+    let second = c.request(t_question(), 1500)
+    let third = c.request(t_question(), 1500)
+    let aborted = try c.wait(second)
+    let after = try c.wait(third)
+    c.close()
+    (aborted, after)
+}
+
+test "over TCP: tokens are renewed, also if the server goes on with the old one and its numbers wrap" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks, UaCrypto.Unsupported, Link.Tcp } {
+        for renewal in [ToyRenewal.Give, .Linger(3)] {
+            provide { ToyPort(ToyConfig { token_ms: 400, renewal, number: std.u32.MAX - 20 }) } {
+                let got = beside(100_000, { url => try keep_asking(url, ChannelConfig {}, 1400) })?
+                let renewals = got?
+                assert renewals >= 3 && ToyLog.requests().len() > 30
+            }
+        }
+    }
+}
+
+test "over TCP: a renewal that fails, an Error message and a closed connection end the channel" {
+    let config = ChannelConfig { open_timeout_ms: 150 }
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks, UaCrypto.Unsupported, Link.Tcp } {
+        for (at, toy) in [
+            (0u64, ToyConfig { token_ms: 400, renewal: .Refuse }),
+            (1, ToyConfig { token_ms: 400, renewal: .Ignore }),
+            (2, ToyConfig { mischief: .Some((2, .Error)) }),
+            (3, ToyConfig { mischief: .Some((2, .HangUp)) }),
+        ] {
+            provide { ToyPort(toy.clone()) } {
+                let result = beside(100_000, { url => try keep_asking(url, config, 3000) })?
+                assert match result {
+                    .Err(.Refused { status }) => at == 0 && status == balaur.status.BAD_TOO_MANY_OPERATIONS
+                    .Err(.TimedOut) => at == 1
+                    .Err(.Server(e)) => at == 2 && e.status == balaur.status.BAD_TCP_INTERNAL_ERROR
+                    .Err(.Link(.Ended)) => at == 3
+                    _ => false
+                }
+            }
+        }
+    }
+}
+
+/// Reads two nodes one after the other, in a session that waits 300 ms for answers.
+priv fn read_twice(url: str) -> (Result<DataValue, ClientError>, Result<DataValue, ClientError>)
+    needs { Link, UaCrypto, Trust, std.sys.Clock } fails { ClientError } {
+    let s = Session.open(url, .Anonymous, SessionConfig { request_timeout_ms: 300 })?
+    let first = try s.read_value(NodeId.numeric(1, 7))
+    let second = try s.read_value(NodeId.numeric(1, 8))
+    let _ = s.close()
+    (first, second)
+}
+
+test "over TCP: late and wrong answers in a session don't spoil the next one" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks, UaCrypto.Unsupported, Trust.Nobody, Link.Tcp } {
+        for m in [Mischief.Late(400), .Silence, .OneShort, .WrongType, .Fault(balaur.status.BAD_INTERNAL_ERROR.code)] {
+            provide { ToyPort(ToyConfig { mischief: .Some((OPENING, m)) }) } {
+                let got = beside(100_000, { url => try read_twice(url) })?
+                let (first, second) = got?
+                assert match first {
+                    .Err(.Channel(.TimedOut)) => m is .Late(_) | .Silence
+                    .Err(.BadResponse) => m == .OneShort
+                    .Err(.Decode(_)) => m == .WrongType
+                    .Err(.Fault(_)) => m is .Fault(_)
+                    _ => false
+                }
+                assert second is .Ok(v) && v.value == .UInt32(8)
+            }
+        }
+    }
+}
+
+test "over TCP: lost and late notifications leave no gap" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks, UaCrypto.Unsupported, Trust.Nobody, Link.Tcp } {
+        for (piece, fates) in [(7u64, [ToyFate.Send, .Drop, .Send].to_vec()), (100_000, [ToyFate.Late(250), .Drop, .Drop, .Late(150)].to_vec())] {
+            provide { ToyPort(ToyConfig { change_ms: 40, fates: fates.clone(), number: std.u32.MAX - 10 }) } {
+                let got = beside(piece, { url => try run_plain(1500, SessionConfig {}, FAST, url) })?
+                let l = got?
+                assert l.wrong == [] && l.lost == 0 && l.overflows == 0 && l.values >= 60
+                // Each of them had to be asked for again.
+                let asked = ToyLog.requests().filter({ r => t_decoded<balaur.ua.RepublishRequest>(r) is .Some(_) }).len()
+                assert asked >= 1
+            }
+        }
+    }
+}
+
+test "over TCP: after a broken connection the session goes on without a gap" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks, ToyRandom(3), UaCrypto.Unsupported, Trust.Nobody, Link.Tcp } {
+        provide { ToyPort(ToyConfig { change_ms: 40 }) } {
+            let l = Ledger {}
+            let got = beside(100_000, { url => over([.Cut], mut l, 0, SessionConfig {}, url) })?
+            let r = got?
+            assert r.same_session && l.recreated == 0 && l.wrong == [] && l.lost == 0
+        }
+    }
+}
+
+test "over TCP: after a restart the subscription is created anew, and that is reported" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks, ToyRandom(3), UaCrypto.Unsupported, Trust.Nobody, Link.Tcp } {
+        provide { ToyPort(ToyConfig { change_ms: 40 }) } {
+            let l = Ledger {}
+            let got = beside(100_000, { url => over([.Restart], mut l, 0, SessionConfig {}, url) })?
+            let r = got?
+            assert !r.same_session && l.recreated == 1 && l.wrong == [] && l.lost == 0
+        }
+    }
+}
+
+/// Not a test of its own: a server for the client in `interop/simulator.py`, which `interop/run.sh simulator`
+/// starts. Ends when that client has closed its session, and then checks what it did.
+@tag("simulator")
+test "simulator: serve another client" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let config = ToyConfig {
+            references: [5, 0, 2], page: 2, change_ms: 50, token_ms: 1000, renewal: .Linger(2), number: std.u32.MAX - 15,
+        }
+        provide { ToyPort(config) } {
+            let finished = beside(1000, { _ => wait_for_goodbye(20_000) }, SIMULATOR_PORT)?
+            assert finished
+            assert ToyLog.open_points() == 0 && ToyLog.peak_points() > 0
+            assert ToyLog.act(.Tokens) >= 3
+            // It acknowledged what it got.
+            assert ToyLog.act(.Stored) <= 3
+        }
+    }
+}
+
+/// Where `interop/run.sh` looks for it. Outgoing connections take ports from 32768 up.
+priv const SIMULATOR_PORT: u16 = 24804
+
+priv fn said_goodbye() -> bool needs { ToyLog } {
+    ToyLog.requests().any({ r => t_decoded<balaur.ua.CloseSessionRequest>(r) is .Some(_) })
+}
+
+/// Waits for the end of the client's session, at most `ms`, and a bit longer for the answer to go out.
+priv fn wait_for_goodbye(ms: u64) -> bool needs { ToyLog, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * T_MS
+    while std.sys.Clock.now() < until && !said_goodbye() { std.sys.Clock.sleep(std.time.millis(50)) }
+    std.sys.Clock.sleep(std.time.millis(500))
+    said_goodbye()
+}
