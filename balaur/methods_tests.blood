@@ -1,0 +1,88 @@
+namespace balaur
+
+priv fn m_call(method: u32, n: u32) -> balaur.ua.CallMethodRequest {
+    balaur.ua.CallMethodRequest { object_id: NodeId.numeric(1, 9), method_id: NodeId.numeric(1, method), input_arguments: .Some([.UInt32(n)]) }
+}
+
+priv fn m_open() -> Session needs { Link, UaCrypto, Trust, std.sys.Clock } fails { ClientError } { Session.open(T_URL, .Anonymous, SessionConfig {})? }
+
+test "methods are called, as many at a time as the server takes, and each has its own result" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits: OperationLimits { call: 2 } }) } {
+        let s = m_open()?
+        assert s.limits().call == 2
+        let results = try s.call([m_call(1, 5), m_call(2, 6), m_call(3, 7), m_call(1, 8), m_call(1, 9)])
+        let none = try s.call([])
+        let one = try s.call_method(NodeId.numeric(1, 9), NodeId.numeric(1, 1), [.Text(.Some("a")), .Empty])
+        let _ = s.close()
+        let all = results?
+        assert all.len() == 5 && none == .Ok([]) && ToyLog.requests().len() == OPENING + 3 + 1 + 1
+        assert all[0] == balaur.ua.CallMethodResult { output_arguments: .Some([.UInt32(5)]) }
+        assert all[1].status_code == balaur.status.BAD_INVALID_ARGUMENT && all[1].input_argument_results == .Some([balaur.status.BAD_TYPE_MISMATCH])
+        assert all[2].status_code == balaur.status.BAD_METHOD_INVALID && all[4].output_arguments == .Some([.UInt32(9)])
+        assert one?.output_arguments == .Some([.Text(.Some("a")), .Empty])
+    }
+}
+
+test "a request that fails half-way says which calls were answered, and nothing is called again" {
+    for (mischief, error) in [
+        (Mischief.Fault(balaur.status.BAD_TIMEOUT.code), "Fault"), (.Silence, "TimedOut"), (.OneShort, "BadResponse"), (.WrongType, "Decode"), (.HangUp, "Ended"),
+    ] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits: OperationLimits { call: 1 }, mischief: .Some((OPENING + 1, mischief)) }) } {
+            let s = m_open()?
+            let got = try s.call([m_call(1, 5), m_call(1, 6), m_call(1, 7)])
+            let sent = ToyLog.requests().len()
+            let _ = s.close()
+            let .Err(e) = got else { assert false; return }
+            assert e.done == [balaur.ua.CallMethodResult { output_arguments: .Some([.UInt32(5)]) }] && "${e.error}".contains(error)
+            assert sent == OPENING + 2
+        }
+    }
+}
+
+test "a slow method gets the time that the caller gives it" {
+    for (timeout, works) in [(0u32, false), (30_000, true)] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { mischief: .Some((OPENING, .Late(20_000))) }) } {
+            let s = m_open()?
+            let got = try s.call([m_call(1, 5)], CallOptions { timeout_ms: timeout })
+            let _ = s.close()
+            assert got is .Ok(_) == works
+        }
+    }
+}
+
+priv fn m_arguments(names: [str]) -> Variant {
+    let out: Vec<ExtensionObject> = []
+    for n in names { out.push(ExtensionObject.from(balaur.ua.Argument { name: .Some(n.clone()), data_type: NodeId.numeric(0, 11), value_rank: -1 }, Limits {}) ?? ExtensionObject {}) }
+    Variant.array(.ExtensionObject(.Some(out)))
+}
+
+test "a method tells its arguments" {
+    let method = NodeId.numeric(1, 1)
+    let types = [
+        ToyType { id: method.clone(), parent: NodeId {}, property: .Some(("InputArguments", m_arguments(["Speed", "Time"]))) },
+        ToyType { id: method.clone(), parent: NodeId {}, property: .Some(("OutputArguments", .Empty)) },
+        ToyType { id: NodeId.numeric(1, 2), parent: NodeId {}, property: .Some(("InputArguments", .UInt32(1))) },
+        ToyType { id: NodeId.numeric(1, 4), parent: NodeId {}, property: .Some(("InputArguments", Variant.array(.ExtensionObject(.Some([ExtensionObject {}]))))) },
+    ].to_vec()
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { types }) } {
+        let s = m_open()?
+        let good = try s.method_signature(method)
+        let plain = try s.method_signature(NodeId.numeric(1, 3))
+        let number = try s.method_signature(NodeId.numeric(1, 2))
+        let empty = try s.method_signature(NodeId.numeric(1, 4))
+        let _ = s.close()
+        let m = good?
+        assert m.inputs.len() == 2 && m.inputs[1].name == .Some("Time") && m.inputs[0].data_type == NodeId.numeric(0, 11) && m.outputs == []
+        assert plain == .Ok(MethodSignature { inputs: [], outputs: [] }) && number == .Err(.BadResponse) && empty == .Err(.BadResponse)
+    }
+}
+
+test "errors are told in one line, without control characters" {
+    let refused = ClientError.Fault(balaur.ua.ResponseHeader { service_result: balaur.status.BAD_USER_ACCESS_DENIED })
+    assert refused.message() == "the login was refused, or this user may not do this: BadUserAccessDenied (0x801f0000)"
+    let rude = ClientError.Channel(.Server(PeerError { status: balaur.status.BAD_TCP_INTERNAL_ERROR, reason: .Some("a\n\u{1b}[2J\u{202e}b") }))
+    assert rude.message() == "the server ended the connection: BadTcpInternalError (0x80820000), \"a??[2J?b\""
+    let long = PeerError { status: StatusCode {}, reason: .Some("x".repeat(5000)) }
+    assert ChannelError.Aborted(long).message().len() < 300
+    assert ClientError.NotTrusted(.Revoked).message() == "the server's certificate has been revoked"
+}

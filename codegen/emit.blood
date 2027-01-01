@@ -5,7 +5,7 @@ namespace codegen
 ///
 /// Events and alarms are out of scope, so an EventNotificationList stays an undecoded
 /// ExtensionObject.
-priv const ROOTS: [str; 60] = [
+priv const ROOTS: [str; 68] = [
     "ServiceFault"
     "OpenSecureChannelRequest"
     "OpenSecureChannelResponse"
@@ -66,10 +66,18 @@ priv const ROOTS: [str; 60] = [
     "UnregisterNodesResponse"
     "SetMonitoringModeRequest"
     "SetMonitoringModeResponse"
+    "Argument"
+    "CallRequest"
+    "CallResponse"
+    "EventFilter"
+    "EventFilterResult"
+    "EventNotificationList"
+    "ElementOperand"
+    "LiteralOperand"
 ]
 
 /// Well-known nodes, by their name in NodeIds.csv.
-priv const NODES: [str; 37] = [
+priv const NODES: [str; 52] = [
     "References"
     "HierarchicalReferences"
     "NonHierarchicalReferences"
@@ -107,6 +115,21 @@ priv const NODES: [str; 37] = [
     "Server_ServerCapabilities_OperationLimits_MaxNodesPerTranslateBrowsePathsToNodeIds"
     "Server_ServerCapabilities_OperationLimits_MaxNodesPerRegisterNodes"
     "Server_ServerCapabilities_OperationLimits_MaxMonitoredItemsPerCall"
+    "Server_ServerCapabilities_OperationLimits_MaxNodesPerMethodCall"
+    "BaseEventType"
+    "EventQueueOverflowEventType"
+    "RefreshStartEventType"
+    "RefreshEndEventType"
+    "RefreshRequiredEventType"
+    "ConditionType"
+    "ConditionType_ConditionRefresh"
+    "ConditionType_Enable"
+    "ConditionType_Disable"
+    "ConditionType_AddComment"
+    "AcknowledgeableConditionType"
+    "AcknowledgeableConditionType_Acknowledge"
+    "AcknowledgeableConditionType_Confirm"
+    "AlarmConditionType"
 ]
 
 /// Fields that `Show` must hide: the password, the token that authorizes a session, and the

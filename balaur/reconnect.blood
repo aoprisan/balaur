@@ -226,12 +226,10 @@ priv fn restore_items(mut s: Session, key: Subscription, mut out: Reconnected) n
     let kept: Vec<ItemState> = []
     for x in s.feed.all[i].items.clone() {
         if x.id is .Some(_) { kept.push(x.clone()); continue }
-        let index = index_now(s, indices, x) ?? {
+        let item = item_now(s, indices, x) ?? {
             out.dropped.push(DroppedItem { subscription: key, handle: x.handle, status: balaur.status.BAD_NODE_ID_UNKNOWN })
             continue
         }
-        let item = x.item.clone()
-        item.target.node_id.namespace_index = index
         items.push(item)
         handles.push(x.handle)
         waiting.push(x.clone())
@@ -249,7 +247,7 @@ priv fn restore_items(mut s: Session, key: Subscription, mut out: Reconnected) n
     }
     for n in 0..done.len() {
         let d = done[n].clone()
-        if !d.status.is_bad() && waiting[n].home is .None && items[n].target.node_id.namespace_index != 0 { out.unplaced.push(d.handle) }
+        if !d.status.is_bad() && waiting[n].homes.len() < indices_in(waiting[n].item).len() { out.unplaced.push(d.handle) }
         if d.status.is_bad() { out.dropped.push(DroppedItem { subscription: key, handle: d.handle, status: d.status }) }
     }
     if error is .Some(e) {

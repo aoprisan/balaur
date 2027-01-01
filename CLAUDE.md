@@ -63,7 +63,7 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - Enforce depth, length, chunk-count and message-size limits while decoding, not afterwards.
 - A service fault and a per-item bad StatusCode are different things in the API.
 - Never send a password unencrypted. Never lose subscription data silently: each way to lose it has a notice (`docs/phase4.md`).
-- A namespace index can mean something else after a restart. Whatever keeps node ids over a new session keeps the URI, too, as `ItemState.home` does.
+- A namespace index can mean something else after a restart. Whatever keeps node ids over a new session keeps the URI, too, as `ItemState.homes` does.
 - Security failures on receive all give the same error and close the channel; verify the signature
   before looking at the padding.
 - In `balaur_experimental_crypto` nothing may branch on a secret or use one as an index. Blood's overflow check on

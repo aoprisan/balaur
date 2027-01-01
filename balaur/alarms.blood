@@ -1,0 +1,208 @@
+/// Alarms and conditions (Part 9): what is wrong at the moment, and who has seen it.
+///
+///     let key = s.subscribe()?
+///     s.monitor(key, [balaur.watch_alarms(server)])
+///     s.refresh_conditions(key)?
+///     // then, for each event of each `Notice.Events`: book.take(event)
+namespace balaur
+
+/// One state of a condition. Fields that the server didn't give are `.None`.
+@derive(Eq, Show)
+pub struct Alarm {
+    /// Names this state. `Session.acknowledge` needs it, and it changes with every new state.
+    pub event_id: Vec<u8>
+    /// The node of the condition, which doesn't have to be in the address space.
+    pub condition: NodeId
+    /// For an earlier state that still needs attention; null for the present one.
+    pub branch: NodeId
+    pub name: Option<str>
+    pub event_type: NodeId
+    pub source: NodeId
+    pub source_name: Option<str>
+    pub time: DateTime
+    pub message: LocalizedText
+    /// From 1 to 1000, where 1000 is the worst.
+    pub severity: u16
+    /// False if there is no reason any more to show it.
+    pub retain: bool
+    pub enabled: Option<bool>
+    pub active: Option<bool>
+    pub acknowledged: Option<bool>
+    pub confirmed: Option<bool>
+    pub comment: LocalizedText
+}
+
+/// What an event of an item from `watch_alarms` means.
+@derive(Eq, Show)
+pub enum AlarmEvent {
+    Alarm(Alarm)
+    /// Between these two the server tells all conditions that need attention, among new ones.
+    RefreshStarts
+    RefreshEnds
+    /// The server lost some of them, or says itself that it's time for `Session.refresh_conditions`.
+    RefreshNeeded
+    /// Not a condition, or one that says nothing about its id or its time.
+    Other
+}
+
+/// The fields that `read_alarm` needs, in its order. More can follow them.
+pub fn alarm_fields() -> Vec<balaur.ua.SimpleAttributeOperand> {
+    let out: Vec<balaur.ua.SimpleAttributeOperand> = []
+    for name in ["EventId", "EventType", "SourceNode", "SourceName", "Time", "Message", "Severity"] { out.push(value_field([QualifiedName.new(0, name)])) }
+    // Part 9, Table 10: the id of the condition is the NodeId attribute of the event itself.
+    out.push(balaur.ua.SimpleAttributeOperand { type_definition_id: NodeId.numeric(0, balaur.ids.CONDITION_TYPE), attribute_id: balaur.ids.ATTRIBUTE_NODE_ID })
+    for name in ["BranchId", "ConditionName", "Retain", "Comment"] { out.push(condition_field(balaur.ids.CONDITION_TYPE, [QualifiedName.new(0, name)])) }
+    for (type_id, name) in [
+        (balaur.ids.CONDITION_TYPE, "EnabledState"), (balaur.ids.ALARM_CONDITION_TYPE, "ActiveState"),
+        (balaur.ids.ACKNOWLEDGEABLE_CONDITION_TYPE, "AckedState"), (balaur.ids.ACKNOWLEDGEABLE_CONDITION_TYPE, "ConfirmedState"),
+    ] { out.push(condition_field(type_id, [QualifiedName.new(0, name), QualifiedName.new(0, "Id")])) }
+    out
+}
+
+/// With the type that has the field: some servers look it up there.
+priv fn condition_field(type_id: u32, names: Vec<QualifiedName>) -> balaur.ua.SimpleAttributeOperand {
+    balaur.ua.SimpleAttributeOperand { type_definition_id: NodeId.numeric(0, type_id), ..value_field(names) }
+}
+
+/// Watches all conditions below a node, such as the Server object (`balaur.ids.SERVER`) for the whole server. Only changes come by
+/// themselves: for what is wrong already, call `Session.refresh_conditions`, and again after `Notice.Recreated` and `Notice.Lost`.
+pub fn watch_alarms(node: NodeId) -> MonitorItem fails { EncodeError } {
+    let tests: Vec<EventTest> = []
+    for t in [balaur.ids.CONDITION_TYPE, balaur.ids.REFRESH_START_EVENT_TYPE, balaur.ids.REFRESH_END_EVENT_TYPE, balaur.ids.REFRESH_REQUIRED_EVENT_TYPE] {
+        tests.push(.OfType(NodeId.numeric(0, t)))
+    }
+    watch_events(node, alarm_fields(), .Any(tests))?
+}
+
+/// Reads an event of an item from `watch_alarms`.
+pub fn read_alarm(e: ServerEvent) -> AlarmEvent {
+    if e.overflow { return .RefreshNeeded }
+    let f = e.fields
+    if f.len() < 16 { return .Other }
+    let .NodeId(kind) = f[1] else { return .Other }
+    if kind.namespace_index == 0 {
+        if kind == NodeId.numeric(0, balaur.ids.REFRESH_START_EVENT_TYPE) { return .RefreshStarts }
+        if kind == NodeId.numeric(0, balaur.ids.REFRESH_END_EVENT_TYPE) { return .RefreshEnds }
+        if kind == NodeId.numeric(0, balaur.ids.REFRESH_REQUIRED_EVENT_TYPE) { return .RefreshNeeded }
+    }
+    let .ByteString(.Some(id)) = f[0] else { return .Other }
+    let .NodeId(condition) = f[7] else { return .Other }
+    let .DateTime(time) = f[4] else { return .Other }
+    if condition.is_null() { return .Other }
+    .Alarm(Alarm {
+        event_id: id.clone(), condition: condition.clone(), branch: if f[8] is .NodeId(b) { b.clone() } else { NodeId {} },
+        name: text_in(f[9]), event_type: kind.clone(), source: if f[2] is .NodeId(n) { n.clone() } else { NodeId {} }, source_name: text_in(f[3]),
+        time, message: localized_in(f[5]), severity: if f[6] is .UInt16(n) { n } else { 0 },
+        // What nobody can tell should rather be shown.
+        retain: bool_in(f[10]) ?? true,
+        enabled: bool_in(f[12]), active: bool_in(f[13]), acknowledged: bool_in(f[14]), confirmed: bool_in(f[15]), comment: localized_in(f[11]),
+    })
+}
+
+priv fn text_in(v: Variant) -> Option<str> { if v is .Text(t) { t.clone() } else { .None } }
+priv fn bool_in(v: Variant) -> Option<bool> { if v is .Boolean(b) { .Some(b) } else { .None } }
+priv fn localized_in(v: Variant) -> LocalizedText { if v is .LocalizedText(t) { t.clone() } else { LocalizedText {} } }
+
+/// Asks the server to tell all conditions that need attention once more, to every item of the subscription that watches events.
+/// They come as events, and the status says if they will. `BadRefreshInProgress` means that another refresh isn't finished yet.
+pub fn Session.refresh_conditions(mut s: Session, subscription: Subscription) -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let id = s.feed.all[state_of(s, subscription)?].terms.id
+    let object = NodeId.numeric(0, balaur.ids.CONDITION_TYPE)
+    s.call_method(object, NodeId.numeric(0, balaur.ids.CONDITION_TYPE_CONDITION_REFRESH), [.UInt32(id)])?.status_code
+}
+
+/// Says that somebody has seen this state. An empty `comment` leaves the condition's comment as it is.
+pub fn Session.acknowledge(mut s: Session, alarm: Alarm, comment: str = "") -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    remark(mut s, alarm, balaur.ids.ACKNOWLEDGEABLE_CONDITION_TYPE_ACKNOWLEDGE, comment)?
+}
+
+/// Says that somebody has dealt with it. Not all servers ask for that.
+pub fn Session.confirm(mut s: Session, alarm: Alarm, comment: str = "") -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    remark(mut s, alarm, balaur.ids.ACKNOWLEDGEABLE_CONDITION_TYPE_CONFIRM, comment)?
+}
+
+pub fn Session.add_comment(mut s: Session, alarm: Alarm, comment: str) -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    remark(mut s, alarm, balaur.ids.CONDITION_TYPE_ADD_COMMENT, comment)?
+}
+
+priv fn remark(mut s: Session, alarm: Alarm, method: u32, comment: str) -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let text = if comment.is_empty() { LocalizedText {} } else { LocalizedText { text: .Some(comment.clone()) } }
+    s.call_method(alarm.condition, NodeId.numeric(0, method), [.ByteString(.Some(alarm.event_id.clone())), .LocalizedText(text)])?.status_code
+}
+
+/// The conditions that need attention, kept up to date from the events of `watch_alarms`. It's pure: it only remembers.
+@derive(Eq, Show)
+pub struct AlarmBook {
+    priv entries: Map<(NodeId, NodeId), Kept> = Map.new()
+    /// For each item that is being refreshed, the number of the refresh.
+    priv running: Map<u32, u64> = Map.new()
+    priv refreshes: u64 = 0
+    priv stale: bool = true
+    /// Most conditions to remember. A server with more leaves the book incomplete.
+    pub most: u64 = 10_000
+}
+
+@derive(Eq, Show)
+priv struct Kept {
+    priv alarm: Alarm
+    priv handle: u32
+    /// The last refresh that has shown it.
+    priv seen: u64
+}
+
+/// True if the book may not say everything that is wrong: call `Session.refresh_conditions`.
+pub fn AlarmBook.is_incomplete(b: AlarmBook) -> bool { b.stale }
+
+/// Call this for `Notice.Lost`, `Notice.Recreated` and `Notice.Ended`, and if you changed the item.
+pub fn AlarmBook.mark_incomplete(mut b: AlarmBook) {
+    b.stale = true
+    b.running = Map.new()
+    let gone: Vec<(NodeId, NodeId)> = []
+    for (k, x) in b.entries.entries() { if !x.alarm.retain { gone.push(k.clone()) } }
+    for k in gone { b.entries.remove(k) ?? { continue } }
+}
+
+/// The worst first, and the newest first among equals.
+pub fn AlarmBook.alarms(b: AlarmBook) -> Vec<Alarm> {
+    let out: Vec<Alarm> = []
+    for k in b.entries.values_view() { if k.alarm.retain { out.push(k.alarm.clone()) } }
+    out.sort_by({ x, y => if x.severity != y.severity { y.severity.cmp(x.severity) } else { y.time.cmp(x.time) } })
+    out
+}
+
+/// Files an event, and says what it was.
+pub fn AlarmBook.take(mut b: AlarmBook, e: ServerEvent) -> AlarmEvent {
+    let what = read_alarm(e)
+    match what {
+        .RefreshStarts => { b.refreshes += 1; b.running.insert(e.handle, b.refreshes) }
+        .RefreshEnds => {
+            let number = b.running.get(e.handle) ?? { return what }
+            b.running.remove(e.handle) ?? { return what }
+            // What the refresh didn't show has ended while nobody was told.
+            let gone: Vec<(NodeId, NodeId)> = []
+            for (k, x) in b.entries.entries() { if x.handle == e.handle && (x.seen < number || !x.alarm.retain) { gone.push(k.clone()) } }
+            for k in gone { b.entries.remove(k) ?? { continue } }
+            if b.running.is_empty() && b.entries.len() < b.most { b.stale = false }
+        }
+        .RefreshNeeded => b.mark_incomplete()
+        .Alarm(a) => b.file(e.handle, a)
+        .Other => ()
+    }
+    what
+}
+
+priv fn AlarmBook.file(mut b: AlarmBook, handle: u32, a: Alarm) {
+    let key = (a.condition.clone(), a.branch.clone())
+    let refreshing = b.running.contains(handle)
+    let seen = b.running.get(handle) ?? b.refreshes
+    // A refresh may tell an old state after a new one (Part 9, 5.5.7). At other times the order of the events counts, whatever
+    // the server's clock does.
+    if refreshing && b.entries.lookup(key) is .Some(old) && old.alarm.time > a.time {
+        b.entries.insert(key, Kept { alarm: old.alarm.clone(), handle, seen })
+        return
+    }
+    // One that ends during a refresh is remembered until that is over, for the same reason.
+    if !a.retain && !refreshing { b.entries.remove(key) ?? { return }; return }
+    if b.entries.len() >= b.most && !b.entries.contains(key) { b.stale = true; return }
+    b.entries.insert(key, Kept { alarm: a.clone(), handle, seen })
+}

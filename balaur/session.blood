@@ -109,6 +109,7 @@ pub struct OperationLimits {
     /// Monitored items to create, modify or delete.
     pub monitored_items: u32 = 0
     pub register: u32 = 0
+    pub call: u32 = 0
 }
 
 pub linear struct Session {
@@ -301,7 +302,7 @@ priv fn begin(mut s: Session, identity: Identity) needs { Link, UaCrypto, Trust,
     activate(mut s, identity)?
     let (limits, namespaces) = read_limits(mut s)?
     // Going on without them could mean watching other nodes than before.
-    if namespaces.uris.len() == 0 && s.feed.all.any({ x => x.items.any({ i => i.home is .Some(_) }) }) { fail .BadResponse }
+    if namespaces.uris.len() == 0 && s.feed.all.any({ x => x.items.any({ i => i.homes.len() > 0 }) }) { fail .BadResponse }
     s.limits = limits
     s.namespaces = namespaces
     s.aliases = Map.new()
@@ -545,6 +546,7 @@ priv fn read_limits(mut s: Session) -> (OperationLimits, Namespaces) needs { Lin
         balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_BROWSE_CONTINUATION_POINTS,
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_MONITORED_ITEMS_PER_CALL,
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_REGISTER_NODES,
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_METHOD_CALL,
         balaur.ids.SERVER_NAMESPACE_ARRAY,
     ]
     let nodes: Vec<balaur.ua.ReadValueId> = []
@@ -553,7 +555,7 @@ priv fn read_limits(mut s: Session) -> (OperationLimits, Namespaces) needs { Lin
     match (try s.read(nodes)) {
         .Ok(values) => found = values
         .Err(.Fault(h)) => if h.service_result.base() == balaur.status.BAD_TOO_MANY_OPERATIONS {
-            // Even eight are too many for this server.
+            // Even nine are too many for this server.
             for n in nodes {
                 match (try s.read([n.clone()])) {
                     .Ok(values) => found.push(values[0].clone())
@@ -572,9 +574,9 @@ priv fn read_limits(mut s: Session) -> (OperationLimits, Namespaces) needs { Lin
     let n: Vec<u32> = []
     for v in found { n.push(limit_in(v)) }
     let limits = OperationLimits {
-        read: n[0], write: n[1], browse: n[2], translate: n[3], continuation_points: n[4], monitored_items: n[5], register: n[6],
+        read: n[0], write: n[1], browse: n[2], translate: n[3], continuation_points: n[4], monitored_items: n[5], register: n[6], call: n[7],
     }
-    (limits, namespaces_in(found[7]))
+    (limits, namespaces_in(found[8]))
 }
 
 priv fn limit_in(v: DataValue) -> u32 {
@@ -618,8 +620,13 @@ priv fn send_for<Q: Codec + Structure + Request>(mut s: Session, move request: Q
 /// Sends a request and waits for its answer.
 priv fn exchange<Q: Codec + Structure + Request, A: Codec + Structure + Response>(mut s: Session, move request: Q) -> A
     needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    exchange_for(mut s, move request, s.config.request_timeout_ms)?
+}
+
+priv fn exchange_for<Q: Codec + Structure + Request, A: Codec + Structure + Response>(mut s: Session, move request: Q, timeout_ms: u32) -> A
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     tidy(mut s)
-    let ticket = send(mut s, move request)?
+    let ticket = send_for(mut s, move request, timeout_ms)?
     let body = s.connection.wait(ticket) catch { e => fail .Channel(e) }
     decode_response<A>(body, s.config.channel.limits) catch {
         ResponseError.Fault(h) => fail .Fault(h)

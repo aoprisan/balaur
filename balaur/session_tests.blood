@@ -40,7 +40,7 @@ priv fn login(token: balaur.ua.UserTokenType, policy: Option<str>) -> balaur.ua.
 }
 
 test "a session opens, reads the server's limits and closes" {
-    let limits = OperationLimits { read: 8, write: 6, browse: 5, translate: 4, continuation_points: 3, register: 2 }
+    let limits = OperationLimits { read: 9, write: 6, browse: 5, translate: 4, continuation_points: 3, register: 2, call: 7 }
     provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits }) } {
         let config = SessionConfig { locales: ["ro"], session_name: .Some("test") }
         let s = Session.open(T_URL, .Anonymous, config)?
@@ -182,7 +182,7 @@ test "a server without limits, or one that takes a single node, still works" {
     // One refuses the read of the limits altogether, the other takes one item at a time.
     for (config, expected, requests) in [
         (ToyConfig { mischief: .Some((2, .Fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code))) }, OperationLimits {}, OPENING + 1),
-        (ToyConfig { limits: OperationLimits { read: 1, browse: 9 } }, OperationLimits { read: 1, browse: 9 }, OPENING + 8),
+        (ToyConfig { limits: OperationLimits { read: 1, browse: 9 } }, OperationLimits { read: 1, browse: 9 }, OPENING + 9),
     ] {
         provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config.clone()) } {
             let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
@@ -194,7 +194,7 @@ test "a server without limits, or one that takes a single node, still works" {
 }
 
 test "reads are split, stay in order, and one bad node doesn't spoil the rest" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits: OperationLimits { read: 8 } }) } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits: OperationLimits { read: 9 } }) } {
         let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
         let items = n_values([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
         items[6] = value_of(NodeId.numeric(9, 6))
@@ -209,7 +209,7 @@ test "reads are split, stay in order, and one bad node doesn't spoil the rest" {
             assert values[i].source_timestamp.ticks() == 1 && values[i].server_timestamp.ticks() == 2
         }
         let sent = ToyLog.requests()
-        assert sent.len() == OPENING + 3 + 1
+        assert sent.len() == OPENING + 2 + 1
         let request = t_decoded<balaur.ua.ReadRequest>(sent[OPENING]) ?? balaur.ua.ReadRequest {}
         assert request.max_age == 250.0 && request.timestamps_to_return == .Both
     }
@@ -224,8 +224,8 @@ test "the client's own item limit applies too" {
             StatusCode {}, balaur.status.BAD_NOT_WRITABLE, StatusCode {}, balaur.status.BAD_NOT_WRITABLE, StatusCode {},
             balaur.status.BAD_NOT_WRITABLE,
         ])
-        // Reading the limits and the namespaces takes four requests, three more than usual.
-        assert ToyLog.requests().len() == OPENING + 3 + 3 + 1
+        // Reading the limits and the namespaces takes five requests, four more than usual.
+        assert ToyLog.requests().len() == OPENING + 4 + 3 + 1
     }
 }
 

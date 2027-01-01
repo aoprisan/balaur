@@ -1,0 +1,102 @@
+namespace balaur
+
+/// The fields of a condition's state, as the toy server knows them.
+priv fn a_state(condition: u32, event: u8, time: i64, severity: u16, retain: bool) -> Vec<(str, Variant)> {
+    [
+        ("EventId", Variant.ByteString(.Some([event]))), ("EventType", .NodeId(NodeId.numeric(2, 50))), ("SourceNode", .NodeId(NodeId.numeric(2, 8))),
+        ("SourceName", .Text(.Some("Pump"))), ("Time", .DateTime(DateTime.from_ticks(time))), ("Message", .LocalizedText(LocalizedText { text: .Some("hot") })),
+        ("Severity", .UInt16(severity)), ("#", .NodeId(NodeId.numeric(2, condition))), ("ConditionName", .Text(.Some("Heat"))), ("Retain", .Boolean(retain)),
+        ("EnabledState/Id", .Boolean(true)), ("ActiveState/Id", .Boolean(true)), ("AckedState/Id", .Boolean(false)),
+    ].to_vec()
+}
+
+/// The event that an item of `watch_alarms` would report.
+priv fn a_event(all: [(str, Variant)]) -> ServerEvent fails { EncodeError, DecodeError } {
+    let filter = watch_alarms(NodeId {})?.filter.decode_as<balaur.ua.EventFilter>(Limits {})?
+    let item = ToyItem { id: 1, handle: 1, node: NodeId {}, size: 5, oldest: true, mode: .Reporting, queue: [], filter: .Some(filter) }
+    toy_happen(mut item, [all.to_vec()], 0)
+    ServerEvent { handle: 1, fields: item.events[0].clone(), overflow: false }
+}
+
+priv fn a_kind(id: u32) -> ServerEvent fails { EncodeError, DecodeError } { a_event([("EventType", Variant.NodeId(NodeId.numeric(0, id)))])? }
+
+priv fn a_severities(b: AlarmBook) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for a in b.alarms() { out.push(a.severity) }
+    out
+}
+
+test "an alarm is read from its fields, and a strange one is none" {
+    let good = a_state(4, 9, 77, 800, true)
+    let .Alarm(a) = read_alarm(a_event(good)?) else { assert false; return }
+    assert a.event_id == [9] && a.condition == NodeId.numeric(2, 4) && a.branch.is_null() && a.name == .Some("Heat") && a.source_name == .Some("Pump")
+    assert a.severity == 800 && a.retain && a.active == .Some(true) && a.acknowledged == .Some(false) && a.confirmed is .None && a.time.ticks() == 77
+    for needed in ["EventId", "EventType", "Time", "#"] {
+        let less: Vec<(str, Variant)> = []
+        for (k, v) in good { if k != needed { less.push((k.clone(), v.clone())) } }
+        assert read_alarm(a_event(less)?) is .Other
+    }
+    assert read_alarm(a_event([])?) is .Other && read_alarm(ServerEvent { handle: 1, fields: [], overflow: false }) is .Other
+    assert read_alarm(ServerEvent { handle: 1, fields: [], overflow: true }) is .RefreshNeeded
+}
+
+test "the book shows what a refresh showed, and what came since" {
+    let b = AlarmBook {}
+    b.take(a_event(a_state(1, 1, 10, 100, true))?)
+    b.take(a_event(a_state(2, 2, 20, 900, true))?)
+    assert b.is_incomplete() && a_severities(b) == [900, 100]
+    b.take(a_kind(balaur.ids.REFRESH_START_EVENT_TYPE)?)
+    // 1 isn't shown, so it has ended. 2 is told with a new state first and the old one after it.
+    b.take(a_event(a_state(2, 3, 30, 500, true))?)
+    b.take(a_event(a_state(2, 2, 20, 900, true))?)
+    // 3 ends while the server still tells its old state.
+    b.take(a_event(a_state(3, 5, 41, 300, false))?)
+    b.take(a_event(a_state(3, 4, 40, 300, true))?)
+    assert a_severities(b) == [500, 100] && b.is_incomplete()
+    b.take(a_kind(balaur.ids.REFRESH_END_EVENT_TYPE)?)
+    assert a_severities(b) == [500] && !b.is_incomplete() && b.entries.len() == 1
+    // Without a refresh, the order of the events counts, and not their time.
+    b.take(a_event(a_state(2, 6, 5, 400, true))?)
+    assert a_severities(b) == [400]
+    b.take(a_event(a_state(2, 7, 6, 400, false))?)
+    assert a_severities(b) == [] && !b.is_incomplete()
+    b.take(a_kind(balaur.ids.REFRESH_REQUIRED_EVENT_TYPE)?)
+    assert b.is_incomplete()
+    // The end of a refresh whose start is lost says nothing.
+    b.take(a_kind(balaur.ids.REFRESH_END_EVENT_TYPE)?)
+    assert b.is_incomplete()
+}
+
+test "a book has a limit, and says when it was reached" {
+    let b = AlarmBook { most: 3 }
+    b.take(a_kind(balaur.ids.REFRESH_START_EVENT_TYPE)?)
+    for n in 0..5u32 { b.take(a_event(a_state(n, 1, 10, 100, true))?) }
+    b.take(a_kind(balaur.ids.REFRESH_END_EVENT_TYPE)?)
+    assert b.alarms().len() == 3 && b.is_incomplete()
+}
+
+test "refreshing and acknowledging call the methods that every server has" {
+    let events: Vec<Vec<(str, Variant)>> = [a_state(4, 9, 77, 800, true)]
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { events }) } {
+        let s = e_open()?
+        let done: Result<(), ClientError> = try {
+            let key = s.subscribe(SubscriptionSettings { interval_ms: 100.0 })?
+            let item = watch_alarms(NodeId.numeric(0, balaur.ids.SERVER)) catch { _ => fail ClientError.BadResponse }
+            s.monitor(key, [item]) catch { MonitorError { error, .. } => fail error }
+            let id = s.terms(key)?.id
+            assert s.refresh_conditions(key)?.is_good()
+            ToyLog.act(.Happen(0))
+            let .Some(.Events(l)) = s.next_notice(300)? else { fail ClientError.BadResponse }
+            let .Alarm(a) = read_alarm(l.events[0]) else { fail ClientError.BadResponse }
+            assert s.acknowledge(a, "seen")?.is_good() && s.confirm(a)?.is_good() && s.add_comment(a, "x")?.is_good()
+            let calls: Vec<balaur.ua.CallMethodRequest> = []
+            for r in ToyLog.requests() { if t_decoded<balaur.ua.CallRequest>(r) is .Some(q) { calls.append_move(q.methods_to_call.clone() ?? []) } }
+            assert calls.len() == 4 && calls[0].object_id == NodeId.numeric(0, 2782) && calls[0].input_arguments == .Some([.UInt32(id)])
+            assert calls[1].object_id == NodeId.numeric(2, 4) && calls[1].method_id == NodeId.numeric(0, 9111)
+            assert calls[1].input_arguments == .Some([.ByteString(.Some([9])), .LocalizedText(LocalizedText { text: .Some("seen") })])
+            assert calls[2].input_arguments == .Some([.ByteString(.Some([9])), .LocalizedText(LocalizedText {})])
+        }
+        let _ = s.close()
+        assert done == .Ok(())
+    }
+}

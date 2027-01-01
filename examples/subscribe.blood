@@ -35,6 +35,7 @@ priv fn show(notice: balaur.Notice, names: Map<u32, str>, book: balaur.TypeBook)
             if change.late { line.push("  (late)") }
             say(line)
         }
+        .Events(list) => say("${list.events.len()} events")
         .Lost { count, .. } => say("$count messages are lost")
         .Status { status, .. } => say("subscription: $status")
         .Ended { status, .. } => say("the subscription has ended: $status")

@@ -98,8 +98,13 @@ pub fn Session.read_namespaces(mut s: Session) -> Namespaces needs { Link, UaCry
     found
 }
 
-/// The URI of a node's namespace, which a new session goes by. None in namespace 0, which never moves, and if it isn't known.
-priv fn home_of(n: Namespaces, id: NodeId) -> Option<str> { if id.namespace_index == 0 { .None } else { n.uri_of(id.namespace_index) } }
+/// The namespaces that an item names, with their URIs, which a new session goes by. Without namespace 0, which never moves,
+/// and without those that aren't known.
+priv fn homes_of(n: Namespaces, item: MonitorItem) -> Vec<(u16, str)> {
+    let out: Vec<(u16, str)> = []
+    for i in indices_in(item) { if n.uri_of(i) is .Some(uri) { out.push((i, uri.clone())) } }
+    out
+}
 
 /// True if an index of the old list means something else now.
 priv fn is_renumbered(old: Namespaces, new: Namespaces) -> bool {
@@ -115,11 +120,15 @@ priv fn indices_of(n: Namespaces) -> Map<str, u16> {
     out
 }
 
-/// Today's index of an item that has to be created anew; none if its namespace is gone.
-priv fn index_now(s: Session, indices: Map<str, u16>, x: ItemState) -> Option<u16> {
-    let index = x.item.target.node_id.namespace_index
-    let .Some(home) = x.home else { return .Some(index) }
-    if s.namespaces.uri_of(index) == .Some(home.clone()) { return .Some(index) }
-    let .Some(now) = indices.get_view(home) else { return .None }
-    .Some(now)
+/// The item with today's indices, when it has to be created anew; none if a namespace that it names is gone.
+priv fn item_now(s: Session, indices: Map<str, u16>, x: ItemState) -> Option<MonitorItem> {
+    let moves: Map<u16, u16> = Map.new()
+    for (index, home) in x.homes {
+        if s.namespaces.uri_of(index) == .Some(home.clone()) { continue }
+        let .Some(now) = indices.get_view(home) else { return .None }
+        moves.insert(index, now)
+    }
+    if moves.len() == 0 { return .Some(x.item.clone()) }
+    let seen: Vec<u16> = []
+    .Some(renumber_item(x.item, moves, mut seen))
 }

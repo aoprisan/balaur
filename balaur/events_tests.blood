@@ -1,0 +1,125 @@
+namespace balaur
+
+priv fn e_type(ns: u16, n: u32) -> EventTest { .OfType(NodeId.numeric(ns, n)) }
+
+/// The operators of a filter with the elements that they point to, such as "And(1,2)".
+priv fn e_shape(c: balaur.ua.ContentFilter) -> str {
+    let out: Vec<str> = []
+    for e in c.elements ?? [] {
+        let refs: Vec<str> = []
+        for o in e.filter_operands ?? [] { refs.push(if (try o.decode_as<balaur.ua.ElementOperand>(Limits {})) is .Ok(x) { "${x.index}" } else { "-" }) }
+        out.push("${e.filter_operator}(${std.text.join(refs, ",")})")
+    }
+    std.text.join(out, " ")
+}
+
+test "tests become a list in which each element points only forward" {
+    let a = e_type(1, 1)
+    let none: EventTest = .All([])
+    let severe = EventTest.Compare { field: event_field("Severity")?, operator: .GreaterThanOrEqual, value: .UInt16(500) }
+    let cases: Vec<(EventTest, str)> = [
+        (none.clone(), ""), (a.clone(), "FilterOperator.OfType(-)"), (severe.clone(), "FilterOperator.GreaterThanOrEqual(-,-)"),
+        (.All([a.clone()]), "FilterOperator.OfType(-)"), (.Any([none.clone(), .Not(Box.new(none.clone()))]), ""),
+        (.Not(Box.new(a.clone())), "FilterOperator.Not(1) FilterOperator.OfType(-)"),
+        (.All([none.clone(), a.clone(), severe.clone()]), "FilterOperator.And(1,2) FilterOperator.OfType(-) FilterOperator.GreaterThanOrEqual(-,-)"),
+        (.Any([a.clone(), severe.clone(), .All([a.clone(), .Not(Box.new(a.clone()))]), a.clone()]),
+            "FilterOperator.Or(3,1) FilterOperator.Or(4,2) FilterOperator.Or(5,9) FilterOperator.OfType(-) FilterOperator.GreaterThanOrEqual(-,-) FilterOperator.And(6,7) FilterOperator.OfType(-) FilterOperator.Not(8) FilterOperator.OfType(-) FilterOperator.OfType(-)"),
+    ]
+    for (t, shape) in cases { assert e_shape(where_clause(t)?) == shape }
+    let deep = a.clone()
+    for _ in 0..200 { deep = .Not(Box.new(deep)) }
+    assert (try where_clause(deep)) is .Err(.TooDeep) && (try where_clause(.All([deep.clone()]))) is .Err(.TooDeep)
+}
+
+test "fields from text" {
+    assert event_field("AckedState/Id")?.browse_path == .Some([QualifiedName.new(0, "AckedState"), QualifiedName.new(0, "Id")])
+    assert event_field("2:Pump")?.browse_path == .Some([QualifiedName.new(2, "Pump")])
+    for bad in ["", "/", "a/", "70000:a"] { assert (try event_field(bad)) is .Err(_) }
+}
+
+priv fn e_happened(kind: u32, severity: u16) -> Vec<(str, Variant)> {
+    [("EventType", Variant.NodeId(NodeId.numeric(0, kind))), ("Severity", .UInt16(severity)), ("Message", .StatusCode(balaur.status.BAD_USER_ACCESS_DENIED))].to_vec()
+}
+
+priv fn e_open() -> Session needs { Link, UaCrypto, Trust, std.sys.Clock } fails { ClientError } { Session.open(T_URL, .Anonymous, SessionConfig {})? }
+
+test "events come in order among values, and the server says when it had to drop some" {
+    let events: Vec<Vec<(str, Variant)>> = [e_happened(1, 100), e_happened(2, 200), e_happened(3, 300)]
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { events }) } {
+        let s = e_open()?
+        let done: Result<(), ClientError> = try {
+            let key = s.subscribe(SubscriptionSettings { interval_ms: 100.0 })?
+            let item = watch_events(NodeId.numeric(0, balaur.ids.SERVER), [event_field("Severity") ?? balaur.ua.SimpleAttributeOperand {}, event_field("Message") ?? balaur.ua.SimpleAttributeOperand {}], .All([])) catch { _ => fail ClientError.BadResponse }
+            item.queue_size = 2
+            let bad = MonitorItem { filter: absolute_deadband(1.0), ..item.clone() }
+            let made = s.monitor(key, [item, bad, watch(NodeId.numeric(1, 2))]) catch { MonitorError { error, .. } => fail error }
+            assert made[0].status.is_good() && made[1].status == balaur.status.BAD_EVENT_FILTER_INVALID
+            ToyLog.act(.Happen(0))
+            ToyLog.act(.Happen(1))
+            let got: Vec<ServerEvent> = []
+            let values: u64 = 0
+            for _ in 0..3 {
+                match s.next_notice(300)? {
+                    .Some(.Events(l)) => { assert l.subscription == key && !l.late; got.append_move(l.events.clone()) }
+                    .Some(.Data(d)) => values += d.values.len()
+                    _ => break
+                }
+            }
+            assert values == 1 && got.len() == 2 && got[0].handle == made[0].handle
+            assert got[0].fields == [.UInt16(100), .StatusCode(balaur.status.BAD_USER_ACCESS_DENIED), .NodeId(NodeId.numeric(0, 1))] && !got[0].overflow
+            for n in 0..3u32 { ToyLog.act(.Happen(n)) }
+            let .Some(.Events(l)) = s.next_notice(300)? else { assert false; fail ClientError.BadResponse }
+            assert l.events.len() == 2 && !l.events[0].overflow && l.events[1].overflow
+        }
+        let _ = s.close()
+        assert done == .Ok(())
+    }
+}
+
+/// The filter of the last item that the client asked for.
+priv fn e_last_filter() -> balaur.ua.EventFilter needs { ToyLog } {
+    let out = balaur.ua.EventFilter {}
+    for r in ToyLog.requests() {
+        if t_decoded<balaur.ua.CreateMonitoredItemsRequest>(r) is .Some(q) {
+            for x in q.items_to_create ?? [] { out = x.requested_parameters.filter.decode_as<balaur.ua.EventFilter>(Limits {}) ?? balaur.ua.EventFilter {} }
+        }
+    }
+    out
+}
+
+test "a filter keeps its meaning if the server numbers its namespaces anew, and the item goes if it can't" {
+    let namespaces: Vec<str> = ["http://opcfoundation.org/UA/", "urn:server", "urn:plant", "urn:last"]
+    for (index, now) in [(2u16, Option<u16>.Some(3)), (3, Option<u16>.None)] {
+        provide { std.sys.Clock.Test, ToyRandom(7), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { namespaces: namespaces.clone() }) } {
+            let s = e_open()?
+            let done: Result<Reconnected, ClientError> = try {
+                let key = s.subscribe()?
+                let field = value_field([QualifiedName.new(index, "Pump")])
+                let item = watch_events(NodeId.numeric(0, balaur.ids.SERVER), [field], .Any([e_type(index, 7), e_type(0, 2041)])) catch { _ => fail ClientError.BadResponse }
+                s.monitor(key, [item]) catch { MonitorError { error, .. } => fail error }
+                ToyLog.act(.Shift)
+                ToyLog.act(.Restart)
+                s.reconnect(.Anonymous)?
+            }
+            let filter = e_last_filter()
+            let _ = s.close()
+            let r = done?
+            assert r.namespaces_changed && r.unplaced == [] && r.dropped.len() == if now is .None { 1u64 } else { 0 }
+            if now is .Some(n) {
+                let item = watch_events(NodeId {}, [value_field([QualifiedName.new(n, "Pump")])], .Any([e_type(n, 7), e_type(0, 2041)]))?
+                assert filter == item.filter.decode_as<balaur.ua.EventFilter>(Limits {})?
+            }
+        }
+    }
+}
+
+test "a list of events that can't be read is passed on, not lost" {
+    let good = ExtensionObject.from(balaur.ua.EventNotificationList { events: .Some([balaur.ua.EventFieldList { client_handle: 5 }]) }, Limits {})?
+    let key = Subscription { key: 1 }
+    assert read_events(key, balaur.ua.NotificationMessage {}, false, good) is .Some(.Events(_))
+    let ExtensionObject { type_id, body } = good
+    let .Binary(raw) = body else { assert false; return }
+    for n in 0..raw.len() {
+        assert read_events(key, balaur.ua.NotificationMessage {}, false, ExtensionObject { type_id: type_id.clone(), body: .Binary(raw[0..n].to_vec()) }) is .None
+    }
+}

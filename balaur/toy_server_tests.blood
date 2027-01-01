@@ -72,6 +72,8 @@ priv struct ToyConfig {
     priv lie: ToyLie = .Nothing
     priv types: Vec<ToyType> = []
     priv namespaces: Vec<str> = []
+    /// For `.Happen`: fields by path, with # for the id of the condition.
+    priv events: Vec<Vec<(str, Variant)>> = []
 }
 
 /// What a dishonest server, or somebody in between, does.
@@ -531,6 +533,14 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
         shorten(mut ids, m)
         return t_encoded(balaur.ua.RegisterNodesResponse { response_header: header, registered_node_ids: .Some(ids) })
     }
+    if t_decoded<balaur.ua.CallRequest>(body) is .Some(q) {
+        let calls = q.methods_to_call ?? []
+        if too_many(t.config.limits.call, calls.len()) { return refused }
+        let results: Vec<balaur.ua.CallMethodResult> = []
+        for c in calls { results.push(toy_call(c)) }
+        shorten(mut results, m)
+        return t_encoded(balaur.ua.CallResponse { response_header: header, results: .Some(results) })
+    }
     if t_decoded<balaur.ua.UnregisterNodesRequest>(body) is .Some(q) {
         if too_many(t.config.limits.register, (q.nodes_to_unregister ?? []).len()) { return refused }
         return t_encoded(balaur.ua.UnregisterNodesResponse { response_header: header })
@@ -574,6 +584,22 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
         return t_encoded(balaur.ua.BrowseNextResponse { response_header: header, results: .Some(results) })
     }
     t_fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code)
+}
+
+/// Method 1 gives back what it gets, method 2 dislikes its last argument, and there are no others.
+priv fn toy_call(c: balaur.ua.CallMethodRequest) -> balaur.ua.CallMethodResult {
+    let n = (c.input_arguments ?? []).len()
+    match t_num(c.method_id) {
+        1 => balaur.ua.CallMethodResult { output_arguments: c.input_arguments.clone() }
+        // ConditionRefresh, Acknowledge and the like.
+        3875 | 9111 | 9113 | 9029 => balaur.ua.CallMethodResult {}
+        2 => {
+            let checked: Vec<StatusCode> = Vec.filled(n, StatusCode {})
+            if n > 0 { checked[n - 1] = balaur.status.BAD_TYPE_MISMATCH }
+            balaur.ua.CallMethodResult { status_code: balaur.status.BAD_INVALID_ARGUMENT, input_argument_results: .Some(checked) }
+        }
+        _ => balaur.ua.CallMethodResult { status_code: balaur.status.BAD_METHOD_INVALID }
+    }
 }
 
 priv fn toy_endpoint(t: Toy) -> balaur.ua.EndpointDescription {
@@ -626,7 +652,7 @@ priv fn toy_read(t: Toy, node: NodeId) -> DataValue {
     }
     let l = t.config.limits
     let limit: Option<u32> = if node.namespace_index != 0 { .None } else {
-        match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), 11711 => .Some(l.register), 11714 => .Some(l.monitored_items), _ => .None }
+        match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), 11711 => .Some(l.register), 11709 => .Some(l.call), 11714 => .Some(l.monitored_items), _ => .None }
     }
     if limit is .Some(n) {
         // An optional node that isn't there.

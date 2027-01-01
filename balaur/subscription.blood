@@ -99,6 +99,8 @@ pub struct DataChange {
 @derive(Eq, Show)
 pub enum Notice {
     Data(DataChange)
+    /// From items made with `watch_events`.
+    Events(EventList)
     /// Messages from the server are gone for good: `count` of them, from number `first` on. To be up to
     /// date again, read the values.
     Lost { subscription: Subscription, first: u32, count: u32 }
@@ -109,7 +111,7 @@ pub enum Notice {
     /// `Session.reconnect` had to create the subscription anew. Changes since the notice before this
     /// one are missing. Current values follow.
     Recreated { subscription: Subscription }
-    /// A notification that isn't a data change, or that can't be decoded.
+    /// A notification of a kind that nobody knows, or that can't be decoded.
     Other { subscription: Subscription, data: ExtensionObject }
 }
 
@@ -118,8 +120,8 @@ priv struct ItemState {
     /// The server's id; none if the item has yet to be created.
     priv id: Option<u32>
     priv item: MonitorItem
-    /// The URI of the node's namespace, if it's known and not namespace 0.
-    priv home: Option<str> = .None
+    /// The URIs of the namespaces that the item names, except for namespace 0 and those that aren't known.
+    priv homes: Vec<(u16, str)> = []
 }
 
 priv struct SubscriptionState {
@@ -309,7 +311,7 @@ pub fn Session.monitor(mut s: Session, subscription: Subscription, items: [Monit
         wanted.push(item)
     }
     let known = s.namespaces.uris.len()
-    if known > 0 && wanted.any({ x => x.target.node_id.namespace_index.to_u64() >= known }) {
+    if known > 0 && wanted.any({ x => indices_in(x).any({ n => n.to_u64() >= known }) }) {
         // A refusal isn't a reason not to watch them.
         s.read_namespaces() catch { e => if !is_about_content(e) { fail MonitorError { done: [], error: e } } else { Namespaces {} } }
     }
@@ -342,8 +344,8 @@ priv fn monitor_as(mut s: Session, key: Subscription, items: [MonitorItem], hand
             let r = results[k].clone()
             let n = from + k
             if !r.status_code.is_bad() {
-                let home = home_of(s.namespaces, items[n].target.node_id)
-                s.feed.all[i].items.push(ItemState { handle: handles[n], id: .Some(r.monitored_item_id), item: items[n].clone(), home })
+                let homes = homes_of(s.namespaces, items[n])
+                s.feed.all[i].items.push(ItemState { handle: handles[n], id: .Some(r.monitored_item_id), item: items[n].clone(), homes })
             }
             done.push(Monitored {
                 handle: handles[n], status: r.status_code, sampling_ms: r.revised_sampling_interval, queue_size: r.revised_queue_size,
@@ -407,6 +409,7 @@ pub fn Session.modify_items(mut s: Session, subscription: Subscription, changes:
                     s.feed.all[i].items[at].item.queue_size = c.queue_size
                     s.feed.all[i].items[at].item.discard_oldest = c.discard_oldest
                     s.feed.all[i].items[at].item.filter = c.filter.clone()
+                    s.feed.all[i].items[at].homes = homes_of(s.namespaces, s.feed.all[i].items[at].item)
                 }
             }
             out.push(Monitored {
@@ -691,7 +694,7 @@ priv fn flush(mut f: Feed, i: u64) {
                     }
                     continue
                 }
-                f.out.push(read_change(key, message, late, data) ?? .Other { subscription: key, data: data.clone() })
+                f.out.push(read_change(key, message, late, data) ?? read_events(key, message, late, data) ?? .Other { subscription: key, data: data.clone() })
             }
         }
     }
@@ -712,7 +715,7 @@ priv fn flush_rest(mut f: Feed, i: u64) {
         match p {
             .Lost { first, count } => f.out.push(.Lost { subscription: key, first, count })
             .Message { message, late } => for data in message.notification_data ?? [] {
-                f.out.push(read_change(key, message, late, data) ?? .Other { subscription: key, data: data.clone() })
+                f.out.push(read_change(key, message, late, data) ?? read_events(key, message, late, data) ?? .Other { subscription: key, data: data.clone() })
             }
         }
     }
