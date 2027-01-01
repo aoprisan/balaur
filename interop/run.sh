@@ -237,6 +237,15 @@ exercise() { # name
     # The others have reasons to refuse it, see docs/phase5.md.
     if [ "$1" = milo ] && ! grep -q "TransferSubscriptions: accepted" "$work/$1-secure.txt"; then result=1; fi
     cat "$work/$1-channel.txt" "$work/$1-session.txt" "$work/$1-secure.txt"
+    # It listens on all addresses. Containers often have no IPv6.
+    if [ "$1" = open62541 ]; then
+        if [ -s /proc/net/if_inet6 ]; then
+            echo "over IPv6:"
+            timeout 60 "$work/client" "opc.tcp://[::1]:$port" channel "$seconds" || result=1
+        else
+            echo "  over IPv6: not tried, this machine has none"
+        fi
+    fi
     restart "$1" restart "$level" || result=1
     restart "$1" secure-restart "$level" "$work/$1-client" "${layer[@]}" || result=1
     if [ "$1" = asyncua ]; then
