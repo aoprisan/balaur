@@ -45,6 +45,7 @@ never ends, so a few bytes could otherwise fill the memory:
 - Every structure and every field counts as an element of `Limits.max_elements`, long names more than once, and nesting
   counts against `max_depth`.
 - One book learns at most 2000 types, with 16 MiB of definitions together. The rest stays unknown.
+- A structure has at most 4096 fields, and two with the same name make the definition unusable.
 - More than 32 optional fields, more than 32 dimensions, or a value rank that leaves the shape open make the
   definition unusable.
 

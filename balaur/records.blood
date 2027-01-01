@@ -101,6 +101,8 @@ priv enum TypeKind {
 priv const MAX_TYPES: u64 = 2000
 /// Longest that all definitions together can be, in bytes.
 priv const MAX_DEFINITIONS: u64 = 16_777_216
+/// Most fields of a structure.
+priv const MAX_FIELDS: u64 = 4096
 /// Most dimensions of an array.
 priv const MAX_RANK: i32 = 32
 /// Longest text or bytes in a node id; the standard allows 4096 characters.
@@ -173,8 +175,15 @@ priv fn settle(mut b: TypeBook) {
 /// Whether fields can be read by this definition.
 priv fn is_usable(x: balaur.ua.StructureDefinition) -> bool {
     if x.structure_type is .Other(_) { return false }
+    let .Some(fields) = x.fields else { return true }
+    if fields.len() > MAX_FIELDS { return false }
     let optional: u64 = 0
-    for f in x.fields ?? [] {
+    let names: Set<str> = Set.new()
+    for f in fields {
+        // Names are unique (Part 3, 8.51), and records find their fields by them.
+        let name = f.name.clone() ?? ""
+        if names.contains(name) { return false }
+        names.insert(name)
         if f.is_optional { optional += 1 }
         // Anything else isn't allowed, because nobody could tell what comes.
         if f.value_rank != -1 && f.value_rank < 1 || f.value_rank > MAX_RANK { return false }
@@ -223,7 +232,8 @@ pub fn TypeBook.definition(b: TypeBook, data_type: NodeId) -> Option<balaur.ua.S
 pub fn TypeBook.field_type(b: TypeBook, data_type: NodeId, name: str) -> Option<NodeId> {
     let .Some(entry) = b.entries.get_view(data_type) else { return .None }
     let .Some(layout) = entry.layout else { return .None }
-    for f in layout.fields ?? [] { if f.name == .Some(name.clone()) { return .Some(f.data_type.clone()) } }
+    let .Some(fields) = layout.fields else { return .None }
+    for f in fields { if f.name is .Some(n) && n == name { return .Some(f.data_type.clone()) } }
     .None
 }
 
@@ -236,10 +246,8 @@ pub fn TypeBook.decode(b: TypeBook, x: ExtensionObject, limits: Limits) -> Recor
         _ => fail .UnknownType(data_type.clone())
     }
     let d = Decoder.new(raw.clone(), limits) catch { e => fail .Decode(e) }
-    let out = decode_record(b, id, mut d)?
+    let out = decode_record(b, id, data_type, mut d)?
     d.finish() catch { e => fail .Decode(e) }
-    // An option set's own type has the names.
-    out.data_type = data_type.clone()
     out
 }
 
@@ -261,14 +269,15 @@ priv fn length_of(id: NodeId) -> u64 {
 
 priv fn read_switch(mut d: Decoder) -> u32 fails { RecordError } { Codec.decode<u32>(mut d) catch { e => fail .Decode(e) } }
 
-priv fn decode_record(b: TypeBook, id: NodeId, mut d: Decoder) -> Record fails { RecordError } {
+/// `id` has the definition. `data_type` is the same, or the option set whose names belong to it.
+priv fn decode_record(b: TypeBook, id: NodeId, data_type: NodeId, mut d: Decoder) -> Record fails { RecordError } {
     nest_in(mut d) catch { e => fail .Decode(e) }
     let .Some(entry) = b.entries.get_view(id) else { fail .UnknownType(id.clone()) }
     let .Some(layout) = entry.layout else { fail .UnknownType(id.clone()) }
-    count_name(mut d, length_of(id))?
+    count_name(mut d, length_of(data_type))?
     // Not a copy: there can be many elements of a type with many fields.
     let .Some(all) = layout.fields else { fail .UnknownType(id.clone()) }
-    let out = Record { data_type: id.clone(), fields: [] }
+    let out = Record { data_type: data_type.clone(), fields: [] }
     if is_union(layout.structure_type) {
         let n = read_switch(mut d)?.to_u64()
         if n > all.len() { fail .Decode(DecodeError { fault: .BadEncoding, at: d.at - 4 }) }
@@ -297,12 +306,12 @@ priv fn decode_field(b: TypeBook, layout: balaur.ua.StructureDefinition, f: bala
     let value: FieldValue = match b.field_kind(layout, f)? {
         .Builtin(n) => .Plain(decode_builtin(n, f.value_rank, mut d) catch { e => fail .Decode(e) })
         .Structure(id) => {
-            if f.value_rank == -1 { .Nested(Record { data_type: f.data_type.clone(), ..decode_record(b, id, mut d)? }) } else {
+            if f.value_rank == -1 { .Nested(decode_record(b, id, f.data_type, mut d)?) } else {
                 let shape = read_shape(f.value_rank, mut d) catch { e => fail .Decode(e) }
                 let items: Option<Vec<Record>> = .None
                 if shape.count is .Some(n) {
                     let list: Vec<Record> = []
-                    for _ in 0..n { list.push(Record { data_type: f.data_type.clone(), ..decode_record(b, id, mut d)? }) }
+                    for _ in 0..n { list.push(decode_record(b, id, f.data_type, mut d)?) }
                     items = .Some(list)
                 }
                 .NestedArray(RecordArray { items, dimensions: shape.dimensions })
@@ -373,20 +382,20 @@ priv fn encode_record(b: TypeBook, id: NodeId, fields: [Field], mut e: Encoder) 
     let .Some(all) = layout.fields else { fail .UnknownType(id.clone()) }
     // Where each field of the definition is in `fields`.
     let places: Vec<Option<u64>> = []
-    let found: u64 = 0
+    let used: Vec<bool> = []
+    for _ in fields { used.push(false) }
+    // They nearly always have the same order, and looking for each of many fields would take long.
+    let next: u64 = 0
     for f in all {
-        let name = f.name ?? ""
-        let place = fields.find_index({ x => x.name == name })
-        if place is .Some(_) { found += 1 }
+        let name = f.name.clone() ?? ""
+        let place: Option<u64> = if next < fields.len() && fields[next].name == name { .Some(next) } else { fields.find_index({ x => x.name == name }) }
+        if place is .Some(i) { used[i] = true; next = i + 1 }
         places.push(place)
     }
     // One that the definition doesn't have, or one twice.
-    for i in 0..fields.len() {
-        let name = fields[i].name.clone()
-        if !places.any({ p => p == .Some(i) }) { fail .WrongField(name) }
-    }
+    for i in 0..fields.len() { if !used[i] { fail .WrongField(fields[i].name.clone()) } }
     if is_union(layout.structure_type) {
-        if found > 1 { fail .WrongField(fields[1].name.clone()) }
+        if fields.len() > 1 { fail .WrongField(fields[1].name.clone()) }
         let at: u64 = 0
         for i in 0..places.len() { if places[i] is .Some(_) { at = i + 1 } }
         e.out.push_u32_le(at.to_u32())
@@ -560,7 +569,9 @@ pub fn Session.learn_variables(mut s: Session, mut book: TypeBook, variables: [N
 /// If it fails, the book knows what it knew before.
 pub fn Session.learn_types(mut s: Session, mut book: TypeBook, types: [NodeId]) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let fresh: Vec<NodeId> = []
+    let bytes = book.bytes
     learn(mut s, mut book, types, mut fresh) catch { e => {
+        book.bytes = bytes
         // Otherwise nobody would ask for their fields and supertypes again.
         for t in fresh { book.entries.remove(t) ?? { continue } }
         for (encoding, t) in book.encodings.entries() { if fresh.contains(t) { book.encodings.remove(encoding) ?? { continue } } }
@@ -622,19 +633,20 @@ priv fn Session.names_from_properties(mut s: Session, mut book: TypeBook, types:
     }
     let owners: Vec<NodeId> = []
     let values: Vec<balaur.ua.ReadValueId> = []
-    let found = s.browse(ask, BrowseOptions { max_references: 20 })?
+    let found = s.browse(ask, BrowseOptions { max_references: 20 }) catch { e => if is_about_content(e) { return } else { fail e } }
     for i in 0..found.len() {
         for r in found[i].references {
             let name = r.browse_name.name ?? ""
             if r.browse_name.namespace_index != 0 || r.node_id.server_index != 0 || r.node_id.namespace_uri is .Some(_) { continue }
             if name == "EnumStrings" || name == "EnumValues" || name == "OptionSetValues" {
+                if owners.len() > 0 && owners[owners.len() - 1] == nameless[i] { continue }
                 owners.push(nameless[i].clone())
                 values.push(value_of(r.node_id.node))
             }
         }
     }
     let limits = s.config.channel.limits
-    let answers = s.read(values)?
+    let answers = s.read_if_possible(values)?
     for i in 0..answers.len() {
         let names = names_in(answers[i], limits)
         let size: u64 = 0
@@ -647,15 +659,32 @@ priv fn Session.names_from_properties(mut s: Session, mut book: TypeBook, types:
     }
 }
 
-/// Texts counted from 0, or values with their texts.
+/// True if only this request failed, and not the connection.
+priv fn is_about_content(e: ClientError) -> bool { e is .Fault(_) || e is .Decode(_) || e is .BadResponse }
+
+/// One value that can't be read, such as one that is too long, must not cost the others. So it's looked for by halves.
+priv fn Session.read_if_possible(mut s: Session, values: [balaur.ua.ReadValueId]) -> Vec<DataValue> needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let n = values.len()
+    if n == 0 { return [] }
+    let out = s.read(values) catch { e => {
+        if !is_about_content(e) { fail e }
+        if n <= 1 { return [DataValue {}] }
+        let first = s.read_if_possible(values[0..n / 2])?
+        first.append_move(s.read_if_possible(values[n / 2..n])?)
+        first
+    } }
+    out
+}
+
+/// Texts counted from 0, or values with their texts. Without the language, which nobody asks for.
 priv fn names_in(answer: DataValue, limits: Limits) -> Vec<balaur.ua.EnumField> {
     let out: Vec<balaur.ua.EnumField> = []
     if answer.status.is_bad() { return out }
     let .Array(a) = answer.value else { return out }
     match a.values {
-        .LocalizedText(texts) => for t in texts ?? [] { out.push(balaur.ua.EnumField { value: out.len().to_i64(), display_name: t.clone() }) }
+        .LocalizedText(texts) => for t in texts ?? [] { out.push(balaur.ua.EnumField { value: out.len().to_i64(), display_name: LocalizedText { text: t.text.clone() } }) }
         .ExtensionObject(items) => for x in items ?? [] {
-            if (try x.decode_as<balaur.ua.EnumValueType>(limits)) is .Ok(v) { out.push(balaur.ua.EnumField { value: v.value, display_name: v.display_name.clone() }) }
+            if (try x.decode_as<balaur.ua.EnumValueType>(limits)) is .Ok(v) { out.push(balaur.ua.EnumField { value: v.value, display_name: LocalizedText { text: v.display_name.text.clone() } }) }
         }
         _ => {}
     }

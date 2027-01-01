@@ -2,8 +2,9 @@
 ///
 ///     blood run examples.write.main -- opc.tcp://localhost:4840 VARIABLE VALUE
 ///     blood run examples.write.main -- opc.tcp://localhost:4840 VARIABLE FIELD=VALUE...
+///     blood run examples.write.main -- opc.tcp://localhost:4840 VARIABLE VALUE VALUE...
 ///
-/// The second form changes fields of a structure and leaves the others as they are. VARIABLE is a node id such as
+/// The third form replaces a whole array. The second form changes fields of a structure and leaves the others as they are. VARIABLE is a node id such as
 /// `ns=2;s=Pump`, or a path from Objects such as `/2:Hall/2:Pump`. The connection has no security: anybody on
 /// the way can read and change what it sends. See `examples/secure.blood` for one that has.
 namespace examples.write
@@ -14,9 +15,17 @@ priv struct Failed { priv why: str }
 priv fn failed(e: balaur.ClientError) -> Failed { Failed { why: "$e" } }
 
 priv fn parse(book: balaur.TypeBook, type: balaur.NodeId, text: str) -> balaur.Variant fails { Failed } {
-    book.parse(type, text) catch {
-        balaur.TextError.WrongText => fail Failed { why: "$text: not a value of the type $type" }
-        balaur.TextError.NoSimpleType(t) => fail Failed { why: "the type $t can't be written from text" }
+    book.parse(type, text) catch { e => fail not_read(e, text, type) }
+}
+
+priv fn read_array(book: balaur.TypeBook, type: balaur.NodeId, texts: [str]) -> balaur.Variant fails { Failed } {
+    book.parse_array(type, texts) catch { e => fail not_read(e, std.text.join(texts.to_vec(), " "), type) }
+}
+
+priv fn not_read(e: balaur.TextError, text: str, type: balaur.NodeId) -> Failed {
+    match e {
+        .WrongText => Failed { why: "$text: not a value of the type $type" }
+        .NoSimpleType(t) => Failed { why: "the type $t can't be written from text" }
     }
 }
 
@@ -34,6 +43,11 @@ priv fn change(book: balaur.TypeBook, old: balaur.ExtensionObject, changes: [str
     .ExtensionObject(x)
 }
 
+/// A variable can leave its type open. Then the old value has to tell it.
+priv fn type_for(book: balaur.TypeBook, declared: balaur.NodeId, old: balaur.Variant) -> balaur.NodeId {
+    if (try book.parse_array(declared, [])) is .Ok(_) { declared.clone() } else { old.data_type() ?? declared.clone() }
+}
+
 priv fn write(mut s: balaur.Session, variable: str, texts: [str]) -> str
     needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Failed } {
     let found = examples.find.nodes(mut s, [variable.clone()]) catch { e => fail Failed { why: e.why } }
@@ -48,12 +62,13 @@ priv fn write(mut s: balaur.Session, variable: str, texts: [str]) -> str
 
     let new = match old {
         .ExtensionObject(x) => change(book, x, texts)?
-        .Array(_) => fail Failed { why: "the value is an array" }
+        .Array(a) => {
+            if a.dimensions.len() > 0 { fail Failed { why: "the value is a matrix" } }
+            read_array(book, type_for(book, declared, old), texts)?
+        }
         _ => {
             if texts.len() != 1 { fail Failed { why: "the value isn't a structure, so there can be only one" } }
-            // A variable can leave its type open. Then the old value has to tell it.
-            let type = if (try book.parse(declared, texts[0])) is .Err(.NoSimpleType(_)) { old.data_type() ?? declared.clone() } else { declared.clone() }
-            parse(book, type, texts[0])?
+            parse(book, type_for(book, declared, old), texts[0])?
         }
     }
     let status = s.write_value(node, new) catch { e => fail failed(e) }
@@ -67,7 +82,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, balaur.Link.Tcp } {
         let args = std.os.args()
         if args.len() < 3 {
-            std.sys.Stdio.eprintln("usage: write opc.tcp://host:port/path VARIABLE VALUE | FIELD=VALUE...")
+            std.sys.Stdio.eprintln("usage: write opc.tcp://host:port/path VARIABLE VALUE | FIELD=VALUE... | VALUE VALUE...")
             return 2
         }
         try {
