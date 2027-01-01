@@ -21,6 +21,6 @@ sed -i "s/^    name: .*/&\n    toolchain: \"$toolchain\"/" "$work/package.blood"
 cd "$work"
 blood pkg lock
 blood check --all-errors
-for example in browse subscribe secure write call alarms check serve; do
+for example in browse subscribe secure write call alarms check serve guarded; do
     blood build "examples.$example.main" -o "./$example"
 done

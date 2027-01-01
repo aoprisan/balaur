@@ -73,16 +73,26 @@ priv fn route(mut h: Hosted, move out: Vec<Output>) {
 priv service Peephole {
     fn lines() -> u64
     fn sessions() -> u64
+    /// Breaks all connections.
+    fn cut()
 }
 
 priv fn t_hosted(server: Server) -> std.sync.Shared<std.sync.Mutex<Hosted>> { std.sync.Shared.new_mutex(Hosted { server: server.clone() }) }
 
 priv layer ServerLink(move server: Server): balaur.Link, Peephole
-    needs { balaur.UaCrypto, balaur.Trust, Nodes, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let state: std.sync.Shared<std.sync.Mutex<Hosted>> = t_hosted(server)
 
     fn lines() -> u64 { state.with_mutex { mut h => h.server.lines() } }
     fn sessions() -> u64 { state.with_mutex { mut h => h.server.sessions() } }
+    fn cut() {
+        let now = moment()
+        state.with_mutex { mut h =>
+            let out: Vec<Output> = []
+            for p in h.down.clone() { h.server.lose(now, p.line, mut out) }
+            for i in 0..h.down.len() { h.down[i].ended = true }
+        }
+    }
 
     fn connect(_host: str, _port: u16, _deadline_ns: u64) -> balaur.Wire fails { balaur.LinkError } {
         let now = moment()

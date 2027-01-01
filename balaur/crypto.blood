@@ -92,7 +92,12 @@ pub layer UaCrypto.Unsupported: UaCrypto {
 
 /// Whose certificate it is.
 @derive(Copy, Eq, Show)
-pub enum Role { Server, Client }
+pub enum Role {
+    Server
+    Client
+    /// Somebody who logs in with a certificate. It names no application.
+    User
+}
 
 /// Everything that the check of a certificate depends on, except the trust list.
 @derive(Eq, Show)

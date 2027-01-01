@@ -8,7 +8,8 @@ resolve to 127.0.0.1, or else Milo's limit on reconnects gets in the way. Result
 
 `simulator` is the other way round: `simulator.py` runs asyncua against balaur's own test server.
 
-`serve.sh` (or `just interop-server`) starts balaur's own server, `server/`, and runs balaur's client and the foreign ones in `clients/` against it.
+`serve.sh` (or `just interop-server`) starts balaur's own server, `server/`, and runs balaur's client and the foreign ones in `clients/` against it,
+once without security and once with it. It makes all keys and certificates itself.
 It takes their libraries from `out/interop`, so `just interop` has to have run once. It uses port 24810.
 
 `vectors.py` writes `balaur/vectors_tests.blood`: every generated structure, and the frames of a

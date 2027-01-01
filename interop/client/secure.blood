@@ -45,13 +45,13 @@ priv fn run_secured(args: [str])
     if experimental {
         say("EXPERIMENTAL cryptography in pure Blood")
         provide { balaur_experimental_crypto.Pure(load_experimental(dir, "own")?) } { run_with(args)? }
-        if part == "secure" { for name in USERS {
+        if part.starts_with("secure") && part != "secure-restart" { for name in USERS {
             let both = load_experimental(dir, "own")?.with_user(load_experimental(dir, name)?)
             provide { balaur_experimental_crypto.Pure(both) } { exercise_certificate(args, name)? }
         } }
     } else {
         provide { balaur_awslc.AwsLc(load(dir, "own")?) } { run_with(args)? }
-        if part == "secure" { for name in USERS {
+        if part.starts_with("secure") && part != "secure-restart" { for name in USERS {
             let both = load(dir, "own")?.with_user(load(dir, name)?)
             provide { balaur_awslc.AwsLc(both) } { exercise_certificate(args, name)? }
         } }
@@ -65,7 +65,10 @@ priv fn run_with(args: [str])
     let uri = balaur_certs.application_uri(own) catch { e => fail broken("own.pem", "$e") }
     if part == "revocation" { return exercise_revocation(url, extra, dir, secured(.Basic256Sha256, .SignAndEncrypt, uri))? }
     provide { balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}) } {
-        if part == "secure" { exercise_security(url, extra, dir, secured(.Basic256Sha256, .SignAndEncrypt, uri))? } else {
+        let best = secured(.Basic256Sha256, .SignAndEncrypt, uri)
+        if part == "login" { say("login: ${outcome(failure(url, .Anonymous, best))}") } else if part.starts_with("secure") && part != "secure-restart" {
+            exercise_security(url, extra, dir, best, part == "secure")?
+        } else {
             survive_restart(url, extra, Access { config: secured(.Basic256Sha256, .SignAndEncrypt, uri), who: user(PASSWORD) })?
         }
     }
@@ -92,7 +95,7 @@ priv fn outcome(e: Option<balaur.ClientError>) -> str {
     }
 }
 
-priv fn exercise_security(url: str, level: str, dir: str, best: balaur.SessionConfig)
+priv fn exercise_security(url: str, level: str, dir: str, best: balaur.SessionConfig, everything: bool)
     needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Broken } {
     let refused = failure(url, user(PASSWORD), best)
     if refused != .Some(.NotTrusted(.Untrusted)) { fail broken("unknown server", "$refused") }
@@ -125,10 +128,12 @@ priv fn exercise_security(url: str, level: str, dir: str, best: balaur.SessionCo
         }
     }
 
-    let s = balaur.Session.open(url, user(PASSWORD), best) catch { e => fail broken("types", "$e") }
-    let result = try exercise_types(mut s)
-    let _ = s.close()
-    result?
+    if everything {
+        let s = balaur.Session.open(url, user(PASSWORD), best) catch { e => fail broken("types", "$e") }
+        let result = try exercise_types(mut s)
+        let _ = s.close()
+        result?
+    }
 
     match failure(url, user("wrong"), best) {
         .Some(.Fault(h)) => say("wrong password: ok, ${h.service_result}")
@@ -141,6 +146,7 @@ priv fn exercise_security(url: str, level: str, dir: str, best: balaur.SessionCo
     // The password, encrypted for a certificate that is trusted, on a channel without security.
     say("a password without a secured channel: ${outcome(failure(url, user(PASSWORD), balaur.SessionConfig {}))}")
 
+    if !everything { return }
     // The writer only looks at its connection once a second, too seldom for tokens of 2 s.
     let calmer = best.clone()
     calmer.channel.lifetime_ms = 10_000

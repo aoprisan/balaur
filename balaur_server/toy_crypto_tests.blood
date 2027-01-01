@@ -1,0 +1,96 @@
+/// Cryptography for tests that protects nothing, but keeps the sizes and the rules of the real thing. Like the one in balaur's own tests,
+/// which other packages can't use.
+namespace balaur_server
+
+/// A "certificate" of a key with 256 bytes. It has the form of DER, but not the contents.
+priv fn toy_certificate(name: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x30, name.len().to_u8()]
+    out.append_copy(std.bytes.of_str(name))
+    // `leaf_of` wants four bytes at least.
+    out
+}
+
+priv const TOY_KEY: u64 = 256
+priv const TOY_ROOM: u64 = TOY_KEY - 66
+
+priv fn toy_digest(parts: [Vec<u8>]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for p in parts { all.append_copy(p.clone()) }
+    std.crypto.sha256(all).to_vec()
+}
+
+priv fn toy_signature(policy: balaur.SecurityPolicy, certificate: [u8], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let part = toy_digest([std.crypto.sha256(data).to_vec(), certificate.to_vec(), std.bytes.of_str(policy.uri())])
+    while out.len() < TOY_KEY {
+        out.append_copy(part.clone())
+        part = toy_digest([part])
+    }
+    out
+}
+
+priv fn toy_cbc(key: [u8], iv: [u8], data: [u8], encrypt: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..data.len() {
+        let before = if i < 16 { iv[i] } else if encrypt { out[i - 16] } else { data[i - 16] }
+        out.push(data[i] ^ key[i % 16] ^ before)
+    }
+    out
+}
+
+priv layer ToyCrypto(move own: Vec<u8>, move user: Vec<u8>): balaur.UaCrypto needs { std.sys.Random } {
+    fn check_policy(_policy: balaur.SecurityPolicy) fails { balaur.CryptoError } {}
+    fn random(n: u64) -> Vec<u8> fails { balaur.CryptoError } { std.sys.Random.bytes(n) catch { _ => fail .Failed } }
+    fn certificate() -> Vec<u8> fails { balaur.CryptoError } { own.clone() }
+    fn key_bytes(_certificate: [u8]) -> u64 fails { balaur.CryptoError } { TOY_KEY }
+    fn asymmetric_sign(policy: balaur.SecurityPolicy, data: [u8]) -> Vec<u8> fails { balaur.CryptoError } { toy_signature(policy, own, data) }
+    fn asymmetric_verify(policy: balaur.SecurityPolicy, certificate: [u8], data: [u8], signature: [u8]) fails { balaur.CryptoError } {
+        if signature.to_vec() != toy_signature(policy, certificate, data) { fail .Failed }
+    }
+    fn user_certificate() -> Vec<u8> fails { balaur.CryptoError } { user.clone() }
+    fn user_sign(policy: balaur.SecurityPolicy, data: [u8]) -> Vec<u8> fails { balaur.CryptoError } { toy_signature(policy, user, data) }
+    /// Each block is a checksum, the length and the data in clear.
+    fn asymmetric_encrypt(_policy: balaur.SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        let room = if _policy == .Aes256Sha256RsaPss { TOY_ROOM } else { TOY_KEY - 42 }
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        while at < plain.len() {
+            let n = std.num.min<u64>(room, plain.len() - at)
+            let block = toy_digest([certificate.to_vec(), plain[at..at + n].to_vec()])[0..16].to_vec()
+            block.push(n.to_u8())
+            block.append_copy(plain[at..at + n].to_vec())
+            while block.len() < TOY_KEY { block.push(0) }
+            out.append_move(move block)
+            at += n
+        }
+        out
+    }
+    fn asymmetric_decrypt(_policy: balaur.SecurityPolicy, cipher: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        if cipher.len() % TOY_KEY != 0 { fail .Failed }
+        let out: Vec<u8> = []
+        for i in 0..cipher.len() / TOY_KEY {
+            let block = cipher[i * TOY_KEY..(i + 1) * TOY_KEY]
+            let n = block[16].to_u64()
+            if 17 + n > TOY_KEY || block[0..16].to_vec() != toy_digest([own.clone(), block[17..17 + n].to_vec()])[0..16].to_vec() { fail .Failed }
+            out.append_copy(block[17..17 + n].to_vec())
+        }
+        out
+    }
+    fn symmetric_encrypt(_policy: balaur.SecurityPolicy, key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> fails { balaur.CryptoError } { toy_cbc(key, iv, plain, true) }
+    fn symmetric_decrypt(_policy: balaur.SecurityPolicy, key: [u8], iv: [u8], cipher: [u8]) -> Vec<u8> fails { balaur.CryptoError } { toy_cbc(key, iv, cipher, false) }
+}
+
+/// Trusts one certificate, if it comes with the right name or none yet, in the right role.
+priv layer ToyTrust(move name: str, role: balaur.Role): balaur.Trust {
+    fn check(q: balaur.CertificateQuestion) fails { balaur.TrustError } {
+        if q.certificate != toy_certificate(name) { fail .Untrusted }
+        if q.role != role { fail .WrongUsage }
+        if q.application_uri is .Some(uri) && uri != "urn:$name" && uri != T_URI { fail .WrongApplicationUri }
+    }
+}
+
+/// Knows miha with the password "balaur" and a certificate.
+priv layer ToyUsers(): Users {
+    fn password(name: str, password: balaur.Password) -> bool { name == "miha" && password.matches(std.bytes.of_str("balaur")) }
+    fn certificate(certificate: [u8]) -> bool { certificate.to_vec() == toy_certificate("user") }
+}

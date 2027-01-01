@@ -8,7 +8,8 @@ priv const MAX_REJECTED: u64 = 100
 priv const MAX_LISTS: u64 = 100
 priv const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024
 
-/// Trusts what is in `<dir>/trusted`: certificates of servers, or of CAs. `<dir>/issuers` has CAs that
+/// Trusts what is in `<dir>/trusted`: certificates of servers, or of CAs. On a server they are those of its clients; for users it needs
+/// another folder, as a client's certificate must not work as a login. `<dir>/issuers` has CAs that
 /// complete a chain but aren't trusted themselves. Files are DER or PEM, with one certificate each;
 /// others are ignored.
 ///

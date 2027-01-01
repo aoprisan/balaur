@@ -107,7 +107,7 @@ and open62541 took its session along to a new channel.
 - Namespace 0 is written by codegen as one text, `balaur_server/ns0.blood`, and read when the address space is made.
 - Continuation points: 10 per session. Those of earlier requests make room for new ones; within one request the surplus nodes get
   `Bad_NoContinuationPoints`, which Part 4, 7.9 provides for.
-- A moved session needs the same user and the same security as before. Only the anonymous user exists so far.
+- A moved session needs the same user and the same security as before.
 - Diagnostics are off: their values are `Bad_NodeIdUnknown`, as Part 5, 6.3.3 allows. `ServerProfileArray` is empty, because nobody has tested the server against a profile.
 - **Not there:** the attribute `DataTypeDefinition`. So clients that don't know a structure from the standard can't decode it, balaur's own `browse`
   among them: it shows `ServerStatus` as bytes, and only its parts with their values. Views, and adding nodes as a client, aren't there either.
@@ -115,12 +115,30 @@ and open62541 took its session along to a new channel.
 
 ### S3: security
 
-- [ ] The three RSA policies, Sign and SignAndEncrypt
-- [ ] The client's certificate: a question of its own for `Trust`, the trust list, rejected certificates, revocation
-- [ ] The server's proof in CreateSession, the client's in ActivateSession; activating a session on another channel
-- [ ] Logins with password and certificate, through a service that the program provides; wrong logins are slowed down
-- [ ] The decryption of passwords gives no hint why it failed
-- [ ] Interop with all three clients, and with balaur's own
+- [x] The three RSA policies, Sign and SignAndEncrypt
+- [x] The client's certificate: a question of its own for `Trust`, the trust list, rejected certificates, revocation
+- [x] The server's proof in CreateSession, the client's in ActivateSession; activating a session on another channel
+- [x] Logins with password and certificate, through a service that the program provides; wrong logins are slowed down
+- [x] The decryption of passwords gives no hint why it failed
+- [x] Interop with all three clients, and with balaur's own
+
+Done: `interop/serve.sh` starts a second server with security. balaur's client, asyncua 3.0.1, open62541 1.5.11 and Milo 1.1.8 each opened sessions with all three
+policies in both modes, anonymously, with a password and with a user's certificate, and were refused with a wrong password, an unknown user and an unknown
+client certificate. A client with a certificate from a CA was refused without a revocation list, let in with a clean one, and refused once the list named it.
+
+- A program provides `UaCrypto`, `Trust` for the clients, and `Users` for the logins, and names in `ServerConfig` what it offers. `Server.new` refuses a
+  configuration without any login. See `examples/guarded.blood`.
+- The list for users has to be another one than that for clients, or every client's certificate would be a login.
+- `CertificateQuestion.role` says whose certificate it is. The same list asks servers for the host and the URI, clients for the URI, and users for neither.
+- On a channel without security a password is still encrypted, for the server's key. Who can change what is sent there can still take over the session afterwards.
+- **Wrong logins:** the refusal comes after `login_delay_ms`, one second, whatever was wrong. While it waits, other logins on that connection aren't looked at, and
+  get the same refusal. After five in a row a client certificate has to wait for `lockout_ms`. Who comes without a certificate can only be slowed down per
+  connection, so `HostConfig`'s limit for connections is what limits guessing there. Short passwords aren't safe on a server that lets in unsecured channels.
+- A broken or wrongly encrypted password is always `Bad_IdentityTokenInvalid`, with the same delay.
+- An anonymous session can't move to another channel with mode Sign, because everybody on the way could have read its token (Part 4, 5.7.3.1).
+- Asking for anything else before ActivateSession ends the session, as the same section says.
+- `Users.password` runs in the server's only thread: a slow password hash holds everybody up.
+- **Found on the way:** certificates that `balaur_certs.self_signed` wrote were only meant for clients. `Application.server` makes one for a server.
 
 ### S4: subscriptions
 

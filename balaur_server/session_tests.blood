@@ -21,7 +21,7 @@ priv fn t_write(mut c: balaur.Session, node: balaur.NodeId, value: balaur.Varian
 }
 
 test "a session opens, reads, writes and closes" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         provide { ServerLink(t_server(t_config())?) } {
             let c = t_open()?
             defer c.close()
@@ -37,7 +37,7 @@ test "a session opens, reads, writes and closes" {
 }
 
 test "writes of the wrong kind are refused, each with its reason" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         provide { ServerLink(t_server(t_config())?) } {
             let c = t_open()?
             defer c.close()
@@ -64,7 +64,7 @@ test "writes of the wrong kind are refused, each with its reason" {
 }
 
 test "every attribute that a node has can be read, and no other" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         provide { ServerLink(t_server(t_config())?) } {
             let c = t_open()?
             defer c.close()
@@ -94,7 +94,7 @@ test "every attribute that a node has can be read, and no other" {
 }
 
 test "the Server object has a value or a reason everywhere" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         let s = t_server(t_config())?
         let call = Call { now: balaur.Now { ns: 0 }, line: 0, header: balaur.ua.RequestHeader {} }
         let who = Caller { session: balaur.NodeId {}, user: .Anonymous }
@@ -115,7 +115,7 @@ test "the Server object has a value or a reason everywhere" {
 }
 
 test "browsing finds everything, a few at a time" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         let config = t_config()
         config.max_references = 7
         config.max_continuation_points = 1
@@ -142,7 +142,7 @@ test "browsing finds everything, a few at a time" {
 priv fn t_path(text: str) -> balaur.ua.BrowsePath fails { std.Malformed } { balaur.parse_path(ns0(balaur.ids.OBJECTS_FOLDER), text)? }
 
 test "paths lead to nodes" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         provide { ServerLink(t_server(t_config())?) } {
             let c = t_open()?
             defer c.close()
@@ -156,7 +156,7 @@ test "paths lead to nodes" {
 }
 
 test "a silent session ends, and its token is worth nothing any more" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         let config = t_config()
         config.max_session_timeout_ms = 20_000
         provide { ServerLink(t_server(config)?) } {
@@ -175,7 +175,7 @@ test "a silent session ends, and its token is worth nothing any more" {
 
 /// Gives each request to the server directly, without a channel's encoding, and returns the answer's status.
 priv fn t_ask<T: balaur.Codec + balaur.Structure>(mut s: Server, line: u64, x: T) -> Vec<u8>
-    needs { Nodes, std.sys.Random } fails { balaur.EncodeError } {
+    needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } fails { balaur.EncodeError } {
     handle(mut s, balaur.Now { ns: 0 }, line, balaur.encode_message(x, balaur.Limits {})?)
 }
 
@@ -190,7 +190,7 @@ priv fn t_status(bytes: Vec<u8>) -> balaur.StatusCode fails { balaur.DecodeError
 priv fn t_header(token: balaur.NodeId) -> balaur.ua.RequestHeader { balaur.ua.RequestHeader { authentication_token: token.clone() } }
 
 /// A new session on this line that isn't activated.
-priv fn t_create(mut s: Server, line: u64) -> balaur.NodeId needs { Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+priv fn t_create(mut s: Server, line: u64) -> balaur.NodeId needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
     let got = t_ask(mut s, line, balaur.ua.CreateSessionRequest {})?
     balaur.decode_message<balaur.ua.CreateSessionResponse>(got, balaur.Limits {})?.authentication_token
 }
@@ -200,7 +200,7 @@ priv fn t_state(token: balaur.NodeId) -> balaur.ua.ReadRequest {
 }
 
 test "sessions belong to a channel, and have to be activated" {
-    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         let s = t_server(t_config())?
         let out: Vec<Output> = []
         s.connect(balaur.Now { ns: 0 }, mut out)
@@ -210,7 +210,9 @@ test "sessions belong to a channel, and have to be activated" {
         let a = t_create(mut s, 0)?
         let b = t_create(mut s, 0)?
         assert a != b
-        assert t_status(t_ask(mut s, 0, t_state(a))?)? == balaur.status.BAD_SESSION_NOT_ACTIVATED
+        // Who asks before logging in loses the session.
+        assert t_status(t_ask(mut s, 0, t_state(b))?)? == balaur.status.BAD_SESSION_NOT_ACTIVATED
+        assert t_status(t_ask(mut s, 0, t_state(b))?)? == balaur.status.BAD_SESSION_ID_INVALID
         assert t_status(t_ask(mut s, 1, t_state(a))?)? == balaur.status.BAD_SECURE_CHANNEL_ID_INVALID
         // It can't be taken along before somebody has logged in.
         let activate = balaur.ua.ActivateSessionRequest { request_header: t_header(a) }
@@ -221,12 +223,12 @@ test "sessions belong to a channel, and have to be activated" {
         assert t_status(t_ask(mut s, 1, t_state(a))?)?.is_good()
         assert t_status(t_ask(mut s, 1, balaur.ua.CloseSessionRequest { request_header: t_header(a) })?)?.is_good()
         assert t_status(t_ask(mut s, 1, t_state(a))?)? == balaur.status.BAD_SESSION_ID_INVALID
-        assert s.sessions() == 1
+        assert s.sessions() == 0
     }
 }
 
 test "sessions nobody uses make room, others don't" {
-    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         let config = t_config()
         config.max_sessions = 2
         let s = t_server(config)?
@@ -244,7 +246,7 @@ test "sessions nobody uses make room, others don't" {
 }
 
 test "requests that ask for too much, for nothing or for nonsense" {
-    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         let config = t_config()
         config.max_nodes = 3
         config.max_continuation_points = 2

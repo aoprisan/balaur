@@ -55,12 +55,6 @@ priv fn level(x: balaur.ChannelSecurity) -> u8 {
     if x.mode == .Sign { 10 + policy } else { 20 + policy }
 }
 
-priv fn logins(s: Server, _x: balaur.ChannelSecurity) -> Vec<balaur.ua.UserTokenPolicy> {
-    let out: Vec<balaur.ua.UserTokenPolicy> = []
-    if s.config.anonymous { out.push(balaur.ua.UserTokenPolicy { policy_id: .Some(ANONYMOUS), token_type: .Anonymous }) }
-    out
-}
-
 /// Whether a list that a client gave to filter with lets this through. An empty one lets everything through.
 priv fn wanted(list: Option<Vec<Option<str>>>, text: str) -> bool {
     let .Some(some) = list else { return true }

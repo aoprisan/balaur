@@ -77,6 +77,29 @@ test "host and application URI have to match" {
     }
 }
 
+test "a client and a user are asked for less, and for the right purpose" {
+    let q = c_ask(c_der(C_SELF))
+    q.role = .Client
+    // Whatever that means for a client.
+    q.host = ""
+    let own = [c_cert(C_SELF)?]
+    for (uri, expected) in [(Option<str>.None, Option<balaur.TrustError>.None), (.Some("urn:sample:server"), .None), (.Some("urn:x"), .Some(.WrongApplicationUri))] {
+        q.application_uri = uri.clone()
+        assert (try check(q, own, [], [])) == (if expected is .Some(e) { .Err(e) } else { .Ok(()) })
+    }
+    q.application_uri = .None
+    for (sample, role, expected) in [
+        (C_CLIENT_ONLY, balaur.Role.Client, Option<balaur.TrustError>.None), (C_CLIENT_ONLY, .Server, .Some(.WrongUsage)),
+        (C_NO_URI, .Client, .Some(.WrongApplicationUri)), (C_NO_URI, .User, .None), (C_ONLY_SIGNS, .Client, .Some(.WrongUsage)),
+        (C_ONLY_SIGNS, .User, .None), (C_NEVER_SIGNS, .User, .Some(.WrongUsage)), (C_EXPIRED, .User, .Some(.Expired)),
+    ] {
+        let x = c_ask(c_der(sample))
+        x.role = role
+        if role != .Server { x.application_uri = .None }
+        assert (try check(x, [c_cert(sample)?], [], [], Strictness {})) == (if expected is .Some(e) { .Err(e) } else { .Ok(()) })
+    }
+}
+
 test "chains are followed up to the root" {
     let loose = Strictness { revocation: false }
     // Trust can be anywhere in the chain.
@@ -341,6 +364,17 @@ test "keys are packed and unpacked" {
     assert pkcs8_content(c_der(C_PRIVATE_PKCS1)) is .None && pkcs8_content([]) is .None
     let c = c_cert(C_SELF)?
     assert rsa_public_der(c.modulus, c.exponent) == c_der(C_SELF_KEY)
+}
+
+test "only a server's certificate says that it may be used as one" {
+    let app = Application { name: "n", organization: "o", uri: "urn:a:b" }
+    for server in [false, true] {
+        app.server = server
+        let info = tbs(app, c_der(C_SELF_KEY), [9; 16], 0, 100)?
+        for (kind, there) in [(1u8, server), (2, true)] {
+            assert (std.bytes.find(info, 0, info.len(), joined([OID_PURPOSE.to_vec(), [kind]])) < info.len()) == there
+        }
+    }
 }
 
 test "a certificate can't be written with nonsense in it" {

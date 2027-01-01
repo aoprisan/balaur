@@ -45,7 +45,7 @@ priv fn peek(body: [u8], limits: balaur.Limits) -> (balaur.NodeId, balaur.ua.Req
 }
 
 /// Every request gets an answer, if only a fault.
-priv fn handle(mut s: Server, now: balaur.Now, line: u64, move body: Vec<u8>) -> Vec<u8> needs { Nodes, std.sys.Random } {
+priv fn handle(mut s: Server, now: balaur.Now, line: u64, move body: Vec<u8>) -> Vec<u8> needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } {
     s.requests += 1
     let call = Call { now, line, header: balaur.ua.RequestHeader {} }
     let (kind, header) = peek(body, limits_of(s)) catch {
@@ -59,7 +59,7 @@ priv fn handle(mut s: Server, now: balaur.Now, line: u64, move body: Vec<u8>) ->
     bytes
 }
 
-priv fn serve(mut s: Server, call: Call, kind: u32, move body: Vec<u8>) -> Vec<u8> needs { Nodes, std.sys.Random } fails { balaur.StatusCode } {
+priv fn serve(mut s: Server, call: Call, kind: u32, move body: Vec<u8>) -> Vec<u8> needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } fails { balaur.StatusCode } {
     if kind == id_of<balaur.ua.ReadRequest>() { return read(mut s, call, asked(s, move body)?)? }
     if kind == id_of<balaur.ua.WriteRequest>() { return write(mut s, call, asked(s, move body)?)? }
     if kind == id_of<balaur.ua.BrowseRequest>() { return browse(mut s, call, asked(s, move body)?)? }

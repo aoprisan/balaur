@@ -1,0 +1,25 @@
+/// The key and certificate of a program, in files. For the examples that use security.
+namespace examples.own
+
+/// A message ready to print.
+pub struct NoIdentity { pub why: str }
+
+/// Loads `own.key` and `own.pem` from this folder, or makes them for this application.
+pub fn identity(dir: str, app: balaur_certs.Application) -> balaur_awslc.Identity needs { balaur_awslc.Sys, std.sys.Clock, std.sys.Fs } fails { NoIdentity } {
+    let have = std.sys.Fs.exists("$dir/own.key") catch { e => fail NoIdentity { why: "$dir/own.key: ${e.kind.message()}" } }
+    if have {
+        let text = std.sys.Fs.read("$dir/own.key") catch { e => fail NoIdentity { why: "$dir/own.key: ${e.kind.message()}" } }
+        let certificate = std.sys.Fs.read("$dir/own.pem") catch { e => fail NoIdentity { why: "$dir/own.pem: ${e.kind.message()}" } }
+        let key = balaur_awslc.PrivateKey.parse(text) catch { _ => fail NoIdentity { why: "$dir/own.key isn't an RSA key" } }
+        return balaur_awslc.Identity.new(certificate, key) catch { e => fail NoIdentity { why: "$dir/own.pem: $e" } }
+    }
+    let key = balaur_awslc.PrivateKey.generate(3072) catch { _ => fail NoIdentity { why: "can't make a key" } }
+    let text = key.to_pem()
+    let own = balaur_awslc.Identity.self_signed(app, key, 365) catch { e => fail NoIdentity { why: "can't make a certificate: $e" } }
+    let pem = balaur_certs.to_pem("CERTIFICATE", own.certificate())
+    // `Fs.write` makes files that only their owner can read.
+    for (name, content) in [("own.pem", pem), ("own.key", text)] {
+        std.sys.Fs.write("$dir/$name", std.bytes.of_str(content)) catch { e => fail NoIdentity { why: "$dir/$name: ${e.kind.message()}" } }
+    }
+    own
+}
