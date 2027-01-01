@@ -175,17 +175,13 @@ priv fn points_in_late(body: [u8], limits: Limits) -> Vec<Vec<u8>> {
     []
 }
 
-/// Frees continuation points. It doesn't wait for the answer, which says nothing useful.
+/// Frees continuation points. It doesn't wait for the answer, which says nothing useful. All come from one answer, so an
+/// honest server has no more of them than fit into one request. Others would only make this client send requests.
 priv fn release(mut s: Session, points: [Vec<u8>]) needs { Link, UaCrypto, std.sys.Clock } {
-    let size = batch_size(s, s.limits.browse)
-    let at: u64 = 0
-    while at < points.len() {
-        let end = std.num.min<u64>(points.len(), at + size)
-        let some: Vec<Option<Vec<u8>>> = []
-        for p in points[at..end] { some.push(.Some(p.clone())) }
-        send_loose(mut s, balaur.ua.BrowseNextRequest { release_continuation_points: true, continuation_points: .Some(some) })
-        at = end
-    }
+    if points.len() == 0 { return }
+    let some: Vec<Option<Vec<u8>>> = []
+    for p in points[0..std.num.min<u64>(points.len(), batch_size(s, s.limits.browse))] { some.push(.Some(p.clone())) }
+    send_loose(mut s, balaur.ua.BrowseNextRequest { release_continuation_points: true, continuation_points: .Some(some) })
 }
 
 /// `BrowsePathTarget.remaining_path_index` of a target that was reached. Any other value means that

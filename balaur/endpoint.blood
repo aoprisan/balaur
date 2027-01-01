@@ -26,7 +26,11 @@ pub fn EndpointUrl.parse(text: str) -> EndpointUrl fails { BadUrl } {
         if b <= 0x20 || b == 0x7f { fail BadUrl {} }
     }
     // The scheme's case doesn't matter.
-    if std.text.lower(text[0..prefix.len()]) != prefix { fail BadUrl {} }
+    let wanted = std.bytes.of_str(prefix)
+    for i in 0..wanted.len() {
+        let b = bytes[i]
+        if b != wanted[i] && !(b >= 0x41 && b <= 0x5a && b + 0x20 == wanted[i]) { fail BadUrl {} }
+    }
     let end = prefix.len()
     while end < bytes.len() && bytes[end] != 0x2f && bytes[end] != 0x3f && bytes[end] != 0x23 { end += 1 }
     let place = text[prefix.len()..end]

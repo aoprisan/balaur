@@ -244,7 +244,7 @@ priv fn unopened(url: str, config: SessionConfig, discovered: Vec<balaur.ua.Endp
         discovered: discovered.clone(),
         certificate: [],
         nonce: [],
-        feed: Feed {},
+        feed: Feed { limits: config.channel.limits },
     }
 }
 
@@ -528,6 +528,8 @@ priv fn never_null(x: Option<str>) -> Option<str> { if x is .None { .Some("") } 
 
 /// Whether both lists have the same endpoints, in any order.
 priv fn same_offers(a: [balaur.ua.EndpointDescription], b: [balaur.ua.EndpointDescription]) -> bool {
+    // Comparing takes the square of this.
+    if b.len() > 1000 { return false }
     let left = offers_of(b)
     for x in offers_of(a) {
         let i = left.find_index({ y => y == x }) ?? { return false }

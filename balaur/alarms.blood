@@ -140,6 +140,8 @@ pub struct AlarmBook {
     /// For each item that is being refreshed, the number of the refresh.
     priv running: Map<u32, u64> = Map.new()
     priv refreshes: u64 = 0
+    /// Conditions that have ended during a refresh that isn't over.
+    priv ended: Vec<(NodeId, NodeId)> = []
     priv stale: bool = true
     priv most: u64 = 10_000
 }
@@ -155,6 +157,8 @@ priv struct Kept {
     priv seen: u64
 }
 
+priv const MAX_RUNNING: u64 = 100
+
 /// True if the book may not say everything that is wrong: call `Session.refresh_conditions`.
 pub fn AlarmBook.is_incomplete(b: AlarmBook) -> bool { b.stale }
 
@@ -162,9 +166,8 @@ pub fn AlarmBook.is_incomplete(b: AlarmBook) -> bool { b.stale }
 pub fn AlarmBook.mark_incomplete(mut b: AlarmBook) {
     b.stale = true
     b.running = Map.new()
-    let gone: Vec<(NodeId, NodeId)> = []
-    for (k, x) in b.entries.entries() { if !x.alarm.retain { gone.push(k.clone()) } }
-    for k in gone { b.entries.remove(k) ?? { continue } }
+    for k in b.ended { if b.entries.get_view(k) is .Some(x) && !x.alarm.retain { b.entries.remove(k) ?? { continue } } }
+    b.ended = []
 }
 
 /// The worst first, and the newest first among equals.
@@ -179,14 +182,16 @@ pub fn AlarmBook.alarms(b: AlarmBook) -> Vec<Alarm> {
 pub fn AlarmBook.take(mut b: AlarmBook, e: ServerEvent) -> AlarmEvent {
     let what = read_alarm(e)
     match what {
-        .RefreshStarts => { b.refreshes += 1; b.running.insert(e.handle, b.refreshes) }
+        // Only a hostile server has that many at once.
+        .RefreshStarts => if b.running.len() >= MAX_RUNNING { b.mark_incomplete() } else { b.refreshes += 1; b.running.insert(e.handle, b.refreshes) }
         .RefreshEnds => {
             let number = b.running.get(e.handle) ?? { return what }
             b.running.remove(e.handle) ?? { return what }
             // What the refresh didn't show has ended while nobody was told.
             let gone: Vec<(NodeId, NodeId)> = []
-            for (k, x) in b.entries.entries() { if x.handle == e.handle && (x.seen < number || !x.alarm.retain) { gone.push(k.clone()) } }
+            b.entries.for_each { k, x => if x.handle == e.handle && (x.seen < number || !x.alarm.retain) { gone.push(k.clone()) } }
             for k in gone { b.entries.remove(k) ?? { continue } }
+            if b.running.is_empty() { b.ended = [] }
             if b.running.is_empty() && b.entries.len() < b.most { b.stale = false }
         }
         .RefreshNeeded => b.mark_incomplete()
@@ -209,5 +214,6 @@ priv fn AlarmBook.file(mut b: AlarmBook, handle: u32, a: Alarm) {
     // One that ends during a refresh is remembered until that is over, for the same reason.
     if !a.retain && !refreshing { b.entries.remove(key) ?? { return }; return }
     if b.entries.len() >= b.most && !b.entries.contains(key) { b.stale = true; return }
+    if !a.retain { b.ended.push(key.clone()) }
     b.entries.insert(key, Kept { alarm: a.clone(), handle, seen })
 }

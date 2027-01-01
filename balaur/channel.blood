@@ -458,7 +458,11 @@ priv fn encode_request<T: Codec + Structure>(x: T, limits: Limits) -> Vec<u8> fa
 
 priv fn send_request(mut c: Channel, now: Now, tag: u64, body: [u8], timeout_ns: u64, mut out: Vec<Action>)
     needs { UaCrypto } fails { ChannelError } {
-    if c.pending.len() >= c.config.max_in_flight { fail .TooManyRequests }
+    if c.pending.len() >= c.config.max_in_flight {
+        // The oldest answer that nobody waits for any more makes room. If it does come, it ends the channel.
+        let i = c.pending.find_index({ p => p.late }) ?? { fail .TooManyRequests }
+        c.pending.remove(i) ?? { fail .TooManyRequests }
+    }
     let request_id = new_request_id(mut c)
     send_chunks(mut c, .Message, request_id, body, mut out)?
     let deadline = std.u64.saturating_add(now.ns, timeout_ns)

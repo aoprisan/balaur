@@ -116,10 +116,11 @@ test "a filter keeps its meaning if the server numbers its namespaces anew, and 
 test "a list of events that can't be read is passed on, not lost" {
     let good = ExtensionObject.from(balaur.ua.EventNotificationList { events: .Some([balaur.ua.EventFieldList { client_handle: 5 }]) }, Limits {})?
     let key = Subscription { key: 1 }
-    assert read_events(key, balaur.ua.NotificationMessage {}, false, good) is .Some(.Events(_))
+    let budget = Limits {}
+    assert read_events(key, balaur.ua.NotificationMessage {}, false, good, mut budget) is .Some(.Events(_))
     let ExtensionObject { type_id, body } = good
     let .Binary(raw) = body else { assert false; return }
     for n in 0..raw.len() {
-        assert read_events(key, balaur.ua.NotificationMessage {}, false, ExtensionObject { type_id: type_id.clone(), body: .Binary(raw[0..n].to_vec()) }) is .None
+        assert read_events(key, balaur.ua.NotificationMessage {}, false, ExtensionObject { type_id: type_id.clone(), body: .Binary(raw[0..n].to_vec()) }, mut budget) is .None
     }
 }

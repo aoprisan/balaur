@@ -125,9 +125,8 @@ priv fn tests_nothing(t: EventTest, level: u64) -> bool fails { EncodeError } {
 priv fn literal(value: Variant) -> ExtensionObject fails { EncodeError } { ExtensionObject.from(balaur.ua.LiteralOperand { value: value.clone() }, Limits {})? }
 priv fn element(at: u64) -> ExtensionObject fails { EncodeError } { ExtensionObject.from(balaur.ua.ElementOperand { index: at.to_u32() }, Limits {})? }
 
-priv fn read_events(key: Subscription, m: balaur.ua.NotificationMessage, late: bool, data: ExtensionObject) -> Option<Notice> {
-    if !data.holds<balaur.ua.EventNotificationList>() { return .None }
-    let n = data.decode_as<balaur.ua.EventNotificationList>(Limits {}) ?? { return .None }
+priv fn read_events(key: Subscription, m: balaur.ua.NotificationMessage, late: bool, data: ExtensionObject, mut budget: Limits) -> Option<Notice> {
+    let n = read_part<balaur.ua.EventNotificationList>(data, mut budget) ?? { return .None }
     let events: Vec<ServerEvent> = []
     let full = Variant.NodeId(NodeId.numeric(0, balaur.ids.EVENT_QUEUE_OVERFLOW_EVENT_TYPE))
     for x in n.events ?? [] {

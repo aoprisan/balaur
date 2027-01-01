@@ -34,7 +34,22 @@ priv enum ToyRenewal {
     Ignore
 }
 
+/// What a hostile server does all the time, or one that has a limit in its way.
+priv enum Hostility {
+    AbortPublish
+    AbortRepublish
+    /// Every answer to Republish is this long.
+    LongRepublish(u64)
+    /// Doesn't answer one in so many Publish requests.
+    Swallow(u64)
+    /// Answers each Browse with so many results that have a continuation point.
+    Flood(u64)
+    /// The first Publish gets a message with these parts.
+    Parts(Vec<balaur.ExtensionObject>)
+}
+
 priv struct ToyConfig {
+    priv hostility: Option<Hostility> = .None
     priv limits: OperationLimits = OperationLimits {}
     /// Continuation points it really has, whatever it announces.
     priv points: u64 = 1000
@@ -407,6 +422,8 @@ priv fn toy_request(mut t: Toy, now: u64, id: u32, body: Vec<u8>) {
         .Some(.Late(ms)) => due = now + ms * T_MS
         _ => ()
     }
+    let hostility = t.config.hostility.clone()
+    if hostility is .Some(h) && toy_hostile(mut t, now, id, body, h) { return }
     if !(mischief is .Some(.Fault(_))) && !(mischief is .Some(.WrongType)) {
         if t_decoded<balaur.ua.PublishRequest>(body) is .Some(q) { toy_publish(mut t, now, id, q); return }
     }
@@ -420,6 +437,35 @@ priv fn toy_request(mut t: Toy, now: u64, id: u32, body: Vec<u8>) {
         _ => toy_answer(mut t, now, body, mischief)
     }
     t.due.push((due, id, answer))
+}
+
+/// True if that was the answer.
+priv fn toy_hostile(mut t: Toy, now: u64, id: u32, body: Vec<u8>, h: Hostility) -> bool {
+    let publish = t_decoded<balaur.ua.PublishRequest>(body) is .Some(_)
+    let republish = t_decoded<balaur.ua.RepublishRequest>(body) is .Some(_)
+    match h {
+        .AbortPublish | .AbortRepublish => {
+            if !(if h is .AbortPublish { publish } else { republish }) { return false }
+            toy_chunk(mut t, id, ABORT, error_body(balaur.status.BAD_RESPONSE_TOO_LARGE.code, "too much"))
+        }
+        .LongRepublish(n) => {
+            if !republish { return false }
+            toy_frames(mut t, id, Vec.filled(n, 0u8))
+        }
+        .Swallow(n) => return publish && t.requests.len() % n == 0
+        .Flood(n) => {
+            if t_decoded<balaur.ua.BrowseRequest>(body) is .None { return false }
+            let results = Vec.filled(n, balaur.ua.BrowseResult { continuation_point: .Some([1u8]) })
+            t.due.push((now, id, t_encoded(balaur.ua.BrowseResponse { results: .Some(results) })))
+        }
+        .Parts(parts) => {
+            if !publish { return false }
+            let m = balaur.ua.NotificationMessage { sequence_number: 1, notification_data: .Some(parts.clone()) }
+            t.config.hostility = .None
+            t.due.push((now, id, t_encoded(balaur.ua.PublishResponse { subscription_id: 1, notification_message: m })))
+        }
+    }
+    true
 }
 
 priv fn t_encoded<T: Codec + Structure>(x: T) -> Vec<u8> { encode_message(x, Limits {}) ?? [] }

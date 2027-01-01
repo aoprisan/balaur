@@ -75,6 +75,17 @@ test "a book has a limit, and says when it was reached" {
     assert b.alarms().len() == 3 && b.is_incomplete()
 }
 
+test "a hostile server can't make the book large or slow" {
+    let b = AlarmBook.new()
+    for n in 0..3000u32 { b.take(a_event(a_state(n, 1, 10, 100, true))?) }
+    let start = a_kind(balaur.ids.REFRESH_START_EVENT_TYPE)?
+    let needed = a_kind(balaur.ids.REFRESH_REQUIRED_EVENT_TYPE)?
+    for n in 0..100_000u32 { b.take(ServerEvent { handle: n, fields: start.fields.clone(), overflow: false }) }
+    assert b.running.len() <= MAX_RUNNING && b.is_incomplete()
+    for _ in 0..100_000 { b.take(needed) }
+    assert b.alarms().len() == 3000
+}
+
 test "refreshing and acknowledging call the methods that every server has" {
     let events: Vec<Vec<(str, Variant)>> = [a_state(4, 9, 77, 800, true)]
     provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { events }) } {

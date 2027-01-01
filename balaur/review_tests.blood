@@ -1,0 +1,143 @@
+/// What the review before 0.4.0 found in the code for subscriptions and browsing (docs/audit.md).
+namespace balaur
+
+/// Listens up to `turns` times: values, lost messages, errors, and the requests that it took.
+priv fn r_listen(settings: SessionConfig, turns: u64) -> (u64, u64, Vec<ClientError>, u64)
+    needs { Link, UaCrypto, Trust, std.sys.Clock, ToyLog } fails { ClientError } {
+    let s = Session.open(T_URL, .Anonymous, settings)?
+    let (values, lost): (u64, u64) = (0, 0)
+    let errors: Vec<ClientError> = []
+    let begun = try start(mut s, FAST, 1)
+    for _ in 0..turns {
+        match (try s.next_notice(100)) {
+            .Ok(.Some(.Data(d))) => values += d.values.len()
+            .Ok(.Some(.Lost { count, .. })) => lost += count.to_u64()
+            .Ok(_) => ()
+            .Err(e) => errors.push(e.clone())
+        }
+    }
+    let _ = s.close()
+    begun?
+    (values, lost, errors, ToyLog.requests().len())
+}
+
+test "a message that the server can't send again is lost, and the next ones come" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, hostility: .Some(.AbortRepublish), fates: [.Send, .Drop] }) } {
+        let (values, lost, errors, _) = r_listen(SessionConfig {}, 50)?
+        assert values > 20 && lost == 1 && errors == []
+    }
+}
+
+test "a message over the limit ends the connection once, and then counts as lost" {
+    let config = ToyConfig { change_ms: 40, hostility: .Some(.LongRepublish(20_000)), fates: [.Send, .Drop] }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyRandom(1), ToyLink(config) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig { channel: ChannelConfig { limits: Limits { max_message: 16_000 } } })?
+        let l = Ledger {}
+        let ended = false
+        let done: Result<(), ClientError> = try {
+            let b = start(mut s, FAST, 1)?
+            for _ in 0..200 {
+                match (try s.next_notice(1000)) {
+                    .Ok(.Some(n)) => record(mut l, b.handles, n)
+                    .Ok(.None) => ()
+                    .Err(.Channel(.ResponseTooLarge)) => { ended = true; break }
+                    .Err(e) => fail e.clone()
+                }
+            }
+            s.reconnect(.Anonymous)?
+            listen_for(mut s, mut l, b.handles, 2000)?
+        }
+        let _ = s.close()
+        assert done == .Ok(()) && ended && l.lost == 1 && l.wrong == [] && l.values > 20
+    }
+}
+
+test "a server that refuses every Publish is asked slowly, and called silent" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, hostility: .Some(.AbortPublish) }) } {
+        let (values, _, errors, requests) = r_listen(SessionConfig { request_timeout_ms: 1000 }, 300)?
+        assert values == 0 && errors.any({ e => e is .SubscriptionSilent(_) }) && requests < 150
+    }
+}
+
+test "answers that never come don't use up the channel" {
+    let config = SessionConfig { request_timeout_ms: 100, channel: ChannelConfig { max_in_flight: 12 } }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 40, hostility: .Some(.Swallow(10)) }) } {
+        let (values, lost, errors, requests) = r_listen(config, 1500)?
+        assert values > 1000 && lost == 0 && errors == [] && requests < 4000
+    }
+}
+
+test "a browse that gets more results than it asked for frees only what it can have caused" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { hostility: .Some(.Flood(20_000)), limits: OperationLimits { browse: 1 } }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let a = try s.browse([children_of(NodeId.numeric(1, 1))])
+        let b = try s.read_value(NodeId.numeric(1, 1))
+        let _ = s.close()
+        assert a is .Err(.BadResponse) && b is .Ok(_)
+        assert ToyLog.requests().len() == OPENING + 1 + 1 + 1 + 1
+    }
+}
+
+/// The notices for one message with these parts.
+priv fn r_parts(limits: Limits, turns: u64) -> Vec<Notice> needs { Link, UaCrypto, Trust, std.sys.Clock } fails { ClientError } {
+    let s = Session.open(T_URL, .Anonymous, SessionConfig { channel: ChannelConfig { limits } })?
+    let out: Vec<Notice> = []
+    let done: Result<(), ClientError> = try {
+        start(mut s, FAST, 1)?
+        for _ in 0..turns { if s.next_notice(0)? is .Some(n) { out.push(n.clone()) } }
+    }
+    let _ = s.close()
+    done?
+    out
+}
+
+test "a message with endless parts costs little, and what is left out counts as lost" {
+    let parts = Vec.filled(200_000, ExtensionObject {})
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { hostility: .Some(.Parts(parts)) }) } {
+        let got = r_parts(Limits {}, 1100)?
+        let others = got.filter({ n => n is .Other { .. } })
+        assert others.len() == MAX_PARTS && got.any({ n => n is .Lost { first: 1, count: 1, .. } })
+    }
+}
+
+test "the limits count inside of messages, and for all parts together" {
+    let list = balaur.ua.DataChangeNotification { monitored_items: .Some(Vec.filled(60, balaur.ua.MonitoredItemNotification {})) }
+    let part = ExtensionObject.from(list, Limits {})?
+    for (limits, read) in [(Limits {}, 2u64), (Limits { max_elements: 100 }, 1), (Limits { max_array: 50 }, 0)] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { hostility: .Some(.Parts([part.clone(), part.clone()])) }) } {
+            let got = r_parts(limits, 10)?
+            assert got.filter({ n => n is .Data(d) && d.values.len() == 60 }).len() == read
+            // What can't be read is passed on.
+            assert got.filter({ n => n is .Other { .. } }).len() == 2 - read
+        }
+    }
+}
+
+test "addresses with other letters are refused" {
+    for bad in ["opc.tcp:/é/x", "opc.tcp:é//x", "opc.tcP:/", "öpc.tcp://x"] { assert (try EndpointUrl.parse(bad)) is .Err(_) }
+    assert EndpointUrl.parse("OPC.tcp://x")?.host == "x"
+}
+
+test "no control character gets into a message" {
+    let e = ClientError.Channel(.Server(PeerError { status: StatusCode { code: 0x80010000 }, reason: .Some("a\u{1b}b\u{9b}c\u{61c}d\u{202e}") }))
+    assert e.message().ends_with("\"a?b?c?d?\"")
+}
+
+test "a new subscription never shares its id with another" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig {}) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let done: Result<(), ClientError> = try {
+            for _ in 0..2 { s.subscribe(FAST)? }
+            // As after a restart and a `reconnect` that broke off.
+            s.feed.all[0].terms.id = 3
+            s.feed.all[0].attached = false
+            s.subscribe(FAST)?
+            assert s.feed.all[0].terms.id == 0 && s.feed.all[2].terms.id == 3
+            s.feed.all[1].terms.id = 4
+            assert (try s.subscribe(FAST)) is .Err(.BadResponse)
+            assert s.feed.all.len() == 3
+        }
+        let _ = s.close()
+        assert done == .Ok(())
+    }
+}

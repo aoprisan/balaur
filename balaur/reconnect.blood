@@ -119,6 +119,7 @@ priv fn attempt(mut s: Session, identity: Identity, mut out: Reconnected)
     s.loose = []
     s.feed.most = 0xffff_ffff
     s.feed.pause_until = 0
+    s.feed.refused = false
     s.feed.problem = .None
 
     match (try activate(mut s, identity)) {
@@ -150,7 +151,7 @@ priv fn attempt(mut s: Session, identity: Identity, mut out: Reconnected)
 priv fn transfer(mut s: Session) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let keys: Vec<Subscription> = []
     let ids: Vec<u32> = []
-    for x in s.feed.all { if !x.attached { keys.push(x.key); ids.push(x.terms.id) } }
+    for x in s.feed.all { if !x.attached && x.terms.id != 0 { keys.push(x.key); ids.push(x.terms.id) } }
     if keys.len() == 0 { return }
     // Changes only: what was lost before shows as a gap.
     let request = balaur.ua.TransferSubscriptionsRequest { subscription_ids: .Some(ids), send_initial_values: false }
@@ -198,14 +199,15 @@ priv fn restore(mut s: Session, key: Subscription, mut out: Reconnected)
                 drop_acks(mut s.feed, old)
                 s.feed.all[i].terms = terms
                 s.feed.all[i].queue = Sequencer {}
+                s.feed.all[i].too_large = .None
                 s.feed.all[i].attached = true
                 s.feed.all[i].fate = .Recreated
                 for n in 0..s.feed.all[i].items.len() { s.feed.all[i].items[n].id = .None }
-                s.feed.out.push(.Recreated { subscription: key })
+                s.feed.out.push_back(.Recreated { subscription: key })
             }
             .Err(.Fault(h)) => {
                 if ends_session(h.service_result) { fail .Fault(h) }
-                s.feed.out.push(.Ended { subscription: key, status: h.service_result })
+                s.feed.out.push_back(.Ended { subscription: key, status: h.service_result })
                 out.subscriptions.push(SubscriptionFate { subscription: key, fate: .Refused { status: h.service_result } })
                 forget(mut s.feed, key)
                 return
@@ -277,6 +279,8 @@ priv fn catch_up(mut s: Session, key: Subscription) -> bool needs { Link, UaCryp
             }
         }
         flush(mut s.feed, i)
+        // The rest comes when somebody has taken these: the next message shows the gap.
+        if s.feed.out.len() >= std.num.max<u64>(s.config.max_notices.to_u64(), MAX_CATCH_UP) { return true }
     }
     true
 }

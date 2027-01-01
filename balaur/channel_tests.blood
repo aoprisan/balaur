@@ -576,6 +576,14 @@ test "requests in flight are limited" {
     t_request(mut b, 1, 100)
     t_request(mut b, 2, 100)
     assert t_step(mut b, .Request { tag: 3, body: [], timeout_ns: T_MS }) == [.Failed { tag: 3, error: .TooManyRequests }]
+    // An answer that nobody waits for any more makes room, and isn't expected after that.
+    b.ns = 100 * T_MS
+    assert t_step(mut b, .Tick).len() == 2
+    let id = b.last_id - 1
+    t_request(mut b, 4, 100)
+    assert b.c.in_flight() == 2
+    let m = t_chunk(mut b, FINAL, id, [7])
+    assert closed_with(t_step(mut b, .Received(m))) == .Some(.SecurityFailed)
 }
 
 test "closing says goodbye once" {
