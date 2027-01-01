@@ -1,0 +1,104 @@
+/// Namespaces by their URIs. An index such as the 2 in `ns=2;s=Pump` belongs to one server, and may mean another
+/// namespace once the server has restarted. The URI stays, so that's what to keep in a file.
+namespace balaur
+
+/// The namespaces of one server, in the order of their indices. Empty if the server doesn't tell.
+@derive(Eq, Show)
+pub struct Namespaces { pub uris: Vec<str> = [] }
+
+@derive(Eq, Show)
+pub enum NodeTextError {
+    Malformed { at: u64 }
+    /// The server doesn't have this namespace.
+    UnknownNamespace { uri: str }
+}
+
+pub fn Namespaces.index_of(n: Namespaces, uri: str) -> Option<u16> {
+    let i = n.uris.find_index({ x => x == uri }) ?? { return .None }
+    if uri.is_empty() || i > 65_535 { .None } else { .Some(i.to_u16()) }
+}
+
+pub fn Namespaces.uri_of(n: Namespaces, index: u16) -> Option<str> {
+    let i = index.to_u64()
+    if i < n.uris.len() && !n.uris[i].is_empty() { .Some(n.uris[i].clone()) } else { .None }
+}
+
+/// Reads the text form with a URI, such as `nsu=http://widgets.com/schemas/hello;s=Pump` (Part 6, 5.1.12), and also
+/// those that `NodeId.parse` reads. In the URI, `%3B` stands for a semicolon and `%25` for a percent sign.
+pub fn Namespaces.parse(n: Namespaces, text: str) -> NodeId fails { NodeTextError } {
+    if !text.starts_with("nsu=") { return NodeId.parse(text) catch { e => fail .Malformed { at: e.at } } }
+    let end = text.find(";") ?? { fail .Malformed { at: text.len() } }
+    let uri = ""
+    std.enc.push_percent_decode(mut uri, text[4..end]) catch { e => fail .Malformed { at: 4 + e.at } }
+    let rest = text[end + 1..text.len()].clone()
+    // Only one namespace.
+    if rest.starts_with("ns=") { fail .Malformed { at: end + 1 } }
+    let id = NodeId.parse(rest) catch { e => fail .Malformed { at: end + 1 + e.at } }
+    id.namespace_index = n.index_of(uri) ?? { fail .UnknownNamespace { uri } }
+    id
+}
+
+/// The text form with the namespace's URI, or with its index if the URI isn't known.
+pub fn Namespaces.text_of(n: Namespaces, id: NodeId) -> str {
+    let uri = n.uri_of(id.namespace_index) ?? ""
+    if id.namespace_index == 0 || uri.is_empty() { return "$id" }
+    let out = "nsu="
+    for c in std.bytes.of_str(uri) {
+        // What a URI can't have anyway, and what would end it here.
+        if c <= ' ' || c >= 0x7f || c == '%' || c == ';' { out.push("%"); out.push(std.enc.hex_str([c]).upper()) } else {
+            out.push(std.text.from_utf8([c]) ?? "")
+        }
+    }
+    "$out;${NodeId { namespace_index: 0, id: id.id.clone() }}"
+}
+
+/// The node that a reference leads to, if it's on this server and in a namespace that it has.
+pub fn Namespaces.local(n: Namespaces, id: ExpandedNodeId) -> Option<NodeId> {
+    if id.server_index != 0 { return .None }
+    let .Some(uri) = id.namespace_uri else { return .Some(id.node.clone()) }
+    let index = n.index_of(uri) ?? { return .None }
+    .Some(NodeId { namespace_index: index, id: id.node.id.clone() })
+}
+
+/// The same node by today's indices, if `id` is from the time when the server had the namespaces `old`.
+pub fn Namespaces.moved(n: Namespaces, old: Namespaces, id: NodeId) -> Option<NodeId> {
+    if id.namespace_index == 0 { return .Some(id.clone()) }
+    let uri = old.uri_of(id.namespace_index) ?? { return .None }
+    if n.uri_of(id.namespace_index) == .Some(uri.clone()) { return .Some(id.clone()) }
+    let index = n.index_of(uri) ?? { return .None }
+    .Some(NodeId { namespace_index: index, id: id.id.clone() })
+}
+
+/// What the variable NamespaceArray says. Anything but a list of texts is none.
+priv fn namespaces_in(v: DataValue) -> Namespaces {
+    let out = Namespaces {}
+    if v.status.is_bad() { return out }
+    let .Array(a) = v.value else { return out }
+    let .Text(all) = a.values else { return out }
+    for t in all ?? [] { out.uris.push(t.clone() ?? "") }
+    out
+}
+
+/// The server's namespaces, from when the session began. A server may add some while it runs: see `read_namespaces`.
+pub fn Session.namespaces(s: Session) -> Namespaces { s.namespaces.clone() }
+
+/// Asks for the namespaces again. Do it before watching nodes in a namespace that is newer than the session:
+/// otherwise `reconnect` can't tell what their index meant, and drops them if the namespaces changed.
+pub fn Session.read_namespaces(mut s: Session) -> Namespaces needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let found = namespaces_in(s.read_value(NodeId.numeric(0, balaur.ids.SERVER_NAMESPACE_ARRAY))?)
+    if found.uris.len() > 0 { s.namespaces = found.clone() }
+    found
+}
+
+/// Gives everything that is watched its new index. What is in no namespace any more gets a null id, which every
+/// server refuses, so it ends up in `Reconnected.dropped` if the subscription has to be created anew.
+priv fn move_items(mut s: Session, old: Namespaces) -> bool {
+    if old.uris.len() == 0 || old == s.namespaces { return false }
+    for i in 0..s.feed.all.len() {
+        for k in 0..s.feed.all[i].items.len() {
+            s.feed.all[i].items[k].item.target.node_id = s.namespaces.moved(old, s.feed.all[i].items[k].item.target.node_id) ?? NodeId {}
+        }
+    }
+    for i in 0..old.uris.len() { if i >= s.namespaces.uris.len() || old.uris[i] != s.namespaces.uris[i] { return true } }
+    false
+}

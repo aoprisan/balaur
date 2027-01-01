@@ -1,4 +1,5 @@
-/// Finding the nodes that somebody typed: node ids such as `ns=2;s=Pump`, or paths from Objects such as
+/// Finding the nodes that somebody typed: node ids such as `ns=2;s=Pump` or
+/// `nsu=http://widgets.com/;s=Pump`, or paths from Objects such as
 /// `/0:Server/0:ServerStatus.0:CurrentTime`. See `balaur.parse_path` for more.
 namespace examples.find
 
@@ -10,6 +11,7 @@ pub struct NotFound { pub why: str }
 pub fn nodes(mut s: balaur.Session, texts: [str]) -> Vec<balaur.NodeId>
     needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { NotFound } {
     let out: Vec<balaur.NodeId> = []
+    let names = s.namespaces()
     let paths: Vec<balaur.ua.BrowsePath> = []
     let places: Vec<u64> = []
     for t in texts {
@@ -17,7 +19,10 @@ pub fn nodes(mut s: balaur.Session, texts: [str]) -> Vec<balaur.NodeId>
             places.push(out.len())
             paths.push(balaur.parse_path(balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER), t) catch { e => fail NotFound { why: "$t: wrong at ${e.at}" } })
             out.push(balaur.NodeId {})
-        } else { out.push(balaur.NodeId.parse(t) catch { e => fail NotFound { why: "$t: wrong at ${e.at}" } }) }
+        } else { out.push(names.parse(t) catch {
+            balaur.NodeTextError.Malformed { at } => fail NotFound { why: "$t: wrong at $at" }
+            balaur.NodeTextError.UnknownNamespace { uri } => fail NotFound { why: "$t: the server has no namespace $uri" }
+        }) }
     }
     let found = s.translate(paths) catch { e => fail NotFound { why: "$e" } }
     for i in 0..found.len() {

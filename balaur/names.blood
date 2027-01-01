@@ -3,7 +3,7 @@ namespace balaur
 
 /// Reads the text form, such as `i=85`, `ns=2;s=Pump`, `ns=3;g=...` or `ns=3;b=...` with Base64 (Part 6,
 /// 5.1.12). Everything after `s=` belongs to the name, spaces and semicolons included. A namespace index
-/// belongs to one server, and may change when that restarts. `nsu=` with a URI is refused.
+/// belongs to one server, and may change when that restarts. For `nsu=` with a URI see `Namespaces.parse`.
 pub fn NodeId.parse(text: str) -> NodeId fails { std.Malformed } {
     let raw = std.bytes.of_str(text)
     let at: u64 = 0

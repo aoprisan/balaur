@@ -125,6 +125,11 @@ priv fn exercise_security(url: str, level: str, dir: str, best: balaur.SessionCo
         }
     }
 
+    let s = balaur.Session.open(url, user(PASSWORD), best) catch { e => fail broken("types", "$e") }
+    let result = try exercise_types(mut s)
+    let _ = s.close()
+    result?
+
     match failure(url, user("wrong"), best) {
         .Some(.Fault(h)) => say("wrong password: ok, ${h.service_result}")
         e => fail broken("wrong password", "$e")

@@ -97,3 +97,18 @@ while true {
 - After a security failure 6.7 wants the client to fetch the endpoints again before it reconnects. That
   belongs to phase 5.
 - With several subscriptions one that is stuck can only be given up by reconnecting or `unsubscribe`.
+
+## Added later: namespaces after a restart
+
+The index in `ns=2;s=Pump` is a place in the server's NamespaceArray, and a server may number its namespaces anew when it
+restarts. Up to 0.2.0 `reconnect` creates subscriptions anew with the old indices, so it can watch another node
+without saying so. With asyncua the old id led to another variable after such a restart.
+
+- The session reads the NamespaceArray with its limits, and again when `reconnect` needs a new session. It then gives everything
+  that is watched its new index, and sets `Reconnected.namespaces_changed`.
+- What was in a namespace that is gone ends up in `dropped`. So does a node in a namespace that the server added after
+  the session began, unless the program called `Session.read_namespaces` since.
+- A server that gave its namespaces before and doesn't after a restart makes `reconnect` fail with `BadResponse`. A server that
+  never gave them is taken as it is.
+- Node ids that the program keeps are its own matter: `Namespaces.moved` translates them, and `Namespaces.parse` and `text_of`
+  read and write the form with the URI, `nsu=http://widgets.com/;s=Pump`, which is the one for files.

@@ -71,6 +71,7 @@ priv struct ToyConfig {
     priv secured_logins: Vec<balaur.ua.UserTokenPolicy> = [balaur.ua.UserTokenPolicy { policy_id: .Some("anon") }]
     priv lie: ToyLie = .Nothing
     priv types: Vec<ToyType> = []
+    priv namespaces: Vec<str> = []
 }
 
 /// What a dishonest server, or somebody in between, does.
@@ -618,6 +619,11 @@ priv fn t_u32(raw: [u8]) -> u32 {
 priv fn toy_read(t: Toy, node: NodeId) -> DataValue {
     if node.namespace_index == 9 { return DataValue { status: balaur.status.BAD_NODE_ID_UNKNOWN } }
     if node.namespace_index == 7 && t.config.types[t_num(node)].property is .Some((_, v)) { return DataValue { value: v.clone() } }
+    if node == NodeId.numeric(0, balaur.ids.SERVER_NAMESPACE_ARRAY) && t.config.namespaces.len() > 0 {
+        let uris: Vec<Option<str>> = []
+        for n in t.config.namespaces { uris.push(.Some(n.clone())) }
+        return DataValue { value: Variant.array(.Text(.Some(uris))) }
+    }
     let l = t.config.limits
     let limit: Option<u32> = if node.namespace_index != 0 { .None } else {
         match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), 11711 => .Some(l.register), 11714 => .Some(l.monitored_items), _ => .None }

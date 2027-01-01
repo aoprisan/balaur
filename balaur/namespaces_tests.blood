@@ -1,0 +1,95 @@
+namespace balaur
+
+priv fn n_spaces() -> Namespaces { Namespaces { uris: ["http://opcfoundation.org/UA/", "urn:server", "tag:acme.com,2023:schemas:data#off;", "", "urn:50% ü"] } }
+
+test "node ids with the URI of their namespace" {
+    let n = n_spaces()
+    for (text, index) in [
+        ("nsu=urn:server;s=Pump;1", 1u16), ("nsu=tag:acme.com,2023:schemas:data#off%3B;b=M/RbKBsRVkePCePcx24oRA==", 2), ("nsu=urn:50%25%20%C3%BC;i=7", 4),
+        ("ns=3;i=7", 3), ("i=85", 0), ("ns=9;i=1", 9),
+    ] {
+        let id = n.parse(text)?
+        assert "$text ${id.namespace_index}" == "$text $index" && n.text_of(id) == text
+    }
+    // Shorter forms for the same.
+    assert n.parse("nsu=http://opcfoundation.org/UA/;i=85")? == NodeId.numeric(0, 85)
+    assert n.parse("nsu=tag:acme.com,2023:schemas:data#off%3b;i=1")? == NodeId.numeric(2, 1)
+    for (text, at) in [("nsu=urn:server", 14u64), ("nsu=urn:%4;i=1", 8), ("nsu=urn:server;ns=1;i=1", 15), ("nsu=urn:server;i=x", 17), ("s", 0)] {
+        assert "$text ${try n.parse(text)}" == "$text ${Result<NodeId, NodeTextError>.Err(.Malformed { at })}"
+    }
+    for uri in ["urn:SERVER", ""] { assert (try n.parse("nsu=$uri;i=1")) == .Err(.UnknownNamespace { uri: uri.clone() }) }
+    assert (try n.parse("nsu=urn:%FF;i=1")) is .Err(.Malformed { .. })
+}
+
+test "references by URI, and ids from before a restart" {
+    let n = n_spaces()
+    let id = NodeId.numeric(0, 5)
+    assert n.local(ExpandedNodeId { node: id.clone(), namespace_uri: .Some("urn:server") }) == .Some(NodeId.numeric(1, 5))
+    assert n.local(ExpandedNodeId { node: NodeId.numeric(7, 5) }) == .Some(NodeId.numeric(7, 5))
+    assert n.local(ExpandedNodeId { node: id.clone(), namespace_uri: .Some("urn:x") }) is .None
+    assert n.local(ExpandedNodeId { node: id.clone(), server_index: 1 }) is .None
+    let old = Namespaces { uris: ["http://opcfoundation.org/UA/", "urn:50% ü", "", "urn:gone"] }
+    assert n.moved(old, NodeId.numeric(1, 5)) == .Some(NodeId.numeric(4, 5)) && n.moved(old, id) == .Some(id.clone())
+    for index in [2u16, 3, 4] { assert n.moved(old, NodeId.numeric(index, 5)) is .None }
+}
+
+/// The nodes in the last request for items.
+priv fn n_watched() -> Vec<NodeId> needs { ToyLog } {
+    let out: Vec<NodeId> = []
+    for raw in ToyLog.requests() {
+        if t_decoded<balaur.ua.CreateMonitoredItemsRequest>(raw) is .Some(q) {
+            out = []
+            for x in q.items_to_create ?? [] { out.push(x.item_to_monitor.node_id.clone()) }
+        }
+    }
+    out
+}
+
+test "after a restart with other namespace indices the same nodes are watched" {
+    let namespaces: Vec<str> = ["http://opcfoundation.org/UA/", "urn:server", "urn:plant", "urn:last"]
+    for restart in [ToyOp.Restart, .DropSession] {
+        provide { std.sys.Clock.Test, ToyRandom(7), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 500, namespaces: namespaces.clone() }) } {
+            let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+            let done: Result<(), ClientError> = try {
+                let old = s.namespaces()
+                assert old.uris == namespaces
+                let key = s.subscribe(SubscriptionSettings { interval_ms: 100.0 })?
+                let items = [watch(NodeId.numeric(0, 1)), watch(NodeId.numeric(1, 2)), watch(NodeId.numeric(2, 3)), watch(NodeId.numeric(3, 4)), watch(NodeId.numeric(4, 5))]
+                let made = s.monitor(key, items) catch { MonitorError { error, .. } => fail error }
+                ToyLog.act(.Shift)
+                ToyLog.act(restart)
+                ToyLog.act(.Cut)
+                let r = s.reconnect(.Anonymous)?
+                assert r.namespaces_changed && !r.same_session && s.namespaces().moved(old, NodeId.numeric(2, 3)) == .Some(NodeId.numeric(3, 3))
+                if restart == .DropSession {
+                    // The server kept the subscription, and with it knows the nodes.
+                    assert r.subscriptions[0].fate == .Transferred && r.dropped == []
+                    ToyLog.act(.Forget)
+                    r = s.reconnect(.Anonymous)?
+                    assert !r.namespaces_changed
+                }
+                assert r.subscriptions[0].fate == .Recreated
+                let now = n_watched()
+                assert now == [NodeId.numeric(0, 1), NodeId.numeric(1, 2), NodeId.numeric(3, 3), NodeId {}, NodeId {}]
+                // One namespace is gone, and index 4 was none when the session began.
+                assert r.dropped.len() == 2 && r.dropped[0].handle == made[3].handle && r.dropped[1].handle == made[4].handle
+                assert r.dropped[0].status == balaur.status.BAD_NODE_ID_UNKNOWN
+            }
+            let _ = s.close()
+            assert done == .Ok(())
+        }
+    }
+}
+
+test "a server that hides its namespaces after a restart isn't trusted with the old indices" {
+    let namespaces: Vec<str> = ["http://opcfoundation.org/UA/", "urn:server"]
+    provide { std.sys.Clock.Test, ToyRandom(7), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { namespaces: namespaces.clone() }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let asked = try s.read_namespaces()
+        ToyLog.act(.Hide)
+        ToyLog.act(.Restart)
+        let r = try s.reconnect(.Anonymous, .{ attempts: 2 })
+        let _ = s.close()
+        assert asked == .Ok(Namespaces { uris: namespaces }) && r == .Err(.BadResponse)
+    }
+}

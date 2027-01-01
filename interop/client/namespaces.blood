@@ -1,0 +1,31 @@
+/// Namespaces whose indices change while the server restarts.
+namespace interop_client
+
+priv const MOVING: str = "nsu=urn:balaur:moving;s=Moving"
+
+priv fn shift_with(mut s: balaur.Session) needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    let old = s.namespaces()
+    let node = old.parse(MOVING) catch { e => fail broken("namespaces", "$e in $old") }
+    expect("text", old.text_of(node), MOVING)?
+    watch(mut s, node, 10)?
+    expect("first value", values_to(mut s, 1)?, "1 ")?
+    say("waiting for the server to restart")
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while (try s.next_notice(1000)) is .Ok(_) { if std.sys.Clock.now() > until { fail broken("restart", "nothing happened") } }
+    let r = s.reconnect(.Anonymous, balaur.Backoff { first_ms: 200, max_ms: 2000, attempts: 20 }) catch { e => fail broken("reconnect", "$e") }
+    if !r.namespaces_changed || r.dropped.len() > 0 { fail broken("reconnect", "$r") }
+    // The node that has the old id now has the value 2.
+    let wrong = s.read_value(node) catch { e => fail broken("read", "$e") }
+    if wrong.value != .Int32(2) { fail broken("read", "the old id gives $wrong") }
+    expect("after the restart", values_to(mut s, 1)?, "recreated 1 ")?
+    let now = s.namespaces().moved(old, node) ?? { fail broken("namespaces", "$node is gone") }
+    say("namespaces: ok, $node is $now after the restart, and still watched")
+}
+
+/// The caller has to restart the server when it reads "waiting".
+priv fn exercise_shift(url: str) needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    let s = open(url, balaur.SessionConfig {}, .Anonymous)?
+    let result = try shift_with(mut s)
+    let _ = s.close()
+    result?
+}

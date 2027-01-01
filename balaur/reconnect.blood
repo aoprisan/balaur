@@ -38,6 +38,10 @@ pub struct Reconnected {
     /// True if the server still had the session.
     pub same_session: bool = true
     pub attempts: u32 = 0
+    /// True if namespace indices mean something else now, as they can after a restart. Everything that is watched
+    /// has been moved to its new index. Node ids that the caller keeps need `Namespaces.moved`, and a `TypeBook` has to
+    /// be made anew.
+    pub namespaces_changed: bool = false
     pub subscriptions: Vec<SubscriptionFate> = []
     pub dropped: Vec<DroppedItem> = []
 }
@@ -117,7 +121,9 @@ priv fn attempt(mut s: Session, identity: Identity, mut out: Reconnected)
     match (try activate(mut s, identity)) {
         .Ok(_) => ()
         .Err(.Fault(_)) => {
+            let before = s.namespaces.clone()
             establish(mut s, identity)?
+            if move_items(mut s, before) { out.namespaces_changed = true }
             out.same_session = false
             for i in 0..s.feed.all.len() { s.feed.all[i].attached = false }
         }

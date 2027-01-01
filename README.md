@@ -25,7 +25,8 @@ It prints the nodes below Objects, three levels deep, with the values of the var
 blood run examples.subscribe.main -- opc.tcp://localhost:4840 60 /0:Server/0:ServerStatus/0:CurrentTime
 ```
 
-It prints each change for a minute, and reconnects if the connection breaks. Node ids such as `"ns=2;s=Pump"` work, too.
+It prints each change for a minute, and reconnects if the connection breaks. Node ids such as `"ns=2;s=Pump"` work, too,
+and `"nsu=http://widgets.com/;s=Pump"`, which stays right when the server numbers its namespaces anew.
 Structures that only the server knows are shown with their fields; [types](docs/types.md) tells how to read and write them.
 
 ```sh
@@ -74,6 +75,8 @@ New in 0.3.0:
 - Values and arrays from text in the type of the variable (`TypeBook.parse`, `parse_array`), node ids and paths from text, and the example `write`.
 - Login with a user certificate: [phase5](docs/phase5.md).
 - `find_servers`, registered nodes, parts of arrays, deadband filters, and pausing single items of a subscription.
+- **Fixed:** if a server numbered its namespaces anew when it restarted, `reconnect` could go on watching other nodes than
+  before. Now it follows them, and node ids can be written with the namespace's URI: [phase4](docs/phase4.md).
 
 What may need a change in your program: a `match` on `Identity` needs the new `.Certificate`, and a `UaCrypto` layer of
 your own needs `user_certificate` and `user_sign`, which can just fail with `.Unsupported`.
@@ -92,7 +95,8 @@ now takes the lists, too, and a `match` on `TrustError` needs the new `.Revoked`
 | Basic256Sha256; SignAndEncrypt | Eclipse Milo | as above | the same, with passwords: passed |
 
 With a certificate from a CA and its revocation lists: asyncua and open62541, passed.
-Structures that only the server knows: all three, without security, passed.
+Structures that only the server knows: all three, with and without security, passed.
+A restart after which the namespaces have other indices: asyncua, passed.
 
 What exactly was tested: [docs/interop.md](docs/interop.md).
 

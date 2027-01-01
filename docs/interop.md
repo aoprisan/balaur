@@ -83,10 +83,12 @@ lists. The servers' keys have 2048 bits, open62541's 4096.
    read 2000 values at a time, with new keys every 1.5 s where the server allows it.
 3. A wrong password, another application URI than in the certificate (all three refuse it), and an encrypted
    password on a channel without security (all three accept it).
-4. All of phase 4, encrypted and with a password. After the session had ended, **Milo transferred the
+4. Reading structures and writing them again, and then all of phase 4, encrypted and with a password. After the session had ended, **Milo transferred the
    subscription** and no value was missing. open62541's source refuses a transfer once the old session
    is gone. For asyncua it isn't known why it didn't.
 5. The restart, encrypted.
+   Then, on asyncua, a restart after which the watched node's namespace has the index 3 instead of 2, and another
+   node with another value has the old id. `reconnect` followed the right one.
 6. Log in with a user's certificate, with each policy that the server offers, and once more after `reconnect`. All
    three accept it, also on a channel without security. asyncua and open62541 refuse a user that they don't know;
    Milo's example server takes everybody.
@@ -102,6 +104,9 @@ lists. The servers' keys have 2048 bits, open62541's 4096.
   any variable with `Good`. open62541 answers `BadMonitoredItemFilterUnsupported`.
 - **asyncua doesn't mark a queue overflow**: it kept 3 of 10 values and never sets the bit. Its source
   has no trace of it. Milo chose to sample once a second, so it saw one value and nothing overflowed.
+- **open62541 1.5.11 crashes when a client reads the diagnostics of a subscription whose session has ended.**
+  `fillSubscriptionDiagnostics` follows the pointer to the session, which is null then. The interop client leaves those
+  nodes out.
 - open62541 answers `Bad_InvalidTimestamp` to a request whose header has no timestamp.
 - Milo gave a longer token lifetime than the 2 s asked for: no renewal was due in 5 s, one was in 48 s.
 - Writing to a read-only node is `Bad_UserAccessDenied` on Milo and `Bad_NotWritable` on the others.
