@@ -9,8 +9,8 @@
 ///     session.learn_values(mut book, [read.value])?
 ///     if read.value is .ExtensionObject(x) { let pump = book.decode(x, limits)? }
 ///
-/// Only the DataTypeDefinition attribute is read (OPC UA 1.04). Older servers describe their types in other
-/// ways, and theirs stay unknown.
+/// Structures need the DataTypeDefinition attribute (OPC UA 1.04). Older servers describe theirs in other ways,
+/// and those stay unknown. The names of enumerations can also come from the properties that older servers use.
 namespace balaur
 
 /// A structure with the values of its fields, in the order of the definition.
@@ -600,12 +600,66 @@ priv fn learn(mut s: Session, mut book: TypeBook, types: [NodeId], mut fresh: Ve
                 fresh.push(batch[i].clone())
             }
         }
+        s.names_from_properties(mut book, batch)?
         if book.entries.len() >= MAX_TYPES { break }
         for e in entries {
             if e.parent is .Some(p) { want(p, book, mut wanted) }
             if e.layout is .Some(layout) { for f in layout.fields ?? [] { want(f.data_type, book, mut wanted) } }
         }
     }
+}
+
+/// Names for enumerations and option sets without a definition, from EnumStrings, EnumValues or OptionSetValues
+/// (Part 3, 5.8.3). One that can't be read has no names, which isn't an error.
+priv fn Session.names_from_properties(mut s: Session, mut book: TypeBook, types: [NodeId]) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let nameless: Vec<NodeId> = []
+    let ask: Vec<balaur.ua.BrowseDescription> = []
+    for t in types {
+        let .Some(entry) = book.entries.get_view(t) else { continue }
+        if entry.layout is .Some(_) || entry.parent is .None || entry.names.len() > 0 { continue }
+        nameless.push(t.clone())
+        ask.push(balaur.ua.BrowseDescription { reference_type_id: NodeId.numeric(0, balaur.ids.HAS_PROPERTY), ..children_of(t) })
+    }
+    let owners: Vec<NodeId> = []
+    let values: Vec<balaur.ua.ReadValueId> = []
+    let found = s.browse(ask, BrowseOptions { max_references: 20 })?
+    for i in 0..found.len() {
+        for r in found[i].references {
+            let name = r.browse_name.name ?? ""
+            if r.browse_name.namespace_index != 0 || r.node_id.server_index != 0 || r.node_id.namespace_uri is .Some(_) { continue }
+            if name == "EnumStrings" || name == "EnumValues" || name == "OptionSetValues" {
+                owners.push(nameless[i].clone())
+                values.push(value_of(r.node_id.node))
+            }
+        }
+    }
+    let limits = s.config.channel.limits
+    let answers = s.read(values)?
+    for i in 0..answers.len() {
+        let names = names_in(answers[i], limits)
+        let size: u64 = 0
+        for n in names { size += 8 + if n.display_name.text is .Some(t) { t.len() } else { 0 } }
+        if names.len() == 0 || size > MAX_DEFINITIONS - book.bytes { continue }
+        book.bytes += size
+        let entry = book.entries.get(owners[i]) ?? { continue }
+        entry.names = names
+        book.entries.insert(owners[i].clone(), entry)
+    }
+}
+
+/// Texts counted from 0, or values with their texts.
+priv fn names_in(answer: DataValue, limits: Limits) -> Vec<balaur.ua.EnumField> {
+    let out: Vec<balaur.ua.EnumField> = []
+    if answer.status.is_bad() { return out }
+    let .Array(a) = answer.value else { return out }
+    match a.values {
+        .LocalizedText(texts) => for t in texts ?? [] { out.push(balaur.ua.EnumField { value: out.len().to_i64(), display_name: t.clone() }) }
+        .ExtensionObject(items) => for x in items ?? [] {
+            if (try x.decode_as<balaur.ua.EnumValueType>(limits)) is .Ok(v) { out.push(balaur.ua.EnumField { value: v.value, display_name: v.display_name.clone() }) }
+        }
+        _ => {}
+    }
+    out
 }
 
 priv fn want(t: NodeId, book: TypeBook, mut wanted: Wanted) {

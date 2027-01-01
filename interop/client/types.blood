@@ -55,6 +55,10 @@ priv fn exercise_types(mut s: balaur.Session) needs { balaur.Link, balaur.UaCryp
     s.learn_values(mut book, values) catch { e => fail broken("types", "$e") }
     // open62541 makes no nodes for encodings by itself, but the variable says its type.
     s.learn_variables(mut book, nodes) catch { e => fail broken("types", "$e") }
+    // asyncua names these only in the older way, in EnumStrings.
+    let state = balaur.NodeId.numeric(0, balaur.ids.SERVER_STATE)
+    s.learn_types(mut book, [state.clone()]) catch { e => fail broken("types", "$e") }
+    if book.name_of(state, 0) != .Some("Running") { fail broken("types", "ServerState has no names") }
     let same: u64 = 0
     let unknown: Vec<str> = []
     let own: Option<(str, balaur.NodeId, balaur.Record)> = .None

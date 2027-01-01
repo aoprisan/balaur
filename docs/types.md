@@ -50,7 +50,8 @@ never ends, so a few bytes could otherwise fill the memory:
 
 ## Not there
 
-- The older ways to describe types: the type dictionaries of OPC UA 1.03 and before (`.bsd` in a variable), and
-  enumerations that have only the EnumStrings or EnumValues property. Those still decode, but without names.
+- The type dictionaries of OPC UA 1.03 and before (`.bsd` in a variable). Structures that are only described there
+  stay unknown. Names of enumerations and option sets are also read from the older properties EnumStrings,
+  EnumValues and OptionSetValues.
 - Fields with DiagnosticInfo, which no Variant can hold.
 - A book doesn't notice when the server changes its types, such as after an update. Make a new one after a restart.

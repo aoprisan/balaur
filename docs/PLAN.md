@@ -96,6 +96,7 @@ AWS-LC stays the one to use. Results and limits: `docs/phase6.md`. Nothing was p
 - [x] Node ids and paths from text; deadband filters
 - [x] Login with a user certificate (`docs/phase5.md`)
 - [x] Structures, enumerations and option sets that the server defines (`docs/types.md`)
+- [x] Names of enumerations from EnumStrings and EnumValues, as older servers have them
 - [x] Pausing single items of a subscription
 - [x] Values from text, in the type of the variable; example: `write`
 - [x] `find_servers`, registered nodes, parts of arrays
