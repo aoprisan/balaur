@@ -1,7 +1,7 @@
 # balaur
 
-OPC UA client library in Blood (blood-lang.org). `solomonar` is a separate SOAP library; don't mix
-them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
+OPC UA client library in Blood (blood-lang.org), and a server on top of it, in progress (`docs/server.md`). `solomonar` is a
+separate SOAP library; don't mix them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
 override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocation.md`. For security: `docs/audit.md`.
 
@@ -28,6 +28,7 @@ override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocat
 | `balaur_certs/` | certificates: parse, check, write; `Folder`, the trust list. No FFI |
 | `balaur_awslc/` | `UaCrypto` layer over AWS-LC (needs `allow_ffi`) |
 | `balaur_experimental_crypto/` | `UaCrypto` in pure Blood. An unaudited experiment: never a default, a fallback or in an example. No FFI |
+| `balaur_server/` | the server on top of `balaur`: sessions, address space, services. No FFI. Its secure channel is `balaur/server_channel.blood` |
 | `codegen/` | generates `balaur/ua/` from the official schemas in `codegen/schemas/` |
 | `examples/` | browse, subscribe, write, call, alarms, secure; `check` reports about a device and only reads |
 | `interop/` | `simulator.py` runs asyncua against the test server; `run.sh` builds and starts reference servers, `client/` is the program that runs against them; `timing/` looks for timing leaks |
@@ -78,7 +79,7 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 
 ## Out of scope
 
-Server side, PubSub, historical access, HTTPS/WebSocket transport,
+PubSub, historical access, HTTPS/WebSocket transport,
 JSON/XML encoding, ECC policies, Basic128Rsa15, Basic256. Leave room, but don't build them.
 
 ## Commands

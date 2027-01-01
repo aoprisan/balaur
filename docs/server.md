@@ -1,7 +1,7 @@
 # Plan: a server in Blood
 
-**A proposal. Nothing of it is built yet.** The same rules as in [PLAN.md](PLAN.md): one phase at a time, each ends
-with `just all` passing, a commit and a report, and then we stop.
+**Work in progress; the boxes below say how far it is.** One phase at a time, and each ends with `just all` passing and a
+commit. The owner asked on 2027-01-01 for all of them one after another, without stopping in between.
 
 Goal: a program in Blood offers its own values over `opc.tcp`, and ordinary OPC UA clients can browse, read, write and
 subscribe to them, first unsecured, then with the same RSA policies as the client.
@@ -48,16 +48,33 @@ but its message handling shows what is needed, and it stays useful to check the 
 
 ### S0: check the assumptions
 
-- [ ] One `Poller` with many sockets in 0.0.30, also under `std.sim`; `accept`, and what happens when file descriptors run out
-- [ ] Which services, limits and nodes the smallest server profiles demand (Part 7), and which one to aim at
-- [ ] How much of the node set is needed, and what it costs to compile
-- [ ] What `balaur_certs` has to check in a client's certificate (Part 4, 6.1.3; Part 6, 6.2)
-- [ ] `balaur_server` as a workspace member, `CLAUDE.md` adapted: the server is in scope
+- [x] One `Poller` with many sockets in 0.0.30, also under `std.sim`; `accept`, and what happens when file descriptors run out
+- [x] Which services, limits and nodes the smallest server profiles demand (Part 7), and which one to aim at
+- [x] How much of the node set is needed
+- [x] What `balaur_certs` has to check in a client's certificate (Part 4, 6.1.3; Part 6, 6.2)
+- [x] `CLAUDE.md` adapted: the server is in scope
+
+Found, in a throwaway package with Blood 0.0.30:
+
+- One poller serves 30 sockets, with `Poll.Live` and in `std.sim.NetEnv`. Sockets are linear, so they live in a `Vec.new_linear`.
+- Without file descriptors `accept` fails with `Other { code: 24 }`, and the listener stays readable. The loop has to stop
+  looking at it for a while, or it spins.
+- `std.sys.Net` doesn't tell who connected; only the FFI layer `std.os.Libc` does. So there is no limit per address, only one in total.
+- **Profiles** (from the database behind profiles.opcfoundation.org, UACore 1.05). The aim is "Core 2022 Server Facet" with "User Token - User Name Password" and
+  "Embedded DataChange Subscription 2022": Browse and BrowseNext, TranslateBrowsePathsToNodeIds, RegisterNodes, Read with index ranges, GetEndpoints, FindServers
+  for the server itself, sessions, and the Server object with its capabilities. Write, diagnostics and types are optional there.
+  Every complete *profile* from "Nano Embedded Device 2022" up needs an ECC policy, which is out of scope here. So this server can't claim one.
+- **Node set:** 5,477 nodes in `Opc.Ua.NodeSet2.xml`. Needed are the folders, the mandatory part of `Server`, and the types that these use with their supertypes: some hundred.
+- **Certificates** (table 100): for a client the host name is skipped, and the usage has to be that of a client. The client only ever
+  gets `Bad_SecurityChecksFailed` for everything up to the trust list. The URI is only known in CreateSession, so that check comes later.
+- Near its limits a server has to close the oldest channel without a session, and the oldest session that was never activated, to
+  make room (Part 4, 5.6.2 and 5.7.2). It doesn't refuse new ones.
 
 ### S1: channel without security
 
+- [ ] `balaur_server` as a workspace member
 - [ ] `ServerChannel`: `HEL`, `ACK`, `ERR`, `OPN`, `MSG`, `CLO`; negotiated limits; chunks; tokens given and renewed, with overlap
-- [ ] The loop: listening, many connections, time limits for each step, limits for connections in total and per address
+- [ ] The loop: listening, many connections, time limits for each step, a limit for connections, and the oldest unused one goes first
 - [ ] GetEndpoints and FindServers
 - [ ] The client's `Channel` against `ServerChannel` in virtual time, both pure, and a model in `verify.spec`
 - [ ] asyncua and open62541 as clients open a channel
