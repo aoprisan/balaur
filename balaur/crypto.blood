@@ -90,17 +90,23 @@ pub layer UaCrypto.Unsupported: UaCrypto {
     }
 }
 
-/// Everything that the check of a server's certificate depends on, except the trust list.
+/// Whose certificate it is.
+@derive(Copy, Eq, Show)
+pub enum Role { Server, Client }
+
+/// Everything that the check of a certificate depends on, except the trust list.
 @derive(Eq, Show)
 pub struct CertificateQuestion {
-    /// As the server sent it: DER, perhaps followed by the certificates of its issuers.
+    /// As the other side sent it: DER, perhaps followed by the certificates of its issuers.
     pub certificate: Vec<u8>
     pub policy: SecurityPolicy
-    /// What the server calls itself. The certificate has to name the same URI.
+    /// What the other side calls itself. The certificate has to name the same URI. A client only says it after its
+    /// channel is open: until then this is `.None`, and after that the question is asked again.
     pub application_uri: Option<str>
-    /// The host in the URL that the caller gave.
+    /// The host in the URL that the caller gave. Means nothing for a client.
     pub host: str
     pub now: DateTime
+    pub role: Role = .Server
 }
 
 /// Why a certificate was refused (the steps of Part 4, 6.1.3). Only this side gets to see it.
@@ -127,7 +133,7 @@ pub enum TrustError {
     Unavailable
 }
 
-/// Decides which servers to talk to. `balaur_certs` has a layer that keeps the list in a folder.
+/// Decides which servers to talk to, and for a server, which clients. `balaur_certs` has a layer that keeps the list in a folder.
 pub shareable service Trust default Trust.Nobody {
     fn check(question: CertificateQuestion) fails { TrustError }
 }

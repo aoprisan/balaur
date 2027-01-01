@@ -72,12 +72,22 @@ Found, in a throwaway package with Blood 0.0.30:
 
 ### S1: channel without security
 
-- [ ] `balaur_server` as a workspace member
-- [ ] `ServerChannel`: `HEL`, `ACK`, `ERR`, `OPN`, `MSG`, `CLO`; negotiated limits; chunks; tokens given and renewed, with overlap
-- [ ] The loop: listening, many connections, time limits for each step, a limit for connections, and the oldest unused one goes first
-- [ ] GetEndpoints and FindServers
-- [ ] The client's `Channel` against `ServerChannel` in virtual time, both pure, and a model in `verify.spec`
-- [ ] asyncua and open62541 as clients open a channel
+- [x] `balaur_server` as a workspace member
+- [x] `ServerChannel`: `HEL`, `ACK`, `ERR`, `OPN`, `MSG`, `CLO`; negotiated limits; chunks; tokens given and renewed, with overlap
+- [x] The loop: listening, many connections, time limits for each step, a limit for connections, and the oldest unused one goes first
+- [x] GetEndpoints and FindServers
+- [x] The client's `Channel` against `ServerChannel` in virtual time, both pure, and a model in `verify.spec`
+- [x] asyncua and open62541 as clients open a channel
+
+Done: `interop/serve.sh` (`just interop-server`) runs the server against balaur's client, asyncua 3.0.1 and open62541 1.5.11. All three open
+channels, renew one-second tokens for some seconds, and get endpoints and servers.
+
+- `Server` is pure and numbers its lines itself; `Host` is the loop, and the program owns it: `while !done { host.turn(..)? }`. Between two turns
+  the program can do what it likes with the server.
+- A client that doesn't take its answers isn't read any more after 1 MiB, and is given up after 10 s without progress.
+- Before closing, the host waits up to one second for the client to close first. Otherwise TCP can destroy the Error message that the client is to read.
+- The server goes on *sending* with the old token until the client has used the new one (Part 4, 5.6.2.1). The model in
+  `server_channel_tests.blood` has that, too.
 
 ### S2: sessions and a server that can be browsed
 

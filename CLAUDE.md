@@ -42,6 +42,8 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - `sys.blood` keeps one C declaration per line, because `just check-bindings` reads it.
 - `Channel` (`channel.blood`) is pure: event and time in, actions out. `Connection` runs it over a
   `Link`. A change to the channel's life also has to go into `channel_model_tests.blood`.
+- `ServerChannel` (`server_channel.blood`) is its counterpart, pure as well, with its model in `server_channel_tests.blood`. In `balaur_server`, `Server` is
+  the whole server as a pure state machine, and `Host` runs it over sockets in one thread. `ServerLink` in its tests lets balaur's client talk to it without sockets.
 
 - `Session` owns a `Connection`. Services use `exchange`, which adds the request header and turns
   faults into errors. Test them against `ToyLink` in `toy_server_tests.blood` and `toy_subscriptions_tests.blood`.
@@ -84,4 +86,4 @@ JSON/XML encoding, ECC policies, Basic128Rsa15, Basic256. Leave room, but don't 
 
 ## Commands
 
-`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just crypto-vectors`, `just check-bindings`, `just check-timing`, `just interop`, `just outside`; `just all` is the finish gate.
+`just check`, `just test`, `just lint`, `just gen`, `just gen-check`, `just vectors`, `just crypto-vectors`, `just check-bindings`, `just check-timing`, `just interop`, `just interop-server`, `just outside`; `just all` is the finish gate.

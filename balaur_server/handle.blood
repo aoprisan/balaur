@@ -1,0 +1,64 @@
+/// From the bytes of a request to those of its answer.
+namespace balaur_server
+
+/// What all services get to know about a request.
+priv struct Call {
+    priv now: balaur.Now
+    /// Index of its line.
+    priv line: u64
+    priv header: balaur.ua.RequestHeader
+}
+
+priv fn limits_of(s: Server) -> balaur.Limits { s.config.channel.limits }
+
+/// The header of a response that went well.
+priv fn good(call: Call) -> balaur.ua.ResponseHeader {
+    balaur.ua.ResponseHeader { timestamp: call.now.wall, request_handle: call.header.request_handle }
+}
+
+priv fn fault(call: Call, status: balaur.StatusCode) -> Vec<u8> {
+    let header = good(call)
+    header.service_result = status
+    // It has a fixed size, far below every limit.
+    balaur.encode_message(balaur.ua.ServiceFault { response_header: header }, balaur.Limits {}) ?? { [] }
+}
+
+priv fn answer<T: balaur.Codec + balaur.Structure>(s: Server, x: T) -> Vec<u8> fails { balaur.StatusCode } {
+    balaur.encode_message(x, limits_of(s)) catch { _ => fail balaur.status.BAD_RESPONSE_TOO_LARGE }
+}
+
+priv fn asked<T: balaur.Codec + balaur.Structure>(s: Server, move body: Vec<u8>) -> T fails { balaur.StatusCode } {
+    balaur.decode_message(move body, limits_of(s)) catch {
+        e => fail match e.fault {
+            .StringTooLong | .ByteStringTooLong | .ArrayTooLong | .TooManyElements | .TooDeep => balaur.status.BAD_ENCODING_LIMITS_EXCEEDED
+            _ => balaur.status.BAD_DECODING_ERROR
+        }
+    }
+}
+
+/// The type of a request and its header, which comes first in all of them.
+priv fn peek(body: [u8], limits: balaur.Limits) -> (balaur.NodeId, balaur.ua.RequestHeader) fails { balaur.DecodeError } {
+    let d = balaur.Decoder.new(body.to_vec(), limits)?
+    let kind: balaur.NodeId = balaur.Codec.decode(mut d)?
+    let header: balaur.ua.RequestHeader = balaur.Codec.decode(mut d)?
+    (kind, header)
+}
+
+/// Every request gets an answer, if only a fault.
+priv fn handle(mut s: Server, now: balaur.Now, line: u64, move body: Vec<u8>) -> Vec<u8> {
+    let call = Call { now, line, header: balaur.ua.RequestHeader {} }
+    let (kind, header) = peek(body, limits_of(s)) catch {
+        balaur.DecodeError { .. } => return fault(call, balaur.status.BAD_DECODING_ERROR)
+    }
+    call.header = header
+    let number = if kind.namespace_index == 0 && kind.id is .Numeric(n) { n } else { 0 }
+    serve(mut s, call, number, move body) catch { status => fault(call, status) }
+}
+
+priv fn serve(mut s: Server, call: Call, kind: u32, move body: Vec<u8>) -> Vec<u8> fails { balaur.StatusCode } {
+    if kind == id_of<balaur.ua.GetEndpointsRequest>() { return get_endpoints(s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.FindServersRequest>() { return find_servers(s, call, asked(s, move body)?)? }
+    fail balaur.status.BAD_SERVICE_UNSUPPORTED
+}
+
+priv fn id_of<T: balaur.Structure>() -> u32 { balaur.Structure.binary_id<T>() }

@@ -1,0 +1,93 @@
+/// The loop: with simulated sockets in virtual time, and once with real ones.
+namespace balaur_server
+
+/// Serves until `clients` of them are done.
+priv fn t_serve(mut h: Host, mut s: Server, done: std.sync.Atomic<u64>, clients: u64)
+    needs { balaur.UaCrypto, balaur.Trust, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    while done.load(.Acquire) < clients { h.turn(mut s, 50_000_000)? }
+}
+
+priv fn t_url(port: u16) -> str { "opc.tcp://127.0.0.1:$port" }
+
+priv fn t_ask_often(url: str, times: u64) -> u64 needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } {
+    let ok: u64 = 0
+    for _ in 0..times { if (try balaur.get_endpoints(url, balaur.SessionConfig {})) is .Ok(found) && found.len() == 1 { ok += 1 } }
+    ok
+}
+
+test "real sockets: several clients at once get their answers" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.tasks.PoolTasks, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody } {
+        let s = t_server(t_config())?
+        let h = Host.listen(std.sys.SocketAddr.localhost(0), HostConfig {})?
+        defer h.close(mut s)
+        let url = t_url(h.port() ?? 0)
+        let done = std.sync.Atomic.new(0u64)
+        let good = scope {
+            let a = fork { let n = provide { balaur.Link.Tcp } { t_ask_often(url, 20) }; done.fetch_add(1, .AcqRel); n }
+            let b = fork { let n = provide { balaur.Link.Tcp } { t_ask_often(url, 20) }; done.fetch_add(1, .AcqRel); n }
+            let served = try t_serve(mut h, mut s, done, 2)
+            let n = (t_got(std.tasks.Task.join(move a)) ?? 0) + (t_got(std.tasks.Task.join(move b)) ?? 0)
+            (n, served is .Ok(_))
+        }
+        assert good == (40, true)
+    }
+}
+
+/// Joining a task without errors still gives a `Result`.
+priv fn t_got<T>(move r: Result<T, std.tasks.NoError>) -> Option<T> { match move r { .Ok(x) => .Some(move x), .Err(_) => .None } }
+
+/// What has come, if anything, and whether that's the end.
+priv fn t_hear(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while true {
+        match (try std.sys.Net.recv_upto(fd, mut into, 65_536)) {
+            .Ok(0) => return true
+            .Ok(_) => {}
+            .Err(e) => return !not_now(e)
+        }
+    }
+    true
+}
+
+test "who says nothing or nonsense hears why and is sent away, in virtual time" {
+    provide {
+        std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.tasks.Tasks.Deterministic,
+        balaur.UaCrypto.Unsupported, balaur.Trust.Nobody,
+    } {
+        let s = t_server(t_config())?
+        let h = Host.listen(std.sys.SocketAddr.localhost(0), HostConfig {})?
+        defer h.close(mut s)
+        let at = std.sys.SocketAddr.localhost(h.port()?)
+        for (bytes, code, seconds) in [
+            ("", balaur.status.BAD_TIMEOUT, 10u64), ("GET / HTTP/1.1\r\n\r\n", balaur.status.BAD_TCP_MESSAGE_TYPE_INVALID, 0),
+        ] {
+            let fd = std.sys.Net.connect(at, .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.set_nonblocking(fd, true)?
+            if bytes.len() > 0 { std.sys.Net.send(fd, std.bytes.of_str(bytes))? }
+            let from = std.sys.Clock.now()
+            let heard = std.bytes.Bytes.new()
+            while heard.len() == 0 {
+                h.turn(mut s, 1_000_000_000)?
+                assert !t_hear(fd, mut heard) && std.sys.Clock.now() < from + 20_000_000_000
+            }
+            assert (std.sys.Clock.now() - from) / 1_000_000_000 == seconds
+            assert heard.clone().into_vec() == t_error(code)
+            // It can read that in peace, and after a second it's over.
+            assert s.lines() == 0 && h.connections() == 1
+            while h.connections() > 0 { h.turn(mut s, 1_000_000_000)? }
+            assert t_hear(fd, mut heard) && std.sys.Clock.now() - from < (seconds + 3) * 1_000_000_000
+        }
+    }
+}
+
+/// An Error message as Part 6, 7.1.2.5 lays it out.
+priv fn t_error(code: balaur.StatusCode) -> Vec<u8> {
+    let name = balaur.status.name(code) ?? ""
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str("ERRF"))
+    out.push_u32_le(16 + name.len().to_u32())
+    out.push_u32_le(code.code)
+    out.push_u32_le(name.len().to_u32())
+    out.push_bytes(std.bytes.of_str(name))
+    out.into_vec()
+}

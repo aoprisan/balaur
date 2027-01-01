@@ -1,0 +1,261 @@
+/// The server behind real sockets, in one thread. The program owns the loop: each `turn` waits until something happens or the time
+/// is up, handles it, and comes back.
+///
+///     let host = Host.listen(std.sys.SocketAddr.localhost(4840), HostConfig {})?
+///     while !done { host.turn(mut server, 1_000_000_000)? }
+///     host.close(mut server)
+namespace balaur_server
+
+@derive(Copy, Eq, Show)
+pub struct HostConfig {
+    /// As long as more bytes than these wait for a client to take them, its requests aren't read.
+    pub max_unsent: u64 = 1_048_576
+    /// A client that takes nothing of what waits for it is given up after this time.
+    pub send_timeout_ms: u32 = 10_000
+    /// How long to wait after the last byte for the client to close its side, because closing first can destroy what it hasn't read.
+    pub linger_ms: u32 = 1000
+}
+
+/// What one connection still has to send.
+priv struct Stream {
+    priv line: u32
+    priv unsent: Vec<u8>
+    /// How much of `unsent` has gone.
+    priv sent: u64
+    priv watched: std.sys.Interest
+    /// When to give up: nothing could be sent, or it's over and the client stays.
+    priv deadline: Option<u64>
+    /// Only what is unsent still goes, and then the connection ends.
+    priv closing: bool
+    priv broken: bool
+}
+
+pub linear struct Host {
+    priv config: HostConfig
+    priv listener: std.os.Fd
+    priv poll: std.sys.Poller
+    /// The sockets of `streams`, in the same order.
+    priv sockets: Vec<std.os.Fd>
+    priv streams: Vec<Stream>
+    /// No new connections until then, because there were no file descriptors or no memory for them.
+    priv paused: Option<u64>
+}
+
+priv const LISTENER: u64 = 1 << 32
+/// Most bytes to read from one connection before the others have their turn.
+priv const PORTION: u64 = 65_536
+/// Most new connections in one turn.
+priv const ACCEPTS: u64 = 16
+priv const PAUSE_NS: u64 = 1_000_000_000
+
+/// Port 0 takes any free one; see `port`. An unspecified address makes the server reachable from everywhere.
+pub fn Host.listen(at: std.sys.SocketAddr, config: HostConfig) -> Host needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(at, .{})?
+    let poll = open_poll(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+    Host { config, listener: move listener, poll, sockets: Vec.new_linear<std.os.Fd>(), streams: [], paused: .None }
+}
+
+priv fn open_poll(listener: std.os.Fd) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    let watched = try std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))
+    if watched is .Err(e) {
+        no_matter(try std.sys.Poll.close(mut poll))
+        fail e
+    }
+    poll
+}
+
+pub fn Host.port(h: Host) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(h.listener)? }
+
+/// Open connections, with those that only wait for their end.
+pub fn Host.connections(h: Host) -> u64 { h.streams.len() }
+
+priv fn clock() -> balaur.Now needs { std.sys.Clock } {
+    balaur.Now { ns: std.sys.Clock.now(), wall: balaur.DateTime.from_timestamp(std.sys.Clock.wall()) }
+}
+
+/// Waits at most `wait_ns`. Only fails if the sockets as such don't work any more: what goes wrong with one connection ends just that.
+pub fn Host.turn(mut h: Host, mut server: Server, wait_ns: u64)
+    needs { balaur.UaCrypto, balaur.Trust, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now = clock()
+    let until: Option<u64> = .Some(std.u64.saturating_add(now.ns, wait_ns))
+    until = earlier(earlier(until, h.paused), server.next_deadline())
+    for s in h.streams { until = earlier(until, s.deadline) }
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut h.poll, mut events, .Some(std.u64.saturating_sub(until ?? 0, now.ns))) catch {
+        e => if e.is_interrupted() { 0u64 } else { fail e }
+    }
+    now = clock()
+    let out: Vec<Output> = []
+    for e in events {
+        if e.token.raw == LISTENER { accept_some(mut h, mut server, now, mut out)?; continue }
+        let i = stream_at(h, e.token.raw.to_u32()) ?? { continue }
+        if e.readable || e.hangup || e.error { read_some(mut h, mut server, now, i, mut out) }
+    }
+    server.tick(now, mut out)
+    take_outputs(mut h, now, move out)
+    settle(mut h, mut server, now)?
+}
+
+priv fn stream_at(h: Host, line: u32) -> Option<u64> { h.streams.find_index({ x => x.line == line }) }
+
+priv fn accept_some(mut h: Host, mut server: Server, now: balaur.Now, mut out: Vec<Output>)
+    needs { balaur.UaCrypto, balaur.Trust, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for _ in 0..ACCEPTS {
+        match move (try std.sys.Net.accept_nonblocking(h.listener)) {
+            .Err(e) => {
+                if e.is_interrupted() || not_now(e) { return }
+                // The one who knocked went away again, or there's no room. The listener would be ready at once again.
+                std.sys.Poll.modify_fd(mut h.poll, h.listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.empty())?
+                h.paused = .Some(std.u64.saturating_add(now.ns, PAUSE_NS))
+                return
+            }
+            .Ok(fd) => {
+                let watched = std.sys.Interest.of(.Readable)
+                h.sockets.push_linear(move fd)
+                let last = h.sockets.len_linear() - 1
+                let line = server.connect(now, mut out)
+                let ready = try std.sys.Poll.register_fd(mut h.poll, h.sockets[last].borrow(), std.sys.Token { raw: line.to_u64() }, watched)
+                h.streams.push(Stream { line, unsent: [], sent: 0, watched, deadline: .None, closing: false, broken: ready is .Err(_) })
+            }
+        }
+    }
+}
+
+priv fn not_now(e: std.sys.IoError) -> bool {
+    if e.kind is .WouldBlock { return true }
+    e.kind is .Other { code } && code == std.os.EAGAIN
+}
+
+priv fn read_some(mut h: Host, mut server: Server, now: balaur.Now, i: u64, mut out: Vec<Output>)
+    needs { balaur.UaCrypto, balaur.Trust, std.sys.Net } {
+    let came = std.bytes.Bytes.new()
+    let got = std.sys.Net.recv_upto(h.sockets[i], mut came, PORTION) catch {
+        e => {
+            if !e.is_interrupted() && !not_now(e) { h.streams[i].broken = true }
+            return
+        }
+    }
+    if got == 0 { h.streams[i].broken = true; return }
+    // After the end nobody listens any more.
+    if h.streams[i].closing { return }
+    server.receive(now, h.streams[i].line, came.into_vec(), mut out)
+}
+
+priv fn take_outputs(mut h: Host, now: balaur.Now, move out: Vec<Output>) {
+    for x in move out {
+        match move x {
+            .Send { line, bytes } => {
+                let i = stream_at(h, line) ?? { continue }
+                h.streams[i].unsent.append_move(move bytes)
+            }
+            .Close { line } => {
+                let i = stream_at(h, line) ?? { continue }
+                h.streams[i].closing = true
+                h.streams[i].deadline = .Some(balaur_after(now.ns, h.config.linger_ms))
+            }
+        }
+    }
+}
+
+priv fn balaur_after(ns: u64, ms: u32) -> u64 { std.u64.saturating_add(ns, ms.to_u64() * 1_000_000) }
+
+/// Sends what goes, ends what is over, and says what to wait for next.
+priv fn settle(mut h: Host, mut server: Server, now: balaur.Now)
+    needs { balaur.UaCrypto, balaur.Trust, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    // A lost line has nothing to send, so this is only for the server to know.
+    let more: Vec<Output> = []
+    let i = h.streams.len()
+    while i > 0 {
+        i -= 1
+        if !h.streams[i].broken { flush(mut h, now, i) }
+        let s = h.streams[i]
+        if s.broken || (s.deadline is .Some(t) && now.ns >= t) {
+            server.lose(now, h.streams[i].line, mut more)
+            drop_stream(mut h, i)
+            continue
+        }
+        let want = std.sys.Interest.empty()
+        if h.streams[i].closing || waiting(h.streams[i]) <= h.config.max_unsent { want = want.with(.Readable) }
+        if waiting(h.streams[i]) > 0 { want = want.with(.Writable) }
+        if want != h.streams[i].watched {
+            h.streams[i].watched = want
+            let token = std.sys.Token { raw: h.streams[i].line.to_u64() }
+            let changed = try std.sys.Poll.modify_fd(mut h.poll, h.sockets[i].borrow(), token, want)
+            if changed is .Err(_) {
+                server.lose(now, h.streams[i].line, mut more)
+                drop_stream(mut h, i)
+            }
+        }
+    }
+    if h.paused is .Some(t) && now.ns >= t {
+        h.paused = .None
+        std.sys.Poll.modify_fd(mut h.poll, h.listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    }
+}
+
+priv fn waiting(s: Stream) -> u64 { s.unsent.len() - s.sent }
+
+priv fn flush(mut h: Host, now: balaur.Now, i: u64) needs { std.sys.Net } {
+    let before = waiting(h.streams[i])
+    if before == 0 { return }
+    while waiting(h.streams[i]) > 0 {
+        let s = h.streams[i]
+        let nothing: [u8; 0] = []
+        let n = std.sys.Net.send_vectored2(h.sockets[i], s.unsent[s.sent..s.unsent.len()], nothing) catch {
+            e => {
+                if !e.is_interrupted() && !not_now(e) { h.streams[i].broken = true }
+                break
+            }
+        }
+        if n == 0 { break }
+        h.streams[i].sent += n
+    }
+    let s = h.streams[i]
+    let left = waiting(s)
+    if left == 0 {
+        h.streams[i].unsent = []
+        h.streams[i].sent = 0
+    } else if s.sent > s.unsent.len() / 2 {
+        // Moving the rest costs no more than sending it did.
+        h.streams[i].unsent.drop_front(s.sent)
+        h.streams[i].sent = 0
+    }
+    if h.streams[i].closing {
+        if left < before { h.streams[i].deadline = .Some(balaur_after(now.ns, h.config.linger_ms)) }
+    } else if left == 0 { h.streams[i].deadline = .None } else if left < before || h.streams[i].deadline is .None {
+        h.streams[i].deadline = .Some(balaur_after(now.ns, h.config.send_timeout_ms))
+    }
+}
+
+priv fn drop_stream(mut h: Host, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    no_matter(try std.sys.Poll.deregister_fd(mut h.poll, h.sockets[i].borrow()))
+    h.streams.swap_remove(i) ?? { return }
+    match move (try h.sockets.swap_remove(i)) {
+        .Ok(fd) => std.sys.Net.close_quiet(move fd)
+        .Err(_) => {}
+    }
+}
+
+/// Tells all clients that it's over, and gives them up to `linger_ms` to hear it.
+pub fn Host.close(move h: Host, mut server: Server) needs { balaur.UaCrypto, balaur.Trust, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = clock()
+    let out: Vec<Output> = []
+    server.shut_down(now, mut out)
+    take_outputs(mut h, now, move out)
+    // Nobody new.
+    no_matter(try std.sys.Poll.deregister_fd(mut h.poll, h.listener.borrow()))
+    let end = balaur_after(now.ns, h.config.linger_ms)
+    let settled = try settle(mut h, mut server, now)
+    while settled is .Ok(_) && h.streams.len() > 0 && std.sys.Clock.now() < end {
+        if (try h.turn(mut server, 100_000_000)) is .Err(_) { break }
+    }
+    let Host { listener, poll, sockets, .. } = move h
+    std.sys.Net.close_quiet(move listener)
+    std.Vec.drain_with(move sockets) { (move fd: std.os.Fd) -> () => std.sys.Net.close_quiet(move fd) }
+    no_matter(try std.sys.Poll.close(mut poll))
+}
+
+/// For steps on the way out, where nothing can be done any more if they fail.
+priv fn no_matter(_r: Result<(), std.sys.IoError>) {}

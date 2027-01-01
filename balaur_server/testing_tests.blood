@@ -1,0 +1,100 @@
+/// What the tests share: balaur's own client reaches a `Server` in the same program, without sockets and in virtual time.
+namespace balaur_server
+
+priv const T_URL: str = "opc.tcp://mixer.example.com:4840"
+priv const T_URI: str = "urn:mixer.example.com:test"
+
+priv fn t_config() -> ServerConfig {
+    ServerConfig { application_uri: T_URI, product_uri: "urn:test", name: "Test", urls: [T_URL], unsecured: true }
+}
+
+/// The server and the bytes on their way to each client.
+priv struct Hosted {
+    priv server: Server
+    priv down: Vec<Pipe> = []
+}
+
+priv struct Pipe {
+    priv line: u32
+    priv bytes: Vec<u8> = []
+    priv ended: bool = false
+}
+
+priv fn route(mut h: Hosted, move out: Vec<Output>) {
+    for x in move out {
+        match move x {
+            .Send { line, bytes } => {
+                let i = h.down.find_index({ p => p.line == line }) ?? { continue }
+                h.down[i].bytes.append_move(move bytes)
+            }
+            .Close { line } => {
+                let i = h.down.find_index({ p => p.line == line }) ?? { continue }
+                h.down[i].ended = true
+            }
+        }
+    }
+}
+
+/// Lets a test look at the server.
+priv service Peephole {
+    fn lines() -> u64
+}
+
+priv fn t_hosted(server: Server) -> std.sync.Shared<std.sync.Mutex<Hosted>> { std.sync.Shared.new_mutex(Hosted { server: server.clone() }) }
+
+priv layer ServerLink(move server: Server): balaur.Link, Peephole
+    needs { balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let state: std.sync.Shared<std.sync.Mutex<Hosted>> = t_hosted(server)
+
+    fn lines() -> u64 { state.with_mutex { mut h => h.server.lines() } }
+
+    fn connect(_host: str, _port: u16, _deadline_ns: u64) -> balaur.Wire fails { balaur.LinkError } {
+        let now = clock()
+        balaur.Wire.handle(state.with_mutex { mut h =>
+            let out: Vec<Output> = []
+            let line = h.server.connect(now, mut out)
+            h.down.push(Pipe { line })
+            route(mut h, move out)
+            line.to_u64()
+        })
+    }
+
+    fn turn(wire: balaur.Wire, out: [u8], mut into: std.bytes.Bytes, max: u64, deadline_ns: u64) -> balaur.Turn fails { balaur.LinkError } {
+        let now = clock()
+        let line = (wire.number() ?? 0).to_u32()
+        let sent = out.to_vec()
+        let (got, ended, next) = state.with_mutex { mut h =>
+            let done: Vec<Output> = []
+            if sent.len() > 0 { h.server.receive(now, line, sent.clone(), mut done) }
+            h.server.tick(now, mut done)
+            route(mut h, move done)
+            let got: Vec<u8> = []
+            let ended = true
+            if h.down.find_index({ p => p.line == line }) is .Some(i) {
+                let n = std.num.min<u64>(max, h.down[i].bytes.len())
+                got = h.down[i].bytes[0..n].to_vec()
+                h.down[i].bytes.drop_front(n)
+                ended = h.down[i].ended && h.down[i].bytes.len() == 0
+            }
+            (got, ended, h.server.next_deadline())
+        }
+        into.push_bytes(got)
+        if sent.len() > 0 || got.len() > 0 || ended { return balaur.Turn { sent: sent.len(), received: got.len(), ended } }
+        // Far enough to be past every timeout.
+        let until = std.num.min<u64>(std.num.min<u64>(next ?? std.u64.MAX, deadline_ns), now.ns + 3_600_000_000_000)
+        if until > now.ns { std.sys.Clock.sleep(std.time.nanos(until - now.ns)) }
+        balaur.Turn { sent: 0, received: 0, ended: false }
+    }
+
+    fn close(move wire: balaur.Wire) {
+        let line = (wire.number() ?? 0).to_u32()
+        let now = clock()
+        state.with_mutex { mut h =>
+            let out: Vec<Output> = []
+            h.server.lose(now, line, mut out)
+            h.down.retain({ p => p.line != line })
+            route(mut h, move out)
+        }
+        wire.end()
+    }
+}

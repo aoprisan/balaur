@@ -1,0 +1,96 @@
+/// The server as a state machine: configuration, discovery, and what happens to lines.
+namespace balaur_server
+
+priv fn t_server(config: ServerConfig) -> Server fails { ConfigError } {
+    provide { balaur.UaCrypto.Unsupported, std.sys.Random.Fixed } { Server.new(config)? }
+}
+
+test "a configuration that can't work is refused" {
+    let wrong: Vec<(ServerConfig, ConfigError)> = []
+    let c = t_config(); c.application_uri = ""; wrong.push((c, .NoUri))
+    let c = t_config(); c.urls = []; wrong.push((c, .NoUrl))
+    let c = t_config(); c.urls.push("http://x"); wrong.push((c, .BadUrl))
+    let c = t_config(); c.unsecured = false; wrong.push((c, .NoEndpoint))
+    let c = t_config(); c.securities = [balaur.ChannelSecurity { policy: .None }]; wrong.push((c, .NoEndpoint))
+    let c = t_config(); c.securities = [balaur.ChannelSecurity { policy: .Basic256Sha256 }]; wrong.push((c, .NoCertificate))
+    let c = t_config(); c.max_connections = 0; wrong.push((c, .BadLimit))
+    let c = t_config(); c.channel.max_chunks = 0; wrong.push((c, .BadLimit))
+    for (config, why) in wrong { assert (try t_server(config)) is .Err(e) && e == why }
+    let _ = t_server(t_config())?
+}
+
+test "balaur's client gets the endpoints, and finds the server" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Random.Fixed, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody } {
+        let config = t_config()
+        config.urls.push("opc.tcp://10.0.0.7:4840/x")
+        provide { ServerLink(t_server(config)?) } {
+            for (used, url) in [(T_URL, T_URL), ("opc.tcp://MIXER.example.com", T_URL), ("opc.tcp://10.0.0.7:4840", "opc.tcp://10.0.0.7:4840/x"), ("opc.tcp://other:1", T_URL)] {
+                let found = balaur.get_endpoints(used, balaur.SessionConfig {})?
+                assert found.len() == 1
+                assert found[0].endpoint_url == .Some(url.clone()) && found[0].security_mode == .None
+                assert found[0].server.application_uri == .Some(T_URI) && found[0].server_certificate is .None
+                let servers = balaur.find_servers(used, balaur.SessionConfig {})?
+                assert servers.len() == 1 && servers[0] == found[0].server
+            }
+            assert Peephole.lines() == 0
+        }
+    }
+}
+
+/// Opens a channel without security on a new line, and gives its number.
+priv fn t_line(mut s: Server, mut out: Vec<Output>) -> u32 {
+    provide { balaur.UaCrypto.Unsupported, balaur.Trust.Nobody } { s.connect(balaur.Now { ns: 0 }, mut out) }
+}
+
+test "the oldest line makes room for a new one" {
+    let config = t_config()
+    config.max_connections = 3
+    let s = t_server(config)?
+    let out: Vec<Output> = []
+    let first = t_line(mut s, mut out)
+    for _ in 0..2 { t_line(mut s, mut out) }
+    assert out.len() == 0 && s.lines() == 3
+    t_line(mut s, mut out)
+    assert out.len() == 2 && out[0] is .Send { line, .. } && line == first && out[1] == .Close { line: first }
+    assert s.lines() == 3 && line_at(s, first) is .None
+}
+
+priv fn t_call(body: Vec<u8>) -> Vec<u8> fails { ConfigError } {
+    let s = t_server(t_config())?
+    handle(mut s, balaur.Now { ns: 0 }, 0, body.clone())
+}
+
+test "what the server doesn't know or can't read gets a fault with the request's handle" {
+    let request = balaur.ua.GetEndpointsRequest { request_header: balaur.ua.RequestHeader { request_handle: 77 } }
+    let good = balaur.encode_message(request, balaur.Limits {})?
+    // AddNodes, by its number in NodeIds.csv. It starts like every request.
+    let unknown = good.clone()
+    unknown[2] = (488u16 & 0xff).to_u8()
+    unknown[3] = (488u16 >> 8).to_u8()
+    let longer = good.clone()
+    longer.push(1)
+    for (body, handle, status) in [
+        (unknown, 77u32, balaur.status.BAD_SERVICE_UNSUPPORTED), (longer, 77, balaur.status.BAD_DECODING_ERROR),
+        (good[0..good.len() - 1].to_vec(), 77, balaur.status.BAD_DECODING_ERROR), (good[0..9].to_vec(), 0, balaur.status.BAD_DECODING_ERROR),
+        ([], 0, balaur.status.BAD_DECODING_ERROR),
+    ] {
+        let f: balaur.ua.ServiceFault = balaur.decode_message(t_call(body)?, balaur.Limits {})?
+        assert f.response_header.request_handle == handle && f.response_header.service_result == status
+    }
+}
+
+test "endpoints are filtered by transport, servers by their URI" {
+    let s = t_server(t_config())?
+    let call = Call { now: balaur.Now { ns: 0 }, line: 0, header: balaur.ua.RequestHeader {} }
+    let lists: Vec<(Vec<Option<str>>, u64)> = [([.Some(TRANSPORT_PROFILE)], 1), ([.Some("http://opcfoundation.org/UA-Profile/Transport/https-uabinary")], 0), ([], 1)]
+    for (uris, n) in lists {
+        let q = balaur.ua.GetEndpointsRequest { profile_uris: .Some(uris.clone()) }
+        let a: balaur.ua.GetEndpointsResponse = balaur.decode_message(get_endpoints(s, call, q)?, balaur.Limits {})?
+        assert (a.endpoints ?? []).len() == n
+    }
+    for (uri, n) in [(T_URI, 1u64), ("urn:other", 0)] {
+        let q = balaur.ua.FindServersRequest { server_uris: .Some([.Some(uri.clone())]) }
+        let a: balaur.ua.FindServersResponse = balaur.decode_message(find_servers(s, call, q)?, balaur.Limits {})?
+        assert (a.servers ?? []).len() == n
+    }
+}

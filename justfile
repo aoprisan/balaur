@@ -45,6 +45,10 @@ check-timing:
 interop *servers:
     interop/run.sh {{servers}}
 
+# The server of this workspace against clients of others (after `just interop asyncua open62541`)
+interop-server:
+    interop/serve.sh
+
 # Build the examples outside of this workspace, with the README's package.blood and the last commit from GitHub
 outside:
     interop/outside.sh
