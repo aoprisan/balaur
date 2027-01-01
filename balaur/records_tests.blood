@@ -202,7 +202,7 @@ test "hostile definitions and values are limited" {
 /// Looking at all fields for each of many small unions would take far longer than a test may.
 test "a wide union costs no more per element than a narrow one" {
     let fields: Vec<balaur.ua.StructureField> = []
-    for i in 0..50_000 { fields.push(r_field("F$i", NodeId.numeric(0, 3), -1)) }
+    for i in 0..MAX_FIELDS { fields.push(r_field("F$i", NodeId.numeric(0, 3), -1)) }
     let b = r_book([r_type(1, .Union, fields)?, r_type(2, .Structure, [r_field("List", r_id(1), 1)])?])
     let raw = std.bytes.Bytes.new()
     raw.push_u32_le(200_000)
@@ -289,8 +289,9 @@ test "older servers name their enumerations in properties" {
 }
 
 test "learning that breaks off leaves nothing half known" {
-    // Each request of learning in turn: references to encodings, then definitions and supertypes, level by level.
-    for k in 0..5u64 {
+    // Each request of learning in turn: references to encodings, then definitions, supertypes and properties, level by level.
+    let broke: u64 = 0
+    for k in 0..6u64 {
         let config = ToyConfig { types: r_types()?, mischief: .Some((3 + k, .Fault(balaur.status.BAD_TIMEOUT.code))) }
         provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config) } {
             let value = r_book(r_types()?).encode(r_outer(), Limits {})?
@@ -298,12 +299,19 @@ test "learning that breaks off leaves nothing half known" {
             let book = TypeBook.new()
             let first = try s.learn_values(mut book, [.ExtensionObject(value.clone())])
             let between = book.entries.len()
+            let bytes = book.bytes
             let second = try s.learn_values(mut book, [.ExtensionObject(value.clone())])
             let _ = s.close()
-            assert first is .Err(.Fault(_)) && between == 1 && second == .Ok(())
+            // Without the properties only names are missing.
+            if first is .Err(e) {
+                broke += 1
+                assert e is .Fault(_) && between == 1 && bytes == 0
+            }
+            assert second == .Ok(())
             assert book.decode(value, Limits {})? == r_outer()
         }
     }
+    assert "$broke" == "5"
 }
 
 test "a session learns the types of a value, and what's inside them" {
@@ -325,5 +333,68 @@ test "a session learns the types of a value, and what's inside them" {
         assert after == before + 1
         assert r_result(book, r_raw(99, [])) == "unknown ns=2;i=199" && r_result(book, r_raw(12, [0, 0, 0, 0, 7, 0, 0, 0])) == "ok"
         assert !book.knows(r_id(13)) && !book.knows(r_id(99)) && book.name_of(r_id(4), 0) == .Some("Fast")
+    }
+}
+
+test "a definition with the same name twice, or without one, isn't used" {
+    let int = NodeId.numeric(0, 6)
+    for name in ["X", ""] {
+        let b = r_book([r_type(1, .Union, [r_field(name, int, -1), r_field(name, int, -1)])?])
+        assert !b.knows(r_id(1))
+    }
+    let fields: Vec<balaur.ua.StructureField> = []
+    for i in 0..MAX_FIELDS + 1 { fields.push(r_field("F$i", int, -1)) }
+    assert !r_book([r_type(1, .Structure, fields)?]).knows(r_id(1))
+}
+
+test "a long id of an option set counts for each element" {
+    let long = ""
+    for _ in 0..16_000 { long.push("a") }
+    let id = NodeId { namespace_index: 2, id: .Text(.Some(long)) }
+    let bits = ToyType { id: id.clone(), parent: NodeId.numeric(0, balaur.ids.OPTION_SET) }
+    let b = r_book([bits, r_type(2, .Structure, [r_field("L", id, 1)])?])
+    let n: u32 = 20_000
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_le(n)
+    for _ in 0..n { raw.push_u32_le(0xffff_ffff); raw.push_u32_le(0xffff_ffff) }
+    let read = try b.decode(r_raw(2, std.bytes.Bytes.into_vec(move raw)), Limits {})
+    assert read is .Err(.Decode(DecodeError { fault: .TooManyElements, .. }))
+}
+
+test "a wide structure is written in linear time" {
+    let fields: Vec<balaur.ua.StructureField> = []
+    for i in 0..MAX_FIELDS { fields.push(r_field("F$i", NodeId.numeric(0, 3), -1)) }
+    // Many of them, so that looking for each field from the start would be over a billion steps.
+    let b = r_book([r_type(1, .Structure, fields)?, r_type(2, .Structure, [r_field("All", r_id(1), 1)])?])
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_le(100)
+    for _ in 0..100 * MAX_FIELDS { raw.push_byte(7) }
+    let x = r_raw(2, std.bytes.Bytes.into_vec(move raw))
+    assert b.encode(b.decode(x, Limits {})?, Limits {})? == x
+    // Another order is fine, too.
+    let one = b.decode(r_raw(1, std.bytes.of_str("a".repeat(MAX_FIELDS))), Limits {})?
+    let mixed = one.clone()
+    mixed.fields.reverse()
+    assert b.encode(mixed, Limits {})? == b.encode(one, Limits {})?
+}
+
+test "one list of names that can't be read costs only itself" {
+    let long = ""
+    for _ in 0..2000 { long.push("a") }
+    let enumeration = NodeId.numeric(0, balaur.ids.ENUMERATION)
+    let types = r_types()?
+    for (n, text) in [(60u32, "Off"), (61, "$long"), (62, "On")] {
+        let texts = Variant.array(.LocalizedText(.Some([LocalizedText { locale: .Some("en"), text: .Some(text.clone()) }])))
+        types.push(ToyType { id: r_id(n), parent: enumeration.clone(), property: .Some(("EnumStrings", texts)) })
+    }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { types }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig { channel: ChannelConfig { limits: Limits { max_string: 1000 } } })?
+        let b = TypeBook.new()
+        let learned = try s.learn_types(mut b, [r_id(10), r_id(60), r_id(61), r_id(62)])
+        let _ = s.close()
+        assert learned == .Ok(()) && b.knows(r_id(10)) && b.knows(r_id(61)) && b.name_of(r_id(61), 0) is .None
+        assert b.name_of(r_id(60), 0) == .Some("Off") && b.name_of(r_id(62), 0) == .Some("On")
+        let kept = b.entries.get(r_id(60))?
+        assert kept.names[0].display_name.locale is .None
     }
 }

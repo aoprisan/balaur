@@ -32,7 +32,7 @@ Structures that only the server knows are shown with their fields by `browse`; [
 blood run examples.write.main -- opc.tcp://localhost:4840 /2:Hall/2:Pump Speed=2.5 Mode=Service
 ```
 
-It changes two fields of a structure. For other variables, give just the value: it's sent in the type that the variable wants.
+It changes two fields of a structure. For other variables, give just the value, or all values of an array: they're sent in the type that the variable wants.
 
 ```sh
 mkdir me && OPCUA_PASSWORD=... blood run examples.secure.main -- opc.tcp://localhost:4840 me miha

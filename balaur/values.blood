@@ -71,6 +71,44 @@ pub fn TypeBook.parse(book: TypeBook, data_type: NodeId, text: str) -> Variant f
     parsed ?? { fail .WrongText }
 }
 
+/// Reads an array of one dimension, with one text for each element.
+pub fn TypeBook.parse_array(book: TypeBook, data_type: NodeId, texts: [str]) -> Variant fails { TextError } {
+    let all: Vec<Variant> = []
+    for t in texts { all.push(book.parse(data_type, t)?) }
+    let type_id = match type_kind(book, data_type) {
+        .Some(.Builtin(n)) => n
+        _ => fail .NoSimpleType(data_type.clone())
+    }
+    let values: Elements = match type_id {
+        1 => .Boolean(gather(all, { v => if v is .Boolean(x) { .Some(x) } else { .None } }))
+        2 => .SByte(gather(all, { v => if v is .SByte(x) { .Some(x) } else { .None } }))
+        3 => .Byte(gather(all, { v => if v is .Byte(x) { .Some(x) } else { .None } }))
+        4 => .Int16(gather(all, { v => if v is .Int16(x) { .Some(x) } else { .None } }))
+        5 => .UInt16(gather(all, { v => if v is .UInt16(x) { .Some(x) } else { .None } }))
+        6 => .Int32(gather(all, { v => if v is .Int32(x) { .Some(x) } else { .None } }))
+        7 => .UInt32(gather(all, { v => if v is .UInt32(x) { .Some(x) } else { .None } }))
+        8 => .Int64(gather(all, { v => if v is .Int64(x) { .Some(x) } else { .None } }))
+        9 => .UInt64(gather(all, { v => if v is .UInt64(x) { .Some(x) } else { .None } }))
+        10 => .Float(gather(all, { v => if v is .Float(x) { .Some(x) } else { .None } }))
+        11 => .Double(gather(all, { v => if v is .Double(x) { .Some(x) } else { .None } }))
+        12 => .Text(gather(all, { v => if v is .Text(x) { .Some(x.clone()) } else { .None } }))
+        13 => .DateTime(gather(all, { v => if v is .DateTime(x) { .Some(x) } else { .None } }))
+        14 => .Guid(gather(all, { v => if v is .Guid(x) { .Some(x) } else { .None } }))
+        15 => .ByteString(gather(all, { v => if v is .ByteString(x) { .Some(x.clone()) } else { .None } }))
+        17 => .NodeId(gather(all, { v => if v is .NodeId(x) { .Some(x.clone()) } else { .None } }))
+        20 => .QualifiedName(gather(all, { v => if v is .QualifiedName(x) { .Some(x.clone()) } else { .None } }))
+        21 => .LocalizedText(gather(all, { v => if v is .LocalizedText(x) { .Some(x.clone()) } else { .None } }))
+        _ => fail .NoSimpleType(data_type.clone())
+    }
+    Variant.array(move values)
+}
+
+priv fn gather<T>(all: [Variant], pick: fn(Variant) -> Option<T>) -> Option<Vec<T>> {
+    let out: Vec<T> = []
+    for v in all { if pick(v) is .Some(x) { out.push(x) } }
+    .Some(out)
+}
+
 /// True if a number was too large for its type.
 priv fn is_overflow(x: f64, text: str) -> bool { (x > std.f64.MAX || x < -std.f64.MAX) && !std.text.lower(text).contains("inf") }
 

@@ -23,7 +23,13 @@ pub fn nodes(mut s: balaur.Session, texts: [str]) -> Vec<balaur.NodeId>
     for i in 0..found.len() {
         let targets = found[i].targets ?? []
         if targets.len() == 0 { fail NotFound { why: "${texts[places[i]]}: ${found[i].status_code}" } }
-        out[places[i]] = targets[0].target_id.node.clone()
+        if targets.len() > 1 { fail NotFound { why: "${texts[places[i]]}: ${targets.len()} nodes have this path" } }
+        let t = targets[0].clone()
+        // The same id means another node there.
+        if t.remaining_path_index != balaur.PATH_COMPLETE || t.target_id.server_index != 0 || t.target_id.namespace_uri is .Some(_) {
+            fail NotFound { why: "${texts[places[i]]}: the path leads to another server" }
+        }
+        out[places[i]] = t.target_id.node
     }
     out
 }

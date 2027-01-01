@@ -38,3 +38,21 @@ test "enumerations take their names, and types of the server their base" {
     assert (try b.parse(r_id(1), "green")) is .Err(.WrongText)
     for n in [10u32, 4, 99] { assert (try b.parse(r_id(n), "1")) == .Err(.NoSimpleType(r_id(n))) }
 }
+
+test "arrays from text, in every type that a single value has" {
+    for (type_id, text) in [
+        (1u32, "true"), (2, "-5"), (3, "5"), (4, "-5"), (5, "5"), (6, "-5"), (7, "5"), (8, "-5"), (9, "5"), (10, "1.5"), (11, "-2.5"), (12, ""),
+        (13, "2027-01-31T12:00:00Z"), (14, "72962b91-fa75-4ae6-8d28-b404dc7daf63"), (15, "AQI="), (17, "ns=2;s=Pump"), (20, "2:Pump"), (21, "hot"),
+    ] {
+        let id = NodeId.numeric(0, type_id)
+        let array = TypeBook.new().parse_array(id, [text.clone(), text.clone()])?
+        assert "$type_id ${array.data_type()}" == "$type_id ${Option<NodeId>.Some(id.clone())}"
+        let .Array(a) = array else { assert false; return }
+        assert "$type_id ${a.values.len()}" == "$type_id 2"
+        assert TypeBook.new().parse_array(id, [])?.data_type() == .Some(id)
+    }
+    let b = r_book(r_types()?)
+    assert b.parse_array(r_id(1), ["Green", "0"])? == Variant.array(.Int32(.Some([1, 0])))
+    assert (try b.parse_array(r_id(1), ["Green", "green"])) is .Err(.WrongText)
+    for n in [10u32, 4, 99] { assert (try b.parse_array(r_id(n), [])) == .Err(.NoSimpleType(r_id(n))) }
+}
