@@ -208,7 +208,7 @@ Done, except for the Compliance Test Tool, which nobody here has. So whether the
 - If the client names the type's method, but the object has one of its own with the same name, that one runs, with its own rights.
 - **Not there:** optional arguments (HasOptionalInputArgumentDescription), diagnostic texts, and the standard's own methods on the Server object, such as GetMonitoredItems.
 
-### S7: events and alarms
+### S7: events and alarms (0.7.0)
 
 - [x] Events from the program, with filters, through all objects above their source
 - [x] Alarms: acknowledge, confirm, comment, switch off and on, and ConditionRefresh

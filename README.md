@@ -68,7 +68,7 @@ A tank that fills and empties, for everybody on this computer. `examples.call.ma
 Without security, `balaur` is enough:
 
 ```sh
-blood pkg add github:aoprisan/balaur@v0.6.0 --path=balaur --caps Clock,Net,Random
+blood pkg add github:aoprisan/balaur@v0.7.0 --path=balaur --caps Clock,Net,Random
 ```
 
 For encrypted connections, or a server, write the packages into `package.blood` and run `blood pkg lock`:
@@ -80,10 +80,10 @@ Package {
     // Lets functions outside of `main` provide `balaur_awslc.AwsLc`.
     ffi: Ffi { symbols: [] }
     deps: [
-        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.6.0", path: "balaur" }, caps: [.Clock, .Net, .Random] },
-        Dep { name: "balaur_server", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.6.0", path: "balaur_server" }, caps: [.Clock, .Net, .Random] },
-        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.6.0", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
-        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.6.0", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
+        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.7.0", path: "balaur" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_server", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.7.0", path: "balaur_server" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.7.0", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.7.0", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
     ]
     grants: [Grant { via: ["balaur_certs", "tls"], source: .Blood, caps: [.Fs] }]
 }
@@ -91,7 +91,7 @@ Package {
 
 v0.1.0 doesn't work as a dependency: it didn't declare the capabilities that it needs.
 
-Not released yet:
+New in 0.7.0:
 
 - The server has events and alarms: `Server.report`, `add_alarm` and `set_alarm`, see [server](docs/server.md).
 
