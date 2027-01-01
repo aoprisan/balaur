@@ -151,13 +151,34 @@ priv fn use_session(mut s: balaur.Session, level: str) needs { balaur.Link, bala
     read_part(mut s, level)?
 }
 
+/// asyncua knows a second server, which registers itself a moment after the first has started. The others know only themselves.
+priv fn exercise_discovery(url: str, config: balaur.SessionConfig) needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let want: u64 = if url.ends_with("/asyncua") { 2 } else { 1 }
+    let servers = balaur.find_servers(url, config) catch { e => fail broken("servers", "$e") }
+    for _ in 0..50 {
+        if servers.len() >= want { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+        servers = balaur.find_servers(url, config) catch { e => fail broken("servers", "$e") }
+    }
+    if servers.len() != want { fail broken("servers", "$servers") }
+    if want == 1 { say("servers: ok, only ${servers[0].application_uri ?? "?"}"); return }
+    for x in servers {
+        if x.application_uri != .Some("urn:balaur:plant") { continue }
+        let urls = x.discovery_urls ?? []
+        let there = if urls.len() > 0 { urls[0].clone() ?? "" } else { "" }
+        let s = balaur.Session.open(there, .Anonymous, config) catch { e => fail broken("the server that was found", "$e") }
+        s.close() catch { e => fail broken("close the session", "$e") }
+        say("servers: ok, 2, and a session with the other one at $there")
+        return
+    }
+    fail broken("servers", "$servers")
+}
+
 priv fn exercise_session(url: str, level: str) needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     let config = balaur.SessionConfig { session_name: .Some("balaur interop") }
     let endpoints = balaur.get_endpoints(url, config) catch { e => fail broken("endpoints", "$e") }
     say("endpoints: ok, ${endpoints.len()}")
-    let servers = balaur.find_servers(url, config) catch { e => fail broken("servers", "$e") }
-    if servers.len() != 1 { fail broken("servers", "$servers") }
-    say("servers: ok, only ${servers[0].application_uri ?? "?"}")
+    exercise_discovery(url, config)?
     let s = balaur.Session.open(url, .Anonymous, config) catch { e => fail broken("open a session", "$e") }
     let result = try use_session(mut s, level)
     let closed = s.close()

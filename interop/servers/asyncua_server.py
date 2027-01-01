@@ -78,7 +78,14 @@ async def main():
     for uri, value in [("urn:balaur:other", 2)] * (len(sys.argv) > 3) + [("urn:balaur:moving", 1)]:
         index = await server.register_namespace(uri)
         await numbers.add_variable_with_id(ua.NodeId("Moving", index), ua.QualifiedName("Moving", index), ua.Variant(value, ua.VariantType.Int32))
-    async with server:
+    # A second server, which the first one learns about as a discovery server would.
+    plant = Server()
+    await plant.init()
+    await plant.set_application_uri("urn:balaur:plant")
+    plant.set_endpoint(f"opc.tcp://127.0.0.1:{int(sys.argv[1]) + 10}/plant")
+    plant.set_security_policy([ua.SecurityPolicyType.NoSecurity])
+    async with server, plant:
+        await plant.register_to_discovery(f"opc.tcp://127.0.0.1:{sys.argv[1]}/asyncua", 0)
         await asyncio.Event().wait()
 
 
