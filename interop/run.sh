@@ -239,7 +239,7 @@ exercise() { # name
     cat "$work/$1-channel.txt" "$work/$1-session.txt" "$work/$1-secure.txt"
     # It listens on all addresses. Containers often have no IPv6.
     if [ "$1" = open62541 ]; then
-        if [ -s /proc/net/if_inet6 ]; then
+        if grep -q "^0*1 " /proc/net/if_inet6 2> /dev/null; then
             echo "over IPv6:"
             timeout 60 "$work/client" "opc.tcp://[::1]:$port" channel "$seconds" || result=1
         else
