@@ -63,7 +63,8 @@ One session writes a variable, another watches it, with an interval of 100 ms:
    its value changes three times: then only the newest value arrives.
    Milo sometimes sent its last sample from before the pause once more, and then the newest.
 4. Ten changes in one interval with a queue of three. open62541 marked the overflow.
-5. Six changes with an absolute deadband of 5, of which only the three larger ones may arrive.
+5. Six changes with an absolute deadband of 5, of which only the three larger ones may arrive. On
+   open62541 also five percent of a variable with a range from 0 to 200, where 10, 18, 21, 30, 32 becomes 10, 21, 32.
 6. Changes for 9 s without a sign of life from the watching session, longer than its timeout, then
    `reconnect`. The session was gone on all three, and the subscription couldn't be transferred, so it was
    created anew. asyncua's source shows that it refuses anonymous users. For the other two it isn't known

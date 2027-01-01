@@ -85,6 +85,36 @@ priv fn pause(mut p: Pair, key: balaur.Subscription, handle: u32, node: balaur.N
     expect("after the pause", values_to(mut p.watcher, 19)?, "19 ")?
 }
 
+/// Where a server has the variable 1:Load, from 0 to 200, 5 percent are 10.
+priv fn percentage(mut p: Pair) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let path = path_to("1:Numbers/1:Load")?
+    let found = p.writer.translate([path]) catch { e => fail broken("percentage", "$e") }
+    if found[0].status_code.is_bad() { return }
+    let targets = found[0].targets ?? []
+    if targets.len() != 1 { fail broken("percentage", "$found") }
+    let node = targets[0].target_id.node.clone()
+    let key = p.watcher.subscribe(FAST) catch { e => fail broken("subscribe", "$e") }
+    let item = balaur.watch(node)
+    item.filter = balaur.percent_deadband(5.0)
+    let writes: Vec<f64> = [10.0, 18.0, 21.0, 30.0, 32.0]
+    let start = p.writer.write_value(node, .Double(writes[0])) catch { e => fail broken("percentage", "$e") }
+    let made = p.watcher.monitor(key, [item]) catch { e => fail broken("percentage", "$e") }
+    if !start.is_good() || !made[0].status.is_good() { fail broken("percentage", "$start, $made") }
+    let got: Vec<f64> = []
+    for w in writes {
+        let _ = p.writer.write_value(node, .Double(w)) catch { e => fail broken("percentage", "$e") }
+        let until = std.sys.Clock.now() + 400_000_000
+        while std.sys.Clock.now() < until {
+            let notice = p.watcher.next_notice(100) catch { e => fail broken("percentage", "$e") }
+            if notice is .Some(.Data(d)) { for v in d.values { if v.value.value is .Double(x) { got.push(x) } } }
+        }
+    }
+    p.watcher.unsubscribe([key]) catch { e => fail broken("unsubscribe", "$e") }
+    let wanted: Vec<f64> = [10.0, 21.0, 32.0]
+    if got != wanted { fail broken("percentage", "got $got") }
+    say("percent deadband: ok, $got of $writes")
+}
+
 priv fn use_pair(mut p: Pair, level: str, who: balaur.Identity) -> balaur.Fate
     needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
     let node = find(mut p.writer, level)?
@@ -161,6 +191,8 @@ priv fn use_pair(mut p: Pair, level: str, who: balaur.Identity) -> balaur.Fate
     let refused = p.watcher.monitor(key, [item]) catch { e => fail broken("monitor with a percentage", "$e") }
     p.watcher.unsubscribe([key]) catch { e => fail broken("unsubscribe", "$e") }
     say("deadband: ok; a percentage of a variable without a range: ${refused[0].status}")
+
+    percentage(mut p)?
 
     // Away until the session has ended, but not the subscription.
     watch(mut p.watcher, node, 10)?

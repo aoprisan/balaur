@@ -553,7 +553,7 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
         let asked = q.requested_max_references_per_node.to_u64()
         let page = if asked == 0 { t.config.page } else { std.num.min<u64>(asked, t.config.page) }
         let results: Vec<balaur.ua.BrowseResult> = []
-        for i in items { results.push(if i.browse_direction == .Inverse { toy_source(t, i) } else { toy_page(mut t, t_num(i.node_id), 0, page) }) }
+        for i in items { results.push(if i.browse_direction == .Inverse { toy_source(t, i) } else if i.reference_type_id == NodeId.numeric(0, balaur.ids.HAS_PROPERTY) { toy_properties(t, i.node_id) } else { toy_page(mut t, t_num(i.node_id), 0, page) }) }
         shorten(mut results, m)
         return t_encoded(balaur.ua.BrowseResponse { response_header: header, results: .Some(results) })
     }
@@ -617,6 +617,7 @@ priv fn t_u32(raw: [u8]) -> u32 {
 
 priv fn toy_read(t: Toy, node: NodeId) -> DataValue {
     if node.namespace_index == 9 { return DataValue { status: balaur.status.BAD_NODE_ID_UNKNOWN } }
+    if node.namespace_index == 7 && t.config.types[t_num(node)].property is .Some((_, v)) { return DataValue { value: v.clone() } }
     let l = t.config.limits
     let limit: Option<u32> = if node.namespace_index != 0 { .None } else {
         match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), 11711 => .Some(l.register), 11714 => .Some(l.monitored_items), _ => .None }
@@ -659,11 +660,24 @@ priv struct ToyType {
     priv parent: NodeId
     priv definition: Variant = .Empty
     priv encoding: NodeId = NodeId {}
+    priv property: Option<(str, Variant)> = .None
 }
 
 priv fn toy_definition(t: Toy, node: NodeId) -> DataValue {
     for x in t.config.types { if x.id == node && !(x.definition is .Empty) { return DataValue { value: x.definition.clone() } } }
     DataValue { status: balaur.status.BAD_ATTRIBUTE_ID_INVALID }
+}
+
+/// The property of the type at `k` is the node `k` in namespace 7.
+priv fn toy_properties(t: Toy, node: NodeId) -> balaur.ua.BrowseResult {
+    let references: Vec<balaur.ua.ReferenceDescription> = []
+    for k in 0..t.config.types.len() {
+        if t.config.types[k].id == node && t.config.types[k].property is .Some((name, _)) {
+            let id = ExpandedNodeId { node: NodeId.numeric(7, k.to_u32()) }
+            references.push(balaur.ua.ReferenceDescription { node_id: id, browse_name: QualifiedName.new(0, name) })
+        }
+    }
+    balaur.ua.BrowseResult { references: .Some(references) }
 }
 
 /// Where a reference to a data type or an encoding comes from.

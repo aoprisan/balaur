@@ -2895,6 +2895,32 @@ impl balaur.Structure for EnumDefinition {
 }
 
 @derive(Eq, Show)
+pub struct EnumValueType {
+    pub value: i64 = 0
+    pub display_name: balaur.LocalizedText = balaur.LocalizedText {}
+    pub description: balaur.LocalizedText = balaur.LocalizedText {}
+}
+
+impl balaur.Codec for EnumValueType {
+    fn encode(x: EnumValueType, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.value, mut e)?
+        balaur.Codec.encode(x.display_name, mut e)?
+        balaur.Codec.encode(x.description, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> EnumValueType fails { balaur.DecodeError } {
+        let out = EnumValueType {}
+        out.value = balaur.Codec.decode(mut d)?
+        out.display_name = balaur.Codec.decode(mut d)?
+        out.description = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for EnumValueType {
+    fn binary_id() -> u32 { 8251 }
+}
+
+@derive(Eq, Show)
 pub struct FindServersRequest {
     pub request_header: RequestHeader = RequestHeader {}
     pub endpoint_url: Option<str> = .None

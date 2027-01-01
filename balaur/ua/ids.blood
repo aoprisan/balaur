@@ -20,6 +20,7 @@ pub const BASE_DATA_TYPE: u32 = 24
 pub const NUMBER: u32 = 26
 pub const U_INTEGER: u32 = 28
 pub const ENUMERATION: u32 = 29
+pub const SERVER_STATE: u32 = 852
 pub const DECIMAL: u32 = 50
 pub const OPTION_SET: u32 = 12755
 pub const UNION: u32 = 12756

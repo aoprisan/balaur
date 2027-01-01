@@ -2,7 +2,7 @@
  * The second argument is a folder with its certificate and key, server.der and server.key, and with
  * trusted/client.der, the client that it lets in. It knows one user: user, with password1, or with the
  * certificate trusted/user.der.
- * Under Objects it has 1:Numbers with the Int32 variable 1:Level, the array 1:Series and the structure 1:Pump, of a
+ * Under Objects it has 1:Numbers with the Int32 variable 1:Level, the array 1:Series, 1:Load with a range and the structure 1:Pump, of a
  * type that only this server has, without a node for its encoding. All can be written. Its limits are low, so that a client has to split its requests. */
 #include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/server.h>
@@ -76,6 +76,28 @@ static UA_StatusCode add_pump(UA_Server *server, UA_NodeId folder) {
         UA_NS0ID(BASEDATAVARIABLETYPE), pump, NULL, NULL);
 }
 
+/* A Double from 0 to 200, for percent deadbands. */
+static UA_StatusCode add_load(UA_Server *server, UA_NodeId folder) {
+    UA_Double start = 0;
+    UA_VariableAttributes load = UA_VariableAttributes_default;
+    load.displayName = UA_LOCALIZEDTEXT("", "Load");
+    load.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    load.dataType = UA_TYPES[UA_TYPES_DOUBLE].typeId;
+    UA_Variant_setScalar(&load.value, &start, &UA_TYPES[UA_TYPES_DOUBLE]);
+    UA_StatusCode status = UA_Server_addVariableNode(
+        server, UA_NODEID_STRING(1, "Load"), folder, UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Load"),
+        UA_NS0ID(BASEDATAVARIABLETYPE), load, NULL, NULL);
+    if(status != UA_STATUSCODE_GOOD) return status;
+    UA_Range range = {0, 200};
+    UA_VariableAttributes unit = UA_VariableAttributes_default;
+    unit.displayName = UA_LOCALIZEDTEXT("", "EURange");
+    unit.dataType = UA_TYPES[UA_TYPES_RANGE].typeId;
+    UA_Variant_setScalar(&unit.value, &range, &UA_TYPES[UA_TYPES_RANGE]);
+    return UA_Server_addVariableNode(
+        server, UA_NODEID_STRING(1, "LoadRange"), UA_NODEID_STRING(1, "Load"), UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, "EURange"),
+        UA_NS0ID(PROPERTYTYPE), unit, NULL, NULL);
+}
+
 static UA_StatusCode add_nodes(UA_Server *server) {
     UA_NodeId folder = UA_NODEID_STRING(1, "Numbers");
     UA_ObjectAttributes object = UA_ObjectAttributes_default;
@@ -105,6 +127,7 @@ static UA_StatusCode add_nodes(UA_Server *server) {
     status = UA_Server_addVariableNode(
         server, UA_NODEID_STRING(1, "Series"), folder, UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Series"),
         UA_NS0ID(BASEDATAVARIABLETYPE), series, NULL, NULL);
+    if(status == UA_STATUSCODE_GOOD) status = add_load(server, folder);
     return status == UA_STATUSCODE_GOOD ? add_pump(server, folder) : status;
 }
 

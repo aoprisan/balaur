@@ -262,6 +262,32 @@ test "property: random bytes never trap, and what decodes encodes" {
     }
 }
 
+test "older servers name their enumerations in properties" {
+    let texts = Variant.array(.LocalizedText(.Some([LocalizedText.new("Off"), LocalizedText.new("On")])))
+    let values: Vec<ExtensionObject> = []
+    for (n, name) in [(4i64, "Four"), (-1, "Minus")] {
+        values.push(ExtensionObject.from(balaur.ua.EnumValueType { value: n, display_name: LocalizedText.new(name) }, Limits {})?)
+    }
+    let enumeration = NodeId.numeric(0, balaur.ids.ENUMERATION)
+    let types: Vec<ToyType> = [
+        ToyType { id: r_id(1), parent: enumeration.clone(), property: .Some(("EnumStrings", texts.clone())) },
+        ToyType { id: r_id(2), parent: enumeration.clone(), property: .Some(("EnumValues", Variant.array(.ExtensionObject(.Some(values))))) },
+        ToyType { id: r_id(3), parent: NodeId.numeric(0, 7), property: .Some(("OptionSetValues", texts.clone())) },
+        ToyType { id: r_id(4), parent: enumeration.clone(), property: .Some(("EnumStrings", .UInt32(1))) },
+        ToyType { id: r_id(5), parent: enumeration.clone(), property: .Some(("NodeVersion", texts)) },
+    ]
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { types }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let b = TypeBook.new()
+        let learned = try s.learn_types(mut b, [r_id(1), r_id(2), r_id(3), r_id(4), r_id(5)])
+        let _ = s.close()
+        assert learned == .Ok(()) && b.name_of(r_id(1), 1) == .Some("On") && b.parse(r_id(1), "On")? == .Int32(1)
+        assert b.name_of(r_id(2), 4) == .Some("Four") && b.name_of(r_id(2), -1) == .Some("Minus") && b.name_of(r_id(2), 0) is .None
+        assert b.name_of(r_id(3), 0) == .Some("Off") && b.parse(r_id(3), "2")? == .UInt32(2)
+        for n in [4u32, 5] { assert b.knows(r_id(n)) && b.name_of(r_id(n), 0) is .None }
+    }
+}
+
 test "learning that breaks off leaves nothing half known" {
     // Each request of learning in turn: references to encodings, then definitions and supertypes, level by level.
     for k in 0..5u64 {
