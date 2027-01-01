@@ -116,3 +116,6 @@ without saying so. With asyncua the old id led to another variable after such a 
   aggregate. The standard's are in namespace 0.
 - Node ids that the program keeps are its own matter: `Namespaces.moved` translates them, and `Namespaces.parse` and `text_of`
   read and write the form with the URI, `nsu=http://widgets.com/;s=Pump`, which is the one for files.
+
+An id from `register_nodes` has the same trouble, only worse: it belongs to one session (Part 4, 5.9.5). `Session.monitor`
+therefore watches the node that it stands for, so that a subscription made anew doesn't take the alias along.

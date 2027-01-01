@@ -302,12 +302,18 @@ pub fn Session.monitor(mut s: Session, subscription: Subscription, items: [Monit
         s.feed.last_handle += 1
         handles.push(s.feed.last_handle)
     }
+    let wanted: Vec<MonitorItem> = []
+    for x in items {
+        let item = x.clone()
+        if s.aliases.get_view(x.target.node_id) is .Some(node) { item.target.node_id = node.to_owned() }
+        wanted.push(item)
+    }
     let known = s.namespaces.uris.len()
-    if known > 0 && items.any({ x => x.target.node_id.namespace_index.to_u64() >= known }) {
+    if known > 0 && wanted.any({ x => x.target.node_id.namespace_index.to_u64() >= known }) {
         // A refusal isn't a reason not to watch them.
         s.read_namespaces() catch { e => if !is_about_content(e) { fail MonitorError { done: [], error: e } } else { Namespaces {} } }
     }
-    monitor_as(mut s, subscription, items, handles)?
+    monitor_as(mut s, subscription, wanted, handles)?
 }
 
 /// Creates items with the given handles, and keeps those that the server takes.
