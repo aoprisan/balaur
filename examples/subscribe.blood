@@ -14,28 +14,6 @@ priv fn stopped(e: balaur.ClientError) -> Stopped { Stopped { why: "$e" } }
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
 
-/// The nodes that the arguments name. All paths go into one request.
-priv fn nodes(mut s: balaur.Session, texts: [str]) -> Vec<balaur.NodeId>
-    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Stopped } {
-    let out: Vec<balaur.NodeId> = []
-    let paths: Vec<balaur.ua.BrowsePath> = []
-    let places: Vec<u64> = []
-    for t in texts {
-        if t.starts_with("/") {
-            places.push(out.len())
-            paths.push(balaur.parse_path(balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER), t) catch { e => fail Stopped { why: "$t: wrong at ${e.at}" } })
-            out.push(balaur.NodeId {})
-        } else { out.push(balaur.NodeId.parse(t) catch { e => fail Stopped { why: "$t: wrong at ${e.at}" } }) }
-    }
-    let found = s.translate(paths) catch { e => fail stopped(e) }
-    for i in 0..found.len() {
-        let targets = found[i].targets ?? []
-        if targets.len() == 0 { fail Stopped { why: "${texts[places[i]]}: ${found[i].status_code}" } }
-        out[places[i]] = targets[0].target_id.node.clone()
-    }
-    out
-}
-
 priv fn show(notice: balaur.Notice, names: Map<u32, str>) needs { std.sys.Stdio } {
     match notice {
         .Data(change) => for v in change.values {
@@ -56,7 +34,8 @@ priv fn show(notice: balaur.Notice, names: Map<u32, str>) needs { std.sys.Stdio 
 priv fn follow(mut s: balaur.Session, seconds: u64, texts: [str])
     needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Stopped } {
     let items: Vec<balaur.MonitorItem> = []
-    for n in nodes(mut s, texts)? { items.push(balaur.watch(n)) }
+    let nodes = examples.find.nodes(mut s, texts) catch { e => fail Stopped { why: e.why } }
+    for n in nodes { items.push(balaur.watch(n)) }
     let key = s.subscribe() catch { e => fail stopped(e) }
     let names: Map<u32, str> = Map.new()
     let made = s.monitor(key, items) catch { balaur.MonitorError { error, .. } => fail stopped(error) }

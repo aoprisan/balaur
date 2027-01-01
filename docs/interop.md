@@ -50,7 +50,7 @@ After the steps of phase 2, in a session with an anonymous login:
 12. Two elements of an array: write them, read them, one alone, and a range whose end is too high. A range beyond the
     end is `BadIndexRangeNoData` on all three.
 
-The browse example was run against all three.
+The browse and write examples were run against all three.
 
 ## What phase 4 runs
 

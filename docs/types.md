@@ -24,6 +24,9 @@ if read.value is .ExtensionObject(x) {
   the raw `ExtensionObject`.
 - Writing is strict: each field has to be there, once, with exactly the type of the definition.
 
+`book.parse(type, text)` turns text into a value of a type, with the names of enumerations, also for variables that
+aren't structures. `examples/write.blood` uses it.
+
 ## Checked
 
 Against asyncua 3.0.1, open62541 1.5.11 and Milo 1.1.8 (`interop/client/types.blood`): every structure that they show

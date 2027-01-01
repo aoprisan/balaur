@@ -33,6 +33,8 @@ pub fn text_of(v: balaur.Variant) -> str {
         .LocalizedText(x) => if x.text is .Some(t) { t.clone() } else { "(null)" }
         .DateTime(x) => if x.to_timestamp() is .Some(t) { std.time.format_rfc3339(t) } else { "$x" }
         .NodeId(x) => "$x"
+        .Guid(x) => "$x"
+        .QualifiedName(x) => "${x.namespace_index}:${x.name ?? ""}"
         .StatusCode(x) => "$x"
         .ExtensionObject(x) => "$x"
         .Array(a) => "(array of ${a.values.len()})"
