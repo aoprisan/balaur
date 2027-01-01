@@ -124,7 +124,7 @@ experiment only: **don't use it for anything real**. See [phase6](docs/phase6.md
 
 ## Development
 
-Needs Blood 0.0.28 (pinned in `workspace.blood`), Clang 16+ and [just](https://just.systems).
+Needs Blood 0.0.30 (pinned in `workspace.blood`), Clang 16+ and [just](https://just.systems).
 
 ```sh
 just all    # check, test, lint, and compare the generated files
