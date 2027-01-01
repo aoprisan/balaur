@@ -144,3 +144,29 @@ test "a namespace that is missing for a while, one that came late, and a list th
         }
     }
 }
+
+test "a registered node is watched by its own id, which outlives the session" {
+    provide { std.sys.Clock.Test, ToyRandom(7), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig {}) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let done: Result<(), ClientError> = try {
+            let node = NodeId.numeric(1, 4)
+            let alias = s.register_nodes([node.clone()])?[0].clone()
+            assert alias == NodeId.numeric(8, 4)
+            let key = s.subscribe()?
+            s.monitor(key, [watch(alias)]) catch { MonitorError { error, .. } => fail error }
+            assert n_watched() == [node.clone()].to_vec()
+            ToyLog.act(.Restart)
+            s.reconnect(.Anonymous)?
+            assert n_watched() == [node].to_vec()
+            // In this session nobody registered it, so it's an id like any other.
+            s.monitor(key, [watch(alias)]) catch { MonitorError { error, .. } => fail error }
+            assert n_watched() == [alias].to_vec()
+            let again = s.register_nodes([NodeId.numeric(1, 4)])?
+            s.unregister_nodes(again)?
+            s.monitor(key, [watch(again[0].clone())]) catch { MonitorError { error, .. } => fail error }
+            assert n_watched() == again
+        }
+        let _ = s.close()
+        assert done == .Ok(())
+    }
+}

@@ -124,6 +124,8 @@ pub linear struct Session {
     priv last_request: u64
     priv limits: OperationLimits
     priv namespaces: Namespaces
+    /// What `register_nodes` gave, and for which nodes. Only for this session.
+    priv aliases: Map<NodeId, NodeId>
     /// Requests whose answers nobody needs.
     priv loose: Vec<Ticket>
     /// As typed by the caller.
@@ -234,6 +236,7 @@ priv fn unopened(url: str, config: SessionConfig, discovered: Vec<balaur.ua.Endp
         last_request: 0,
         limits: OperationLimits {},
         namespaces: Namespaces {},
+        aliases: Map.new(),
         loose: [],
         url: url.clone(),
         endpoints: [],
@@ -301,6 +304,7 @@ priv fn begin(mut s: Session, identity: Identity) needs { Link, UaCrypto, Trust,
     if namespaces.uris.len() == 0 && s.feed.all.any({ x => x.items.any({ i => i.home is .Some(_) }) }) { fail .BadResponse }
     s.limits = limits
     s.namespaces = namespaces
+    s.aliases = Map.new()
 }
 
 priv fn locale_ids(config: SessionConfig) -> Option<Vec<Option<str>>> {

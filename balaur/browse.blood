@@ -227,7 +227,8 @@ pub fn Session.translate(mut s: Session, paths: [balaur.ua.BrowsePath]) -> Vec<b
 /// Tells the server that these nodes will be used often, which lets some answer faster. The results, in the
 /// same order, are the ids to use from then on; a server that has nothing to gain gives back the same ones.
 ///
-/// They are valid in this session only: if `reconnect` had to make a new one, register again. Ids that don't
+/// They are valid in this session only: if `reconnect` had to make a new one, register again. `Session.monitor`
+/// watches the node itself, so that a subscription can outlive the session. Ids that don't
 /// exist are no error here. If this fails, some of the nodes may be registered until the session ends.
 pub fn Session.register_nodes(mut s: Session, nodes: [NodeId]) -> Vec<NodeId> needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let size = batch_size(s, s.limits.register)
@@ -239,6 +240,7 @@ pub fn Session.register_nodes(mut s: Session, nodes: [NodeId]) -> Vec<NodeId> ne
         let answer: balaur.ua.RegisterNodesResponse = exchange(mut s, move request)?
         let ids = answer.registered_node_ids ?? []
         if ids.len() != asked { fail .BadResponse }
+        for i in 0..ids.len() { if ids[i] != nodes[out.len() + i] { s.aliases.insert(ids[i].clone(), nodes[out.len() + i].clone()) } }
         out.append_move(ids)
     }
     out
@@ -252,6 +254,7 @@ pub fn Session.unregister_nodes(mut s: Session, registered: [NodeId]) needs { Li
         let end = std.num.min<u64>(registered.len(), done + size)
         let request = balaur.ua.UnregisterNodesRequest { nodes_to_unregister: .Some(registered[done..end].to_vec()) }
         let _: balaur.ua.UnregisterNodesResponse = exchange(mut s, move request)?
+        for id in registered[done..end] { s.aliases.remove(id) ?? { continue } }
         done = end
     }
 }
