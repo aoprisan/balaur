@@ -53,11 +53,12 @@ One session writes a variable, another watches it, with an interval of 100 ms:
    has to come by Republish, and no value may be missing.
 3. Publishing off and on, new settings, and a second subscription with an item that doesn't exist.
 4. Ten changes in one interval with a queue of three. open62541 marked the overflow.
-5. Changes for 9 s without a sign of life from the watching session, longer than its timeout, then
+5. Six changes with an absolute deadband of 5, of which only the three larger ones may arrive.
+6. Changes for 9 s without a sign of life from the watching session, longer than its timeout, then
    `reconnect`. The session was gone on all three, and the subscription couldn't be transferred, so it was
    created anew. asyncua's source shows that it refuses anonymous users. For the other two it isn't known
    whether they refused or had already deleted the subscription.
-6. The server is killed and started again: `reconnect` needed several attempts and created the
+7. The server is killed and started again: `reconnect` needed several attempts and created the
    subscription anew.
 
 ## What phase 5 runs
@@ -80,6 +81,8 @@ lists. The servers' keys have 2048 bits, open62541's 4096.
 
 ## What differs between servers
 
+- **A percent deadband needs a variable with an `EURange`, and asyncua doesn't say so**: it accepts the filter for
+  any variable with `Good`. open62541 answers `BadMonitoredItemFilterUnsupported`.
 - **asyncua doesn't mark a queue overflow**: it kept 3 of 10 values and never sets the bit. Its source
   has no trace of it. Milo chose to sample once a second, so it saw one value and nothing overflowed.
 - open62541 answers `Bad_InvalidTimestamp` to a request whose header has no timestamp.

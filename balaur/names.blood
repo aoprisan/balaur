@@ -1,0 +1,118 @@
+/// Nodes and paths as people write them.
+namespace balaur
+
+/// Reads the text form, such as `i=85`, `ns=2;s=Pump`, `ns=3;g=...` or `ns=3;b=...` with Base64 (Part 6,
+/// 5.1.12). Everything after `s=` belongs to the name, spaces and semicolons included. A namespace index
+/// belongs to one server, and may change when that restarts. `nsu=` with a URI is refused.
+pub fn NodeId.parse(text: str) -> NodeId fails { std.Malformed } {
+    let raw = std.bytes.of_str(text)
+    let at: u64 = 0
+    let namespace_index: u16 = 0
+    if raw.len() >= 3 && raw[0..3] == b"ns=" {
+        let (n, end) = read_number(raw, 3, 65_535)?
+        if end == raw.len() || raw[end] != ';' { fail std.Malformed { at: end } }
+        namespace_index = n.to_u16()
+        at = end + 1
+    }
+    if raw.len() < at + 2 || raw[at + 1] != '=' { fail std.Malformed { at } }
+    let from = at + 2
+    let id: Identifier = match raw[at] {
+        'i' => {
+            let (n, end) = read_number(raw, from, std.u32.MAX.to_u64())?
+            if end != raw.len() { fail std.Malformed { at: end } }
+            .Numeric(n.to_u32())
+        }
+        's' => {
+            if first_control(raw, from) is .Some(bad) { fail std.Malformed { at: bad } }
+            .Text(.Some(text[from..text.len()].clone()))
+        }
+        'g' => .Guid(Guid.parse(text[from..text.len()]) catch { std.Malformed { at: inner } => fail std.Malformed { at: from + inner } })
+        'b' => .Opaque(.Some(
+            std.enc.base64_decode_vec(raw[from..raw.len()], .Standard) catch { std.Malformed { at: inner } => fail std.Malformed { at: from + inner } },
+        ))
+        _ => fail std.Malformed { at }
+    }
+    NodeId { namespace_index, id }
+}
+
+/// Where the first control character is: below U+0020, or from U+007F to U+009F.
+priv fn first_control(raw: [u8], from: u64) -> Option<u64> {
+    for i in from..raw.len() {
+        let after_c2 = i > from && raw[i - 1] == 0xc2
+        if raw[i] < 0x20 || raw[i] == 0x7f || after_c2 && raw[i] < 0xa0 { return .Some(i) }
+    }
+    .None
+}
+
+/// Digits from `from` on, and where they end.
+priv fn read_number(raw: [u8], from: u64, max: u64) -> (u64, u64) fails { std.Malformed } {
+    let n: u64 = 0
+    let at = from
+    while at < raw.len() && raw[at] >= '0' && raw[at] <= '9' {
+        n = n * 10 + (raw[at] - '0').to_u64()
+        if n > max { fail std.Malformed { at } }
+        at += 1
+    }
+    if at == from { fail std.Malformed { at } }
+    (n, at)
+}
+
+/// Reads a path such as `/2:Plant/2:Pump.0:EngineeringUnits` from `start` (Part 4, A.2). `/` follows any
+/// hierarchical reference, and `.` only those to components and properties. Names without an index are in namespace 0.
+/// `&` goes before each of `/ . < > : # ! &` inside a name, as in `/2:Block&.Output`.
+///
+/// Paths with a type of reference in `<>`, or without a name at the end, are refused.
+pub fn parse_path(start: NodeId, text: str) -> balaur.ua.BrowsePath fails { std.Malformed } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() == 0 { fail std.Malformed { at: 0 } }
+    let elements: Vec<balaur.ua.RelativePathElement> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let reference: u32 = match raw[at] {
+            '/' => balaur.ids.HIERARCHICAL_REFERENCES
+            '.' => balaur.ids.AGGREGATES
+            _ => fail std.Malformed { at }
+        }
+        at += 1
+        let index: u16 = 0
+        // Digits are an index only if a colon follows.
+        if (try read_number(raw, at, std.u32.MAX.to_u64())) is .Ok((n, end)) && end < raw.len() && raw[end] == ':' {
+            if n > 65_535 { fail std.Malformed { at } }
+            index = n.to_u16()
+            at = end + 1
+        }
+        let name = std.bytes.Bytes.new()
+        while at < raw.len() && raw[at] != '/' && raw[at] != '.' {
+            if raw[at] == '&' {
+                at += 1
+                if at == raw.len() || !is_reserved(raw[at]) { fail std.Malformed { at } }
+            } else if is_reserved(raw[at]) { fail std.Malformed { at } }
+            name.push_byte(raw[at])
+            at += 1
+        }
+        if name.len() == 0 { fail std.Malformed { at } }
+        elements.push(balaur.ua.RelativePathElement {
+            reference_type_id: NodeId.numeric(0, reference),
+            include_subtypes: true,
+            target_name: QualifiedName.new(index, std.text.from_utf8(std.bytes.Bytes.into_vec(move name))?),
+        })
+    }
+    balaur.ua.BrowsePath { starting_node: start.clone(), relative_path: balaur.ua.RelativePath { elements: .Some(elements) } }
+}
+
+priv fn is_reserved(c: u8) -> bool {
+    c == '/' || c == '.' || c == '<' || c == '>' || c == ':' || c == '#' || c == '!' || c == '&'
+}
+
+/// A filter for `MonitorItem`: reports a number only if it differs by more than `change` from the last one
+/// reported, or if its status changes (Part 4, 7.22.2).
+pub fn absolute_deadband(change: f64) -> ExtensionObject { deadband(1, change) }
+
+/// The same with `percent` of the variable's range (Part 8, 7.2), from 0 to 100. Needs a variable with an `EURange`.
+pub fn percent_deadband(percent: f64) -> ExtensionObject { deadband(2, percent) }
+
+priv fn deadband(kind: u32, value: f64) -> ExtensionObject {
+    let filter = balaur.ua.DataChangeFilter { trigger: .StatusValue, deadband_type: kind, deadband_value: value }
+    // Three numbers always fit.
+    ExtensionObject.from(filter, Limits {}) ?? ExtensionObject {}
+}

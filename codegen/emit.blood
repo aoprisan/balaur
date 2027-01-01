@@ -57,7 +57,7 @@ priv const ROOTS: [str; 48] = [
 ]
 
 /// Well-known nodes, by their name in NodeIds.csv.
-priv const NODES: [str; 25] = [
+priv const NODES: [str; 26] = [
     "References"
     "HierarchicalReferences"
     "NonHierarchicalReferences"
@@ -67,6 +67,7 @@ priv const NODES: [str; 25] = [
     "HasSubtype"
     "HasProperty"
     "HasComponent"
+    "Aggregates"
     "RootFolder"
     "ObjectsFolder"
     "TypesFolder"

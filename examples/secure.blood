@@ -52,7 +52,15 @@ priv fn run(url: str, dir: str, who: balaur.Identity)
     let uri = balaur_certs.application_uri(own.certificate()) catch { _ => fail Stopped { why: "$dir/own.pem has no application URI" } }
     provide { balaur_awslc.AwsLc(own), balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}) } {
         let clock = read_clock(url, who, uri) catch {
-            balaur.ClientError.NotTrusted(e) => fail Stopped { why: "the server isn't trusted ($e). See $dir/pki/rejected" }
+            balaur.ClientError.NotTrusted(e) => {
+                let hint = match e {
+                    .Revoked => ""
+                    .RevocationUnknown => ". Put the revocation list of its CA into $dir/pki/crl"
+                    .Unavailable => ". Look at the files in $dir/pki"
+                    _ => ". See $dir/pki/rejected"
+                }
+                fail Stopped { why: "the server isn't trusted ($e)$hint" }
+            }
             e => fail Stopped { why: examples.text.printable("$e", 500) }
         }
         std.sys.Stdio.write_out("the server's clock: ${examples.text.printable(examples.text.text_of(clock.value), 80)}\n") ?? ()

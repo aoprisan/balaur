@@ -1,8 +1,9 @@
 /// Prints a line whenever one of the variables changes, and reconnects if the connection breaks:
 ///
-///     blood run examples.subscribe.main -- opc.tcp://localhost:4840 SECONDS PATH...
+///     blood run examples.subscribe.main -- opc.tcp://localhost:4840 SECONDS VARIABLE...
 ///
-/// A path starts at Objects and looks like `0:Server/0:ServerStatus/0:CurrentTime`.
+/// A variable is a node id such as `ns=2;s=Pump`, or a path from Objects such as
+/// `/0:Server/0:ServerStatus.0:CurrentTime`. See `balaur.parse_path` for more.
 namespace examples.subscribe
 
 /// Why it stopped, ready to print.
@@ -13,15 +14,26 @@ priv fn stopped(e: balaur.ClientError) -> Stopped { Stopped { why: "$e" } }
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
 
-priv fn path(text: str) -> balaur.ua.BrowsePath fails { Stopped } {
-    let names: Vec<balaur.QualifiedName> = []
-    for part in text.split("/") {
-        let colon = part.find(":") ?? { fail Stopped { why: "$part isn't INDEX:NAME" } }
-        let index = std.num.parse_u64(part[0..colon]) ?? { fail Stopped { why: "$part isn't INDEX:NAME" } }
-        if index > 65535 { fail Stopped { why: "$part isn't INDEX:NAME" } }
-        names.push(balaur.QualifiedName.new(index.to_u16(), part[colon + 1..part.len()].clone()))
+/// The nodes that the arguments name. All paths go into one request.
+priv fn nodes(mut s: balaur.Session, texts: [str]) -> Vec<balaur.NodeId>
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Stopped } {
+    let out: Vec<balaur.NodeId> = []
+    let paths: Vec<balaur.ua.BrowsePath> = []
+    let places: Vec<u64> = []
+    for t in texts {
+        if t.starts_with("/") {
+            places.push(out.len())
+            paths.push(balaur.parse_path(balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER), t) catch { e => fail Stopped { why: "$t: wrong at ${e.at}" } })
+            out.push(balaur.NodeId {})
+        } else { out.push(balaur.NodeId.parse(t) catch { e => fail Stopped { why: "$t: wrong at ${e.at}" } }) }
     }
-    balaur.path_from(balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER), names)
+    let found = s.translate(paths) catch { e => fail stopped(e) }
+    for i in 0..found.len() {
+        let targets = found[i].targets ?? []
+        if targets.len() == 0 { fail Stopped { why: "${texts[places[i]]}: ${found[i].status_code}" } }
+        out[places[i]] = targets[0].target_id.node.clone()
+    }
+    out
 }
 
 priv fn show(notice: balaur.Notice, names: Map<u32, str>) needs { std.sys.Stdio } {
@@ -43,15 +55,8 @@ priv fn show(notice: balaur.Notice, names: Map<u32, str>) needs { std.sys.Stdio 
 
 priv fn follow(mut s: balaur.Session, seconds: u64, texts: [str])
     needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Stopped } {
-    let paths: Vec<balaur.ua.BrowsePath> = []
-    for t in texts { paths.push(path(t)?) }
     let items: Vec<balaur.MonitorItem> = []
-    let found = s.translate(paths) catch { e => fail stopped(e) }
-    for i in 0..found.len() {
-        let targets = found[i].targets ?? []
-        if targets.len() == 0 { fail Stopped { why: "${texts[i]}: ${found[i].status_code}" } }
-        items.push(balaur.watch(targets[0].target_id.node))
-    }
+    for n in nodes(mut s, texts)? { items.push(balaur.watch(n)) }
     let key = s.subscribe() catch { e => fail stopped(e) }
     let names: Map<u32, str> = Map.new()
     let made = s.monitor(key, items) catch { balaur.MonitorError { error, .. } => fail stopped(error) }
@@ -79,7 +84,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let seconds: u64 = if args.len() > 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
         if seconds == 0 || seconds > 1_000_000 {
-            std.sys.Stdio.eprintln("usage: subscribe opc.tcp://host:port/path SECONDS INDEX:NAME/INDEX:NAME...")
+            std.sys.Stdio.eprintln("usage: subscribe opc.tcp://host:port/path SECONDS VARIABLE...")
             return 2
         }
         try {

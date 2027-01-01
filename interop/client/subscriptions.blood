@@ -19,7 +19,7 @@ priv fn open(url: str, config: balaur.SessionConfig, who: balaur.Identity) -> ba
 }
 
 priv fn find(mut s: balaur.Session, level: str) -> balaur.NodeId needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
-    let path = balaur.path_from(objects(), names_in(level)?)
+    let path = path_to(level)?
     let found = s.translate([path]) catch { e => fail broken("translate", "$e") }
     let targets = found[0].targets ?? []
     if targets.len() != 1 { fail broken("translate", "$found") }
@@ -114,7 +114,7 @@ priv fn use_pair(mut p: Pair, level: str, who: balaur.Identity) -> balaur.Fate
     let item = balaur.watch(node)
     item.sampling_ms = 0.0
     item.queue_size = 3
-    let made = p.watcher.monitor(key, [item, balaur.watch(balaur.NodeId.numeric(0, 4_000_000_000))]) catch { e => fail broken("monitor", "$e") }
+    let made = p.watcher.monitor(key, [item.clone(), balaur.watch(balaur.NodeId.numeric(0, 4_000_000_000))]) catch { e => fail broken("monitor", "$e") }
     if !made[0].status.is_good() || !made[1].status.is_bad() { fail broken("monitor", "$made") }
     expect("first value", values_to(mut p.watcher, 9)?, "9 ")?
     for n in 10..20i32 { put(mut p.writer, node, n)?; std.sys.Clock.sleep(std.time.millis(30)) }
@@ -127,6 +127,22 @@ priv fn use_pair(mut p: Pair, level: str, who: balaur.Identity) -> balaur.Fate
     if !gone[0].is_good() || !gone[1].is_bad() { fail broken("unmonitor", "$gone") }
     p.watcher.unsubscribe([key]) catch { e => fail broken("unsubscribe", "$e") }
     say("modify, stop and delete: ok; a missing node is ${made[1].status}")
+
+    // Only changes of more than 5.
+    let key = p.watcher.subscribe(FAST) catch { e => fail broken("subscribe", "$e") }
+    item.filter = balaur.absolute_deadband(5.0)
+    item.queue_size = 10
+    let made = p.watcher.monitor(key, [item.clone()]) catch { e => fail broken("monitor with a deadband", "$e") }
+    if !made[0].status.is_good() { fail broken("monitor with a deadband", "$made") }
+    expect("first value", values_to(mut p.watcher, 19)?, "19 ")?
+    // Milo looks once a second, and has to see each of them.
+    let pause = if made[0].sampling_ms > 200.0 { 1200i64 } else { 200 }
+    for n in [21i32, 24, 25, 28, 31, 19] { put(mut p.writer, node, n)?; std.sys.Clock.sleep(std.time.millis(pause)) }
+    expect("deadband", values_to(mut p.watcher, 19)?, "25 31 19 ")?
+    item.filter = balaur.percent_deadband(5.0)
+    let refused = p.watcher.monitor(key, [item]) catch { e => fail broken("monitor with a percentage", "$e") }
+    p.watcher.unsubscribe([key]) catch { e => fail broken("unsubscribe", "$e") }
+    say("deadband: ok; a percentage of a variable without a range: ${refused[0].status}")
 
     // Away until the session has ended, but not the subscription.
     watch(mut p.watcher, node, 10)?

@@ -1,18 +1,11 @@
 /// Sessions and the basic services against a real server.
 namespace interop_client
 
-priv const STATE_PATH: str = "0:Server/0:ServerStatus/0:State"
+priv const STATE_PATH: str = "0:Server/0:ServerStatus.0:State"
 
-/// Splits a path such as `2:HelloWorld/2:Int32`.
-priv fn names_in(path: str) -> Vec<balaur.QualifiedName> fails { Broken } {
-    let out: Vec<balaur.QualifiedName> = []
-    for part in path.split("/") {
-        let bad = Broken { step: "arguments", why: "$part isn't INDEX:NAME" }
-        let colon = part.find(":") ?? { fail bad }
-        let index = std.num.parse_u64(part[0..colon]) ?? { fail bad }
-        out.push(balaur.QualifiedName.new(index.to_u16(), part[colon + 1..part.len()].clone()))
-    }
-    out
+/// Reads a path from Objects such as `2:HelloWorld/2:Int32`.
+priv fn path_to(text: str) -> balaur.ua.BrowsePath fails { Broken } {
+    balaur.parse_path(objects(), "/$text") catch { e => fail broken("arguments", "$text: wrong at ${e.at}") }
 }
 
 priv fn objects() -> balaur.NodeId { balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER) }
@@ -65,7 +58,7 @@ priv fn browse(mut s: balaur.Session) needs { balaur.Link, balaur.UaCrypto, std.
 /// The nodes at both paths below Objects.
 priv fn translate(mut s: balaur.Session, level: str) -> balaur.NodeId needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     let paths: Vec<balaur.ua.BrowsePath> = []
-    for p in [STATE_PATH, level.clone(), "0:Nowhere"] { paths.push(balaur.path_from(objects(), names_in(p)?)) }
+    for p in [STATE_PATH, level.clone(), "0:Nowhere"] { paths.push(path_to(p)?) }
     let found = s.translate(paths) catch { e => fail broken("translate", "$e") }
     let state = found[0].targets ?? []
     let target = found[1].targets ?? []
