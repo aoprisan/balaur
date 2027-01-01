@@ -190,9 +190,7 @@ Done, except for the Compliance Test Tool, which nobody here has. So whether the
 - Values have a budget: an item whose value has no room in `max_value_bytes` or `max_all_bytes` gets `Bad_OutOfMemory` and is tried again at each look. Beyond 16 MB of values in
   one turn the others have to wait for 50 ms, so with many large values sampling gets slower than asked for.
 
-### S6: methods
-
-Not released yet.
+### S6: methods (0.6.0)
 
 - [x] Nodes for methods, with their arguments; Call with all checks; rights for each user
 - [x] The example `serve` has a method, and balaur's own `call` uses it

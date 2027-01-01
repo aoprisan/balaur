@@ -1,7 +1,7 @@
 /// A server on top of `balaur`: sessions, an address space, services. No FFI.
 Package {
     name: "balaur_server"
-    version: "0.5.0"
+    version: "0.6.0"
     caps: [.Clock, .Net, .Random]
     test_caps: [.Clock, .Net, .Scheduler]
     deps: [Dep { name: "balaur", source: .Workspace, caps: [.Clock, .Net, .Random] }]

@@ -56,6 +56,17 @@ static UA_StatusCode attempt(const char *url, const char *policy, UA_MessageSecu
         if (code == UA_STATUSCODE_GOOD) code = UA_Client_readValueAttribute(client, UA_NODEID_STRING(1, "level"), &v);
         if (code == UA_STATUSCODE_GOOD && *(UA_Int32 *)v.data != 99) code = UA_STATUSCODE_BADUNEXPECTEDERROR;
         UA_Variant_clear(&v);
+        UA_Double numbers[2] = {1.0, 4.0};
+        UA_Variant inputs[2], *outputs;
+        size_t n = 0;
+        for (int i = 0; i < 2; i++) UA_Variant_setScalar(&inputs[i], &numbers[i], &UA_TYPES[UA_TYPES_DOUBLE]);
+        if (code == UA_STATUSCODE_GOOD) {
+            code = UA_Client_call(client, UA_NODEID_STRING(1, "numbers"), UA_NODEID_STRING(1, "divide"), 2, inputs, &n, &outputs);
+            if (code == UA_STATUSCODE_GOOD) {
+                if (n != 1 || !UA_Variant_hasScalarType(outputs, &UA_TYPES[UA_TYPES_DOUBLE]) || *(UA_Double *)outputs->data != 0.25) code = UA_STATUSCODE_BADUNEXPECTEDERROR;
+                UA_Array_delete(outputs, n, &UA_TYPES[UA_TYPES_VARIANT]);
+            }
+        }
     }
     UA_Client_disconnect(client);
     UA_Client_delete(client);

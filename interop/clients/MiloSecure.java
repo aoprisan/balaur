@@ -8,6 +8,7 @@ import org.eclipse.milo.opcua.sdk.client.OpcUaClient;
 import org.eclipse.milo.opcua.sdk.client.identity.*;
 import org.eclipse.milo.opcua.stack.core.*;
 import org.eclipse.milo.opcua.stack.core.security.*;
+import org.eclipse.milo.opcua.stack.core.types.structured.*;
 import org.eclipse.milo.opcua.stack.core.types.builtin.*;
 import org.eclipse.milo.opcua.stack.core.types.enumerated.*;
 
@@ -43,6 +44,9 @@ public class MiloSecure {
             StatusCode written = client.writeValues(List.of(level), List.of(DataValue.valueOnly(new Variant(31)))).get(0);
             var got = client.readValues(0, TimestampsToReturn.Both, List.of(level)).get(0);
             if (!written.isGood() || !got.getValue().getValue().equals(31)) throw new AssertionError(written + " " + got);
+            var divide = new CallMethodRequest(new NodeId(1, "numbers"), new NodeId(1, "divide"), new Variant[] {new Variant(1.0), new Variant(4.0)});
+            CallMethodResult called = client.call(List.of(divide)).getResults()[0];
+            if (!called.getStatusCode().isGood() || !called.getOutputArguments()[0].getValue().equals(0.25)) throw new AssertionError(called.toString());
         } finally {
             client.disconnect();
         }

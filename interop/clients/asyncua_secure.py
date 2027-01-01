@@ -26,6 +26,10 @@ async def attempt(url, folder, policy, mode, who, uri=URI, own="own"):
         level = client.get_node(ua.NodeId("level", 1))
         await level.write_value(5, ua.VariantType.Int32)
         assert await level.read_value() == 5
+        divide = ua.CallMethodRequest(ua.NodeId("numbers", 1), ua.NodeId("divide", 1), [ua.Variant.from_python(1.0), ua.Variant.from_python(4.0)])
+        [called] = await client.uaclient.call([divide])
+        called.StatusCode.check()
+        assert [x.Value for x in called.OutputArguments] == [0.25]
         many = [client.get_node(ua.NodeId(i, 1)) for i in range(1, 1001)]
         assert await client.read_values(many) == list(range(1, 1001))
 

@@ -68,7 +68,7 @@ A tank that fills and empties, for everybody on this computer. `examples.call.ma
 Without security, `balaur` is enough:
 
 ```sh
-blood pkg add github:aoprisan/balaur@v0.5.0 --path=balaur --caps Clock,Net,Random
+blood pkg add github:aoprisan/balaur@v0.6.0 --path=balaur --caps Clock,Net,Random
 ```
 
 For encrypted connections, or a server, write the packages into `package.blood` and run `blood pkg lock`:
@@ -80,10 +80,10 @@ Package {
     // Lets functions outside of `main` provide `balaur_awslc.AwsLc`.
     ffi: Ffi { symbols: [] }
     deps: [
-        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.5.0", path: "balaur" }, caps: [.Clock, .Net, .Random] },
-        Dep { name: "balaur_server", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.5.0", path: "balaur_server" }, caps: [.Clock, .Net, .Random] },
-        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.5.0", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
-        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.5.0", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
+        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.6.0", path: "balaur" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_server", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.6.0", path: "balaur_server" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.6.0", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.6.0", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
     ]
     grants: [Grant { via: ["balaur_certs", "tls"], source: .Blood, caps: [.Fs] }]
 }
@@ -91,11 +91,11 @@ Package {
 
 v0.1.0 doesn't work as a dependency: it didn't declare the capabilities that it needs.
 
-Not released yet:
+New in 0.6.0:
 
 - The server has methods: `AddressSpace.method` and the service `Methods`, see [server](docs/server.md).
 
-What needs a change in a program with a server: everything that provides `balaur_server.Nodes` also has to provide `balaur_server.Methods`, which is
+Clients need no changes. What needs a change in a program with a server: everything that provides `balaur_server.Nodes` also has to provide `balaur_server.Methods`, which is
 `balaur_server.Methods.None` if there are none, and functions that pass it on need it in their `needs`. A `match` on `NodeKind` or `SpaceError` needs the new
 `.Method` and `.TooLarge`.
 
