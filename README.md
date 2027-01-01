@@ -5,10 +5,10 @@ In Romanian folklore a balaur is a many-headed dragon, ridden by those who learn
 
 > [!WARNING]
 > **Not for production or critical infrastructure.** Blood is pre-alpha. This library and the
-> crypto bindings it uses are unaudited.
+> crypto bindings it uses are unaudited. [docs/audit.md](docs/audit.md) has what an auditor needs, and the known limits.
 
 **Status: all planned phases finished.** It opens a session, unsecured or signed and encrypted, browses, reads, writes,
-subscribes, and reconnects. Unknown servers are refused until somebody trusts them. See
+subscribes, calls methods, follows events and alarms, and reconnects. Unknown servers are refused until somebody trusts them. See
 [docs/PLAN.md](docs/PLAN.md) for the plan, and [phase0](docs/phase0.md), [phase1](docs/phase1.md),
 [phase2](docs/phase2.md), [phase3](docs/phase3.md), [phase4](docs/phase4.md),
 [phase5](docs/phase5.md) and [phase6](docs/phase6.md) for what was found on the way.
@@ -42,12 +42,21 @@ mkdir me && OPCUA_PASSWORD=... blood run examples.secure.main -- opc.tcp://local
 It makes a key and a certificate, and reads the server's clock through an encrypted session. The first run
 says that the server isn't trusted; [phase5](docs/phase5.md) tells what to do then.
 
+```sh
+blood run examples.call.main -- opc.tcp://localhost:4840 /2:Hall /2:Hall/2:start 2.5
+blood run examples.alarms.main -- opc.tcp://localhost:4840 60
+blood run examples.check.main -- opc.tcp://localhost:4840
+```
+
+The first calls a method; without its values it says what the method wants. The second shows what is wrong on the server, and every change
+for a minute. The third tries a device without changing anything, and prints a report.
+
 ## Use it in your project
 
 Without security, `balaur` is enough:
 
 ```sh
-blood pkg add github:aoprisan/balaur@v0.3.0 --path=balaur --caps Clock,Net,Random
+blood pkg add github:aoprisan/balaur@v0.4.0 --path=balaur --caps Clock,Net,Random
 ```
 
 For encrypted connections, write the packages into `package.blood` and run `blood pkg lock`:
@@ -59,15 +68,24 @@ Package {
     // Lets functions outside of `main` provide `balaur_awslc.AwsLc`.
     ffi: Ffi { symbols: [] }
     deps: [
-        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.3.0", path: "balaur" }, caps: [.Clock, .Net, .Random] },
-        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.3.0", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
-        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.3.0", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
+        Dep { name: "balaur", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.4.0", path: "balaur" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "balaur_certs", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.4.0", path: "balaur_certs" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "balaur_awslc", source: .Git { url: "https://github.com/aoprisan/balaur.git", tag: "v0.4.0", path: "balaur_awslc" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
     ]
     grants: [Grant { via: ["balaur_certs", "tls"], source: .Blood, caps: [.Fs] }]
 }
 ```
 
 v0.1.0 doesn't work as a dependency: it didn't declare the capabilities that it needs.
+
+New in 0.4.0:
+
+- Calling methods, and the example `call`: [methods](docs/methods.md).
+- Events with filters, alarms and conditions, and the example `alarms`: [events](docs/events.md).
+- `e.message()` says in one readable, safe line what went wrong. **Fixed:** the examples printed the server's whole answer when a login was refused.
+- The example `check` tries a device and prints a report.
+
+What may need a change in your program: a `match` on `Notice` needs the new `.Events`.
 
 New in 0.3.0:
 
@@ -88,14 +106,15 @@ now takes the lists, too, and a `match` on `TrustError` needs the new `.Revoked`
 
 | Security policy | Server | Version | Result |
 |---|---|---|---|
-| None | asyncua | 3.0.1 | channel, session, browse, read, write, subscribe, reconnect: passed |
-| None | open62541 | 1.5.11 | channel, session, browse, read, write, subscribe, reconnect: passed |
-| None | Eclipse Milo | 1.1.8 | channel, session, browse, read, write, subscribe, reconnect: passed |
+| None | asyncua | 3.0.1 | channel, session, browse, read, write, subscribe, reconnect, methods, events: passed |
+| None | open62541 | 1.5.11 | channel, session, browse, read, write, subscribe, reconnect, methods, events: passed |
+| None | Eclipse Milo | 1.1.8 | channel, session, browse, read, write, subscribe, reconnect, methods, events: passed |
 | Basic256Sha256, Aes128_Sha256_RsaOaep, Aes256_Sha256_RsaPss; Sign and SignAndEncrypt | asyncua, open62541 | as above | the same, with passwords: passed |
 | Basic256Sha256; SignAndEncrypt | Eclipse Milo | as above | the same, with passwords: passed |
 
 With a certificate from a CA and its revocation lists: asyncua and open62541, passed.
 Structures that only the server knows: all three, with and without security, passed.
+Alarms, with refreshing: asyncua and open62541, passed; acknowledging and confirming: open62541, passed.
 A restart after which the namespaces have other indices: asyncua, passed.
 
 What exactly was tested: [docs/interop.md](docs/interop.md).
@@ -105,7 +124,7 @@ experiment only: **don't use it for anything real**. See [phase6](docs/phase6.md
 
 ## Development
 
-Needs Blood 0.0.28 (pinned in `workspace.blood`), Clang 16+ and [just](https://just.systems).
+Needs Blood 0.0.30 (pinned in `workspace.blood`), Clang 16+ and [just](https://just.systems).
 
 ```sh
 just all    # check, test, lint, and compare the generated files

@@ -1,0 +1,120 @@
+/// Errors as sentences, for people. `Show` gives all the details.
+namespace balaur
+
+/// What went wrong, in one line that is safe to print: text from the server is cut to 200 characters, and its control
+/// characters are replaced. Passwords and keys are never part of an error.
+pub fn ClientError.message(e: ClientError) -> str {
+    match e {
+        .Channel(c) => c.message()
+        .Fault(h) => fault_message(h.service_result)
+        .Decode(d) => decode_message_text(d)
+        .BadResponse => "the server's answer breaks the rules of OPC UA"
+        .LoginNotOffered => "the server doesn't offer this kind of login here"
+        .PasswordNotEncrypted => "the server wants the password unencrypted, so it was not sent"
+        .PasswordEncryptionUnsupported => "the server wants the password encrypted in a way that isn't supported, so it was not sent"
+        .PasswordTooLong => "the password is over 64 bytes long, so it can't be encrypted"
+        .EndpointNotOffered => "the server doesn't offer this security policy and mode"
+        .NotTrusted(t) => t.message()
+        .NotTheServer => "the other side couldn't prove that it's the server with the trusted certificate"
+        .EndpointsChanged => "the server's endpoints changed while the connection was being secured: somebody may be in between"
+        .NoSuchSubscription => "the subscription doesn't exist any more"
+        .SubscriptionSilent(_) => "a subscription has been silent for too long: the connection needs to be made again"
+    }
+}
+
+/// The StatusCodes that people meet most often, in words, and always with their name.
+priv fn fault_message(s: StatusCode) -> str {
+    let why: Option<str> = match s.base() {
+        x if x == balaur.status.BAD_USER_ACCESS_DENIED => .Some("the login was refused, or this user may not do this")
+        x if x == balaur.status.BAD_IDENTITY_TOKEN_REJECTED || x == balaur.status.BAD_IDENTITY_TOKEN_INVALID => .Some("the login was refused")
+        x if x == balaur.status.BAD_USER_SIGNATURE_INVALID => .Some("the server doesn't accept the signature of the user")
+        x if x == balaur.status.BAD_TOO_MANY_SESSIONS => .Some("the server has no room for another session")
+        x if x == balaur.status.BAD_SESSION_ID_INVALID || x == balaur.status.BAD_SESSION_CLOSED => .Some("the server has ended the session")
+        x if x == balaur.status.BAD_SERVICE_UNSUPPORTED => .Some("the server doesn't support this service")
+        x if x == balaur.status.BAD_TIMEOUT => .Some("the server didn't finish in time")
+        _ => .None
+    }
+    if why is .Some(text) { "$text: $s" } else { "the server refused the request: $s" }
+}
+
+pub fn ChannelError.message(e: ChannelError) -> str {
+    match e {
+        .BadConfig => "a value in the channel's configuration is out of range"
+        .BadUrl => "this isn't an address such as opc.tcp://host:4840"
+        .Unsupported => "the security policy isn't supported here"
+        .Link(l) => l.message()
+        .Server(p) => "the server ended the connection: ${peer_message(p)}"
+        .Refused { status } => "the server refused the connection: $status"
+        .Aborted(p) => "the server gave up on its answer: ${peer_message(p)}"
+        .BadMessage => "the server sent bytes that aren't OPC UA"
+        .Unexpected => "the server sent a message that can't come at this point"
+        .BadProtocolVersion => "the server speaks an unknown version of the protocol"
+        .BadNegotiation => "the server offers a connection that can't be used"
+        .ChunkTooLarge => "the server sent more at once than was agreed"
+        .ResponseTooLarge => "the answer is larger than the limit of this program"
+        .RequestTooLarge => "the request is larger than the server takes"
+        .SecurityFailed => "a security check failed, so the connection was closed"
+        .TimedOut => "no answer in time"
+        .TokenExpired => "the connection wasn't used for too long, and its keys have expired"
+        .TooManyRequests => "too many requests are waiting for an answer"
+        .NotOpen => "the connection isn't open"
+        .Closed => "the connection has been closed"
+        .Encode(x) => encode_message_text(x)
+    }
+}
+
+pub fn LinkError.message(e: LinkError) -> str {
+    match e {
+        .UnknownHost => "the host name has no usable address"
+        .TimedOut => "the server can't be reached: no answer in time"
+        .Cancelled => "cancelled"
+        .Ended => "the server closed the connection"
+        .Io(kind) => "network error: ${kind.message()}"
+    }
+}
+
+pub fn TrustError.message(e: TrustError) -> str {
+    match e {
+        .Untrusted => "the server's certificate isn't on the trust list"
+        .Malformed => "the server's certificate can't be read"
+        .ChainIncomplete => "the certificate of the CA that issued the server's is missing"
+        .BadSignature => "the signature on the server's certificate is wrong"
+        .PolicyViolated => "the key or signature of the server's certificate isn't allowed by the security policy"
+        .Expired => "the server's certificate has expired or isn't valid yet"
+        .WrongHost => "the server's certificate is for another host"
+        .WrongApplicationUri => "the server's certificate is for another application"
+        .WrongUsage => "the server's certificate isn't meant for this use"
+        .RevocationUnknown => "the revocation list of the CA is missing or too old"
+        .Revoked => "the server's certificate has been revoked"
+        .Unavailable => "the trust list can't be read"
+    }
+}
+
+priv fn peer_message(p: PeerError) -> str {
+    let .Some(reason) = p.reason else { return "${p.status}" }
+    if reason.is_empty() { "${p.status}" } else { "${p.status}, \"${one_line(reason, 200)}\"" }
+}
+
+/// Without what could control a terminal or turn the text around.
+priv fn one_line(text: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == max { out.push("..."); break }
+        let hidden = c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0x61c || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if hidden { out.push("?") } else { out.push_char(c) }
+        n += 1
+    }
+    out
+}
+
+priv fn decode_message_text(e: DecodeError) -> str { "the server sent something that can't be read (${e.fault}, at byte ${e.at})" }
+
+priv fn encode_message_text(e: EncodeError) -> str {
+    match e {
+        .TooLong => "the request is too long"
+        .TooDeep => "a value is nested too deeply"
+        .BadDimensions => "the dimensions of a matrix don't match its elements"
+        .NestedDataValue => "a value with a status can't be inside another one"
+    }
+}

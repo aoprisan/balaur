@@ -3,7 +3,8 @@
  * trusted/client.der, the client that it lets in. It knows one user: user, with password1, or with the
  * certificate trusted/user.der.
  * Under Objects it has 1:Numbers with the Int32 variable 1:Level, the array 1:Series, 1:Load with a range and the structure 1:Pump, of a
- * type that only this server has, without a node for its encoding. All can be written. Its limits are low, so that a client has to split its requests. */
+ * type that only this server has, without a node for its encoding. All can be written. Its limits are low, so that a client has to split its requests.
+ * Its methods are 1:add, 1:raise, which makes an event of a severity, and 1:alarm, which starts or ends a condition. */
 #include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
@@ -98,6 +99,75 @@ static UA_StatusCode add_load(UA_Server *server, UA_NodeId folder) {
         UA_NS0ID(PROPERTYTYPE), unit, NULL, NULL);
 }
 
+static const UA_NodeId raised_type = {1, UA_NODEIDTYPE_NUMERIC, {3100}};
+static UA_NodeId heat;
+
+#define CALLBACK_ARGUMENTS                                                                                                                  \
+    UA_Server *server, const UA_NodeId *session, void *session_context, const UA_NodeId *method, void *method_context,                      \
+        const UA_NodeId *object, void *object_context, size_t inputs, const UA_Variant *in, size_t outputs, UA_Variant *out
+
+static UA_StatusCode on_add(CALLBACK_ARGUMENTS) {
+    UA_Int32 sum = (UA_Int32)(*(UA_UInt32 *)in[0].data + *(UA_UInt32 *)in[1].data);
+    return UA_Variant_setScalarCopy(out, &sum, &UA_TYPES[UA_TYPES_INT32]);
+}
+
+static UA_StatusCode on_raise(CALLBACK_ARGUMENTS) {
+    return UA_Server_createEvent(
+        server, UA_NS0ID(SERVER), raised_type, *(UA_UInt16 *)in[0].data, UA_LOCALIZEDTEXT("", "raised"), NULL, NULL, NULL);
+}
+
+static UA_StatusCode set_state(UA_Server *server, char *field, UA_Boolean on) {
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &on, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    return UA_Server_setConditionVariableFieldProperty(server, heat, &value, UA_QUALIFIEDNAME(0, field), UA_QUALIFIEDNAME(0, "Id"));
+}
+
+static UA_StatusCode on_alarm(CALLBACK_ARGUMENTS) {
+    UA_Boolean on = *(UA_Boolean *)in[0].data;
+    UA_DateTime now = UA_DateTime_now();
+    UA_Server_writeObjectProperty_scalar(server, heat, UA_QUALIFIEDNAME(0, "Time"), &now, &UA_TYPES[UA_TYPES_DATETIME]);
+    UA_Server_writeObjectProperty_scalar(server, heat, UA_QUALIFIEDNAME(0, "Retain"), &on, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_StatusCode status = set_state(server, "ActiveState", on);
+    return status == UA_STATUSCODE_GOOD && !on ? UA_Server_triggerConditionEvent(server, heat, UA_NS0ID(SERVER), NULL) : status;
+}
+
+static UA_Argument argument(char *name, size_t type) {
+    UA_Argument a;
+    UA_Argument_init(&a);
+    a.name = UA_STRING(name);
+    a.dataType = UA_TYPES[type].typeId;
+    a.valueRank = UA_VALUERANK_SCALAR;
+    return a;
+}
+
+static UA_StatusCode add_method(
+    UA_Server *server, UA_NodeId folder, char *name, UA_MethodCallback run, size_t inputs, const UA_Argument *in, size_t outputs, const UA_Argument *out) {
+    UA_MethodAttributes method = UA_MethodAttributes_default;
+    method.displayName = UA_LOCALIZEDTEXT("", name);
+    method.executable = method.userExecutable = true;
+    return UA_Server_addMethodNode(
+        server, UA_NODEID_STRING(1, name), folder, UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, name), method, run, inputs, in, outputs, out,
+        NULL, NULL);
+}
+
+static UA_StatusCode add_methods(UA_Server *server, UA_NodeId folder) {
+    UA_ObjectTypeAttributes raised = UA_ObjectTypeAttributes_default;
+    raised.displayName = UA_LOCALIZEDTEXT("", "RaisedType");
+    UA_StatusCode status = UA_Server_addObjectTypeNode(
+        server, raised_type, UA_NS0ID(BASEEVENTTYPE), UA_NS0ID(HASSUBTYPE), UA_QUALIFIEDNAME(1, "RaisedType"), raised, NULL, NULL);
+    status |= UA_Server_createCondition(
+        server, UA_NODEID_NULL, UA_NS0ID(OFFNORMALALARMTYPE), UA_QUALIFIEDNAME(0, "Heat"), UA_NS0ID(SERVER), UA_NODEID_NULL, &heat);
+    UA_UInt16 severity_of_heat = 800;
+    UA_Server_writeObjectProperty_scalar(server, heat, UA_QUALIFIEDNAME(0, "Severity"), &severity_of_heat, &UA_TYPES[UA_TYPES_UINT16]);
+    status |= set_state(server, "EnabledState", true);
+    UA_Argument sum_in[2] = {argument("a", UA_TYPES_INT32), argument("b", UA_TYPES_INT32)}, sum = argument("sum", UA_TYPES_INT32);
+    UA_Argument severity = argument("severity", UA_TYPES_UINT16), on = argument("on", UA_TYPES_BOOLEAN);
+    status |= add_method(server, folder, "add", on_add, 2, sum_in, 1, &sum);
+    status |= add_method(server, folder, "raise", on_raise, 1, &severity, 0, NULL);
+    status |= add_method(server, folder, "alarm", on_alarm, 1, &on, 0, NULL);
+    return status;
+}
+
 static UA_StatusCode add_nodes(UA_Server *server) {
     UA_NodeId folder = UA_NODEID_STRING(1, "Numbers");
     UA_ObjectAttributes object = UA_ObjectAttributes_default;
@@ -128,6 +198,7 @@ static UA_StatusCode add_nodes(UA_Server *server) {
         server, UA_NODEID_STRING(1, "Series"), folder, UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Series"),
         UA_NS0ID(BASEDATAVARIABLETYPE), series, NULL, NULL);
     if(status == UA_STATUSCODE_GOOD) status = add_load(server, folder);
+    if(status == UA_STATUSCODE_GOOD) status = add_methods(server, folder);
     return status == UA_STATUSCODE_GOOD ? add_pump(server, folder) : status;
 }
 
@@ -148,15 +219,16 @@ int main(int argc, char **argv) {
     config->accessControl.clear(&config->accessControl);
     status = UA_AccessControl_default(config, true, NULL, 1, &user);
     if(status != UA_STATUSCODE_GOOD) return 1;
+    describe_pump();
+    config->customDataTypes = &pump_types;
+    status = add_nodes(server);
+    /* Only now, because making a condition needs more itself. */
     config->maxNodesPerRead = 10;
     config->maxNodesPerWrite = 2;
     config->maxNodesPerBrowse = 3;
     config->maxNodesPerTranslateBrowsePathsToNodeIds = 2;
     config->maxReferencesPerNode = 4;
     config->maxNodesPerRegisterNodes = 2;
-    describe_pump();
-    config->customDataTypes = &pump_types;
-    status = add_nodes(server);
     if(status == UA_STATUSCODE_GOOD) status = UA_Server_runUntilInterrupt(server);
     UA_Server_delete(server);
     return status == UA_STATUSCODE_GOOD ? 0 : 1;

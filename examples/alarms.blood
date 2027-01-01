@@ -1,0 +1,80 @@
+/// Shows what is wrong on a server, and every change, and reconnects if the connection breaks:
+///
+///     blood run examples.alarms.main -- opc.tcp://localhost:4840 SECONDS
+///
+/// It only looks: it acknowledges nothing. See `Session.acknowledge` for that, and docs/events.md.
+namespace examples.alarms
+
+/// A message ready to print.
+@derive(Eq, Show)
+priv struct Stopped { priv why: str }
+
+priv fn stopped(e: balaur.ClientError) -> Stopped { Stopped { why: e.message() } }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn line_of(a: balaur.Alarm) -> str {
+    let time = if a.time.ticks() == 0 { "(no time)" } else { examples.text.text_of(.DateTime(a.time)) }
+    let states: Vec<str> = []
+    if a.active is .Some(x) { states.push(if x { "active" } else { "over" }) }
+    if a.acknowledged is .Some(x) { states.push(if x { "acknowledged" } else { "not acknowledged" }) }
+    if !a.retain { states.push("done") }
+    examples.text.printable("$time  ${a.severity}  ${a.source_name ?? "?"}: ${a.name ?? "?"}: ${a.message.text ?? ""}  (${std.text.join(states, ", ")})", 300)
+}
+
+/// Asks for everything that is wrong at the moment. A server that can't tell, or that is busy, isn't a reason to stop.
+priv fn refresh(mut s: balaur.Session, key: balaur.Subscription) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Stopped } {
+    let status = s.refresh_conditions(key) catch { e => fail stopped(e) }
+    if status.is_bad() { say("the server doesn't tell older alarms, only changes: $status") }
+}
+
+priv fn follow(mut s: balaur.Session, seconds: u64)
+    needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Stopped } {
+    let item = balaur.watch_alarms(balaur.NodeId.numeric(0, balaur.ids.SERVER)) catch { _ => fail Stopped { why: "can't make the filter" } }
+    let key = s.subscribe() catch { e => fail stopped(e) }
+    let made = s.monitor(key, [item]) catch { balaur.MonitorError { error, .. } => fail stopped(error) }
+    if made[0].status.is_bad() { fail Stopped { why: "the server has no events: ${made[0].status}" } }
+    let book = balaur.AlarmBook.new()
+    refresh(mut s, key)?
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    while std.sys.Clock.now() < until {
+        match (try s.next_notice(500)) {
+            .Ok(.None) => ()
+            .Ok(.Some(.Events(list))) => for e in list.events {
+                match book.take(e) {
+                    .Alarm(a) => say(line_of(a))
+                    .RefreshStarts => say("-- what is wrong already")
+                    .RefreshEnds => say("-- ${book.alarms().len()} in all")
+                    .RefreshNeeded => { say("-- some alarms are lost, so asking again"); refresh(mut s, key)? }
+                    .Other => ()
+                }
+            }
+            .Ok(.Some(.Ended { status, .. })) => fail Stopped { why: "the subscription has ended: $status" }
+            .Ok(.Some(.Lost { .. })) | .Ok(.Some(.Recreated { .. })) => { book.mark_incomplete(); refresh(mut s, key)? }
+            .Ok(.Some(_)) => ()
+            .Err(e) => {
+                say("connection: ${e.message()}")
+                let r = s.reconnect(.Anonymous) catch { e => fail stopped(e) }
+                say("connected again after ${r.attempts} attempts")
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, balaur.Link.Tcp } {
+        let args = std.os.args()
+        let seconds: u64 = if args.len() == 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+        if seconds == 0 || seconds > 1_000_000 {
+            std.sys.Stdio.eprintln("usage: alarms opc.tcp://host:port/path SECONDS")
+            return 2
+        }
+        try {
+            let s = balaur.Session.open(args[0], .Anonymous, balaur.SessionConfig {}) catch { e => fail stopped(e) }
+            let result = try follow(mut s, seconds)
+            let _ = s.close()
+            result?
+            0
+        } catch { Stopped { why } => { std.sys.Stdio.eprintln(why); 1 } }
+    }
+}

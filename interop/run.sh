@@ -31,12 +31,13 @@ build_simulator() {
 }
 
 build_open62541() {
-    local src=$work/open62541 inst=$work/open62541-$OPEN62541-openssl
+    local src=$work/open62541 inst=$work/open62541-$OPEN62541-alarms
     if [ ! -d "$inst" ]; then
         rm -rf "$src"
         git clone -q -c advice.detachedHead=false --depth 1 --branch "$OPEN62541" https://github.com/open62541/open62541 "$src"
         [ "$(git -C "$src" rev-parse HEAD)" = "$OPEN62541_COMMIT" ] || { echo "open62541: unexpected commit" >&2; return 1; }
-        cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DUA_ENABLE_ENCRYPTION=OPENSSL -DCMAKE_INSTALL_PREFIX="$inst.new"
+        cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DUA_ENABLE_ENCRYPTION=OPENSSL \
+            -DUA_NAMESPACE_ZERO=FULL -DUA_ENABLE_SUBSCRIPTIONS_ALARMS_CONDITIONS=ON -DCMAKE_INSTALL_PREFIX="$inst.new"
         cmake --build "$src/build" -j "$(nproc)" --target install
         mv "$inst.new" "$inst"
     fi

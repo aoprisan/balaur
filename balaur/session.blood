@@ -78,6 +78,10 @@ pub struct SessionConfig {
     pub application_uri: str = "urn:balaur:client"
     pub application_name: str = "balaur"
     pub product_uri: Option<str> = .None
+    /// The server's application URI, if it's known. It's compared wherever the server's certificate is checked, and another
+    /// one is `ClientError.NotTheServer`. Without it, the first certificate that is trusted decides, and
+    /// `Session.reconnect` accepts only the same URI again.
+    pub server_uri: Option<str> = .None
     /// Without one, the server makes up a name.
     pub session_name: Option<str> = .None
     /// Languages for texts from the server, best first, such as "de-AT".
@@ -109,6 +113,7 @@ pub struct OperationLimits {
     /// Monitored items to create, modify or delete.
     pub monitored_items: u32 = 0
     pub register: u32 = 0
+    pub call: u32 = 0
 }
 
 pub linear struct Session {
@@ -243,7 +248,7 @@ priv fn unopened(url: str, config: SessionConfig, discovered: Vec<balaur.ua.Endp
         discovered: discovered.clone(),
         certificate: [],
         nonce: [],
-        feed: Feed {},
+        feed: Feed { limits: config.channel.limits },
     }
 }
 
@@ -301,7 +306,7 @@ priv fn begin(mut s: Session, identity: Identity) needs { Link, UaCrypto, Trust,
     activate(mut s, identity)?
     let (limits, namespaces) = read_limits(mut s)?
     // Going on without them could mean watching other nodes than before.
-    if namespaces.uris.len() == 0 && s.feed.all.any({ x => x.items.any({ i => i.home is .Some(_) }) }) { fail .BadResponse }
+    if namespaces.uris.len() == 0 && s.feed.all.any({ x => x.items.any({ i => i.homes.len() > 0 }) }) { fail .BadResponse }
     s.limits = limits
     s.namespaces = namespaces
     s.aliases = Map.new()
@@ -316,6 +321,8 @@ priv fn locale_ids(config: SessionConfig) -> Option<Vec<Option<str>>> {
 /// Logs in, or moves the session to the channel in use. `s.nonce` is the server's last one.
 priv fn activate(mut s: Session, identity: Identity) needs { Link, UaCrypto, Trust, std.sys.Clock } fails { ClientError } {
     let (token, proof) = identity_token(s, identity)?
+    // On a channel without security, that was the first time that anybody looked at the certificate.
+    if !(identity is .Anonymous) && s.config.server_uri is .None { s.config.server_uri = server_name(s.endpoints) }
     let policy = s.config.channel.policy
     let signature = balaur.ua.SignatureData {}
     if s.connection.channel.peers is .Some(peers) {
@@ -352,11 +359,13 @@ priv fn identity_token(s: Session, identity: Identity) -> (ExtensionObject, bala
             let (policy, cipher) = password_policy(s.config.channel, s.endpoints)?
             let token = balaur.ua.UserNameIdentityToken { policy_id: policy.policy_id.clone(), user_name: .Some(name.clone()) }
             // `.None` only on a channel that encrypts everything.
-            if cipher == .None { token.password = .Some(password.bytes.view_of().to_vec()) } else {
+            let clear = cipher == .None
+            if clear { token.password = .Some(password.bytes.view_of().to_vec()) } else {
                 token.password = .Some(hide_password(s, cipher, password)?)
                 token.encryption_algorithm = .Some(encryption_uri(cipher))
             }
             let out = try ExtensionObject.from(token, limits)
+            if clear && token.password.take() is .Some(p) { wipe(mut p) }
             match move out { .Ok(o) => (o, balaur.ua.SignatureData {}), .Err(e) => fail .Channel(.Encode(e)) }
         }
         .Certificate => {
@@ -384,7 +393,7 @@ priv fn hide_password(s: Session, policy: SecurityPolicy, password: Password) ->
     for i in 0u32..4 { plain.push((length >> (8 * i)).to_u8()) }
     // Room for all of it, so that no copy stays behind when the buffer grows.
     plain.reserve(MAX_PASSWORD + 128)
-    plain.append_copy(password.bytes.view_of().to_vec())
+    for b in password.bytes.view_of() { plain.push(b) }
     plain.append_copy(s.nonce.clone())
     let hidden = try UaCrypto.asymmetric_encrypt(policy, certificate, plain)
     wipe(mut plain)
@@ -400,7 +409,7 @@ priv fn trusted_server(s: Session, policy: SecurityPolicy) -> Vec<u8> needs { Tr
     // Part 4, 5.7.3.1 means the one in the CreateSession response, but open62541 leaves that out
     // and has it only in the endpoint.
     for e in s.endpoints { if chain.is_empty() && is_like(e, s.config.channel) { chain = (e.server_certificate ?? []).clone() } }
-    ask_trust(s.url, chain, policy, s.endpoints)?
+    ask_trust(s.url, chain, policy, s.endpoints, s.config.server_uri)?
     leaf_of(chain) ?? { fail .BadResponse }
 }
 
@@ -462,12 +471,18 @@ priv fn password_policy(channel: ChannelConfig, endpoints: [balaur.ua.EndpointDe
     fail .LoginNotOffered
 }
 
+priv fn server_name(endpoints: [balaur.ua.EndpointDescription]) -> Option<str> {
+    for e in endpoints { if e.server.application_uri is .Some(name) { return .Some(name.clone()) } }
+    .None
+}
+
 /// Has the server's certificate checked. `endpoints` say what the server calls itself.
-priv fn ask_trust(url: str, certificate: Vec<u8>, policy: SecurityPolicy, endpoints: [balaur.ua.EndpointDescription])
+priv fn ask_trust(url: str, certificate: Vec<u8>, policy: SecurityPolicy, endpoints: [balaur.ua.EndpointDescription], expected: Option<str>)
     needs { Trust, std.sys.Clock } fails { ClientError } {
     let place = EndpointUrl.parse(url) catch { BadUrl {} => fail .Channel(.BadUrl) }
-    let name: Option<str> = .None
-    for e in endpoints { if name is .None { name = e.server.application_uri.clone() } }
+    let name = server_name(endpoints)
+    // `Trust` only finds out that the certificate belongs to this name.
+    if expected is .Some(_) && name != expected { fail .NotTheServer }
     let question = CertificateQuestion {
         certificate: certificate.clone(), policy, application_uri: name, host: place.host.clone(),
         now: DateTime.from_timestamp(std.sys.Clock.wall()),
@@ -484,7 +499,8 @@ priv fn discover(url: str, mut config: SessionConfig) -> Vec<balaur.ua.EndpointD
     let found = get_endpoints(url, config)?
     let i = found.find_index({ e => is_like(e, config.channel) }) ?? { fail .EndpointNotOffered }
     let certificate = (found[i].server_certificate ?? []).clone()
-    ask_trust(url, certificate, config.channel.policy, found[i..i + 1])?
+    ask_trust(url, certificate, config.channel.policy, found[i..i + 1], config.server_uri)?
+    config.server_uri = server_name(found[i..i + 1])
     config.channel.server_certificate = certificate
     found
 }
@@ -527,6 +543,8 @@ priv fn never_null(x: Option<str>) -> Option<str> { if x is .None { .Some("") } 
 
 /// Whether both lists have the same endpoints, in any order.
 priv fn same_offers(a: [balaur.ua.EndpointDescription], b: [balaur.ua.EndpointDescription]) -> bool {
+    // Comparing takes the square of this.
+    if b.len() > 1000 { return false }
     let left = offers_of(b)
     for x in offers_of(a) {
         let i = left.find_index({ y => y == x }) ?? { return false }
@@ -545,6 +563,7 @@ priv fn read_limits(mut s: Session) -> (OperationLimits, Namespaces) needs { Lin
         balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_BROWSE_CONTINUATION_POINTS,
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_MONITORED_ITEMS_PER_CALL,
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_REGISTER_NODES,
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_METHOD_CALL,
         balaur.ids.SERVER_NAMESPACE_ARRAY,
     ]
     let nodes: Vec<balaur.ua.ReadValueId> = []
@@ -553,7 +572,7 @@ priv fn read_limits(mut s: Session) -> (OperationLimits, Namespaces) needs { Lin
     match (try s.read(nodes)) {
         .Ok(values) => found = values
         .Err(.Fault(h)) => if h.service_result.base() == balaur.status.BAD_TOO_MANY_OPERATIONS {
-            // Even eight are too many for this server.
+            // Even nine are too many for this server.
             for n in nodes {
                 match (try s.read([n.clone()])) {
                     .Ok(values) => found.push(values[0].clone())
@@ -572,9 +591,9 @@ priv fn read_limits(mut s: Session) -> (OperationLimits, Namespaces) needs { Lin
     let n: Vec<u32> = []
     for v in found { n.push(limit_in(v)) }
     let limits = OperationLimits {
-        read: n[0], write: n[1], browse: n[2], translate: n[3], continuation_points: n[4], monitored_items: n[5], register: n[6],
+        read: n[0], write: n[1], browse: n[2], translate: n[3], continuation_points: n[4], monitored_items: n[5], register: n[6], call: n[7],
     }
-    (limits, namespaces_in(found[7]))
+    (limits, namespaces_in(found[8]))
 }
 
 priv fn limit_in(v: DataValue) -> u32 {
@@ -618,8 +637,13 @@ priv fn send_for<Q: Codec + Structure + Request>(mut s: Session, move request: Q
 /// Sends a request and waits for its answer.
 priv fn exchange<Q: Codec + Structure + Request, A: Codec + Structure + Response>(mut s: Session, move request: Q) -> A
     needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    exchange_for(mut s, move request, s.config.request_timeout_ms)?
+}
+
+priv fn exchange_for<Q: Codec + Structure + Request, A: Codec + Structure + Response>(mut s: Session, move request: Q, timeout_ms: u32) -> A
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     tidy(mut s)
-    let ticket = send(mut s, move request)?
+    let ticket = send_for(mut s, move request, timeout_ms)?
     let body = s.connection.wait(ticket) catch { e => fail .Channel(e) }
     decode_response<A>(body, s.config.channel.limits) catch {
         ResponseError.Fault(h) => fail .Fault(h)

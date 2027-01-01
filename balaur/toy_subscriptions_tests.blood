@@ -41,6 +41,8 @@ priv enum ToyOp {
     /// The last namespace goes, or urn:last comes.
     Fewer
     More
+    /// An event with this number, for all items that watch events.
+    Happen(u32)
     /// Subscriptions stop doing anything.
     Freeze
 }
@@ -54,6 +56,9 @@ priv struct ToyItem {
     priv oldest: bool
     priv mode: balaur.ua.MonitoringMode
     priv queue: Vec<DataValue>
+    /// For items that watch events: what the filter asks for, and what is waiting.
+    priv filter: Option<balaur.ua.EventFilter> = .None
+    priv events: Vec<Vec<Variant>> = []
 }
 
 priv struct ToySub {
@@ -125,6 +130,10 @@ priv fn toy_act(mut t: Toy, now: u64, op: ToyOp) -> u64 {
             for i in 2..all.len() - 1 { t.config.namespaces.push(all[i].clone()) }
             0
         }
+        .Happen(n) => {
+            for i in 0..t.feed.subs.len() { for k in 0..t.feed.subs[i].items.len() { toy_happen(mut t.feed.subs[i].items[k], t.config.events, n) } }
+            0
+        }
         .Forget => { t.feed.subs = []; 0 }
         .Freeze => { t.feed.frozen = true; 0 }
     }
@@ -156,7 +165,7 @@ priv fn toy_advance(mut t: Toy, now: u64) {
 }
 
 priv fn toy_sample(mut i: ToyItem, counter: u32) {
-    if i.mode == .Disabled { return }
+    if i.mode == .Disabled || i.filter is .Some(_) { return }
     let value = DataValue { value: .UInt32(counter) }
     if i.queue.len() == i.size {
         if i.oldest { i.queue.drop_front(1) } else { i.queue.truncate(i.size - 1) }
@@ -167,7 +176,31 @@ priv fn toy_sample(mut i: ToyItem, counter: u32) {
     i.queue.push(value)
 }
 
-priv fn toy_ready(x: ToySub) -> bool { x.status is .Some(_) || (x.publishing && x.items.any({ i => i.mode == .Reporting && i.queue.len() > 0 })) }
+/// The server's events are numbered lists of fields and values.
+priv fn toy_happen(mut i: ToyItem, all: [Vec<(str, Variant)>], n: u32) {
+    let filter = i.filter.clone() ?? { return }
+    if i.mode == .Disabled || n.to_u64() >= all.len() { return }
+    let fields: Vec<Variant> = []
+    for c in filter.select_clauses ?? [] {
+        let names: Vec<str> = []
+        for q in c.browse_path ?? [] { names.push(q.name.clone() ?? "") }
+        let path = if c.attribute_id == balaur.ids.ATTRIBUTE_NODE_ID { "#" } else { std.text.join(names, "/") }
+        let found = Variant.Empty
+        for (name, value) in all[n.to_u64()] { if name == path { found = value.clone() } }
+        fields.push(found)
+    }
+    if i.events.len() == i.size {
+        // Part 4, 7.22.3.
+        let type_at = (filter.select_clauses ?? []).find_index({ c => c.browse_path == .Some([QualifiedName.new(0, "EventType")]) }) ?? { return }
+        let full: Vec<Variant> = Vec.filled(fields.len(), .Empty)
+        full[type_at] = .NodeId(NodeId.numeric(0, balaur.ids.EVENT_QUEUE_OVERFLOW_EVENT_TYPE))
+        i.events.drop_front(1)
+        fields = full
+    }
+    i.events.push(fields)
+}
+
+priv fn toy_ready(x: ToySub) -> bool { x.status is .Some(_) || (x.publishing && x.items.any({ i => i.mode == .Reporting && (i.queue.len() > 0 || i.events.len() > 0) })) }
 
 priv fn toy_timer(mut t: Toy, i: u64, at: u64) {
     t.feed.subs[i].next_at = at + t.feed.subs[i].interval
@@ -199,7 +232,14 @@ priv fn toy_send(mut t: Toy, i: u64, at: u64) {
             data.push(ExtensionObject.from(balaur.ua.StatusChangeNotification { status: StatusCode { code } }, Limits {}) ?? ExtensionObject {})
             t.feed.subs[i].status = .None
         } else if toy_ready(t.feed.subs[i]) {
-            data.push(ExtensionObject.from(balaur.ua.DataChangeNotification { monitored_items: .Some(toy_collect(mut t.feed.subs[i])) }, Limits {}) ?? ExtensionObject {})
+            let values = toy_collect(mut t.feed.subs[i])
+            if values.len() > 0 { data.push(ExtensionObject.from(balaur.ua.DataChangeNotification { monitored_items: .Some(values) }, Limits {}) ?? ExtensionObject {}) }
+            let events: Vec<balaur.ua.EventFieldList> = []
+            for k in 0..t.feed.subs[i].items.len() {
+                for f in t.feed.subs[i].items[k].events.clone() { events.push(balaur.ua.EventFieldList { client_handle: t.feed.subs[i].items[k].handle, event_fields: .Some(f.clone()) }) }
+                t.feed.subs[i].items[k].events = []
+            }
+            if events.len() > 0 { data.push(ExtensionObject.from(balaur.ua.EventNotificationList { events: .Some(events) }, Limits {}) ?? ExtensionObject {}) }
         }
         let more = toy_ready(t.feed.subs[i])
         let message = balaur.ua.NotificationMessage {
@@ -384,10 +424,18 @@ priv fn toy_subscription_answer(mut t: Toy, now: u64, body: [u8], move header: b
             }
             t.feed.last_id += 1
             let p = x.requested_parameters
+            let watches_events = x.item_to_monitor.attribute_id == balaur.ids.ATTRIBUTE_EVENT_NOTIFIER
+            let filter: Option<balaur.ua.EventFilter> = .None
+            if watches_events {
+                match (try p.filter.decode_as<balaur.ua.EventFilter>(Limits {})) {
+                    .Ok(f) => filter = .Some(f.clone())
+                    .Err(_) => { results.push(balaur.ua.MonitoredItemCreateResult { status_code: balaur.status.BAD_EVENT_FILTER_INVALID }); continue }
+                }
+            }
             let size = std.num.max<u32>(p.queue_size, 1)
             t.feed.subs[i].items.push(ToyItem {
                 id: t.feed.last_id, handle: p.client_handle, node: x.item_to_monitor.node_id.clone(), size: size.to_u64(), oldest: p.discard_oldest,
-                mode: x.monitoring_mode, queue: if x.monitoring_mode == .Disabled { [] } else { [DataValue { value: .UInt32(t.feed.counter) }] },
+                mode: x.monitoring_mode, filter, queue: if x.monitoring_mode == .Disabled || watches_events { [] } else { [DataValue { value: .UInt32(t.feed.counter) }] },
             })
             results.push(balaur.ua.MonitoredItemCreateResult {
                 monitored_item_id: t.feed.last_id, revised_sampling_interval: 100.0, revised_queue_size: size,

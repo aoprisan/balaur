@@ -34,7 +34,23 @@ priv enum ToyRenewal {
     Ignore
 }
 
+/// What a hostile server does all the time, or one that has a limit in its way.
+priv enum Hostility {
+    AbortPublish
+    AbortRepublish
+    /// Every answer to Republish is this long.
+    LongRepublish(u64)
+    /// Doesn't answer one in so many Publish requests.
+    Swallow(u64)
+    /// Answers each Browse with so many results that have a continuation point.
+    Flood(u64)
+    /// The first Publish gets a message with these parts.
+    Parts(Vec<balaur.ExtensionObject>)
+}
+
 priv struct ToyConfig {
+    priv name: str = "urn:toy"
+    priv hostility: Option<Hostility> = .None
     priv limits: OperationLimits = OperationLimits {}
     /// Continuation points it really has, whatever it announces.
     priv points: u64 = 1000
@@ -72,6 +88,8 @@ priv struct ToyConfig {
     priv lie: ToyLie = .Nothing
     priv types: Vec<ToyType> = []
     priv namespaces: Vec<str> = []
+    /// For `.Happen`: fields by path, with # for the id of the condition.
+    priv events: Vec<Vec<(str, Variant)>> = []
 }
 
 /// What a dishonest server, or somebody in between, does.
@@ -405,6 +423,8 @@ priv fn toy_request(mut t: Toy, now: u64, id: u32, body: Vec<u8>) {
         .Some(.Late(ms)) => due = now + ms * T_MS
         _ => ()
     }
+    let hostility = t.config.hostility.clone()
+    if hostility is .Some(h) && toy_hostile(mut t, now, id, body, h) { return }
     if !(mischief is .Some(.Fault(_))) && !(mischief is .Some(.WrongType)) {
         if t_decoded<balaur.ua.PublishRequest>(body) is .Some(q) { toy_publish(mut t, now, id, q); return }
     }
@@ -418,6 +438,35 @@ priv fn toy_request(mut t: Toy, now: u64, id: u32, body: Vec<u8>) {
         _ => toy_answer(mut t, now, body, mischief)
     }
     t.due.push((due, id, answer))
+}
+
+/// True if that was the answer.
+priv fn toy_hostile(mut t: Toy, now: u64, id: u32, body: Vec<u8>, h: Hostility) -> bool {
+    let publish = t_decoded<balaur.ua.PublishRequest>(body) is .Some(_)
+    let republish = t_decoded<balaur.ua.RepublishRequest>(body) is .Some(_)
+    match h {
+        .AbortPublish | .AbortRepublish => {
+            if !(if h is .AbortPublish { publish } else { republish }) { return false }
+            toy_chunk(mut t, id, ABORT, error_body(balaur.status.BAD_RESPONSE_TOO_LARGE.code, "too much"))
+        }
+        .LongRepublish(n) => {
+            if !republish { return false }
+            toy_frames(mut t, id, Vec.filled(n, 0u8))
+        }
+        .Swallow(n) => return publish && t.requests.len() % n == 0
+        .Flood(n) => {
+            if t_decoded<balaur.ua.BrowseRequest>(body) is .None { return false }
+            let results = Vec.filled(n, balaur.ua.BrowseResult { continuation_point: .Some([1u8]) })
+            t.due.push((now, id, t_encoded(balaur.ua.BrowseResponse { results: .Some(results) })))
+        }
+        .Parts(parts) => {
+            if !publish { return false }
+            let m = balaur.ua.NotificationMessage { sequence_number: 1, notification_data: .Some(parts.clone()) }
+            t.config.hostility = .None
+            t.due.push((now, id, t_encoded(balaur.ua.PublishResponse { subscription_id: 1, notification_message: m })))
+        }
+    }
+    true
 }
 
 priv fn t_encoded<T: Codec + Structure>(x: T) -> Vec<u8> { encode_message(x, Limits {}) ?? [] }
@@ -445,7 +494,7 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
         return t_encoded(balaur.ua.GetEndpointsResponse { response_header: header, endpoints: .Some(toy_endpoints(t, true)) })
     }
     if t_decoded<balaur.ua.FindServersRequest>(body) is .Some(_) {
-        let own = balaur.ua.ApplicationDescription { application_uri: .Some("urn:toy") }
+        let own = balaur.ua.ApplicationDescription { application_uri: .Some(t.config.name.clone()) }
         return t_encoded(balaur.ua.FindServersResponse { response_header: header, servers: .Some([own]) })
     }
     if toy_subscription_answer(mut t, now, body, header.clone(), m) is .Some(answer) { return answer }
@@ -531,6 +580,14 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
         shorten(mut ids, m)
         return t_encoded(balaur.ua.RegisterNodesResponse { response_header: header, registered_node_ids: .Some(ids) })
     }
+    if t_decoded<balaur.ua.CallRequest>(body) is .Some(q) {
+        let calls = q.methods_to_call ?? []
+        if too_many(t.config.limits.call, calls.len()) { return refused }
+        let results: Vec<balaur.ua.CallMethodResult> = []
+        for c in calls { results.push(toy_call(c)) }
+        shorten(mut results, m)
+        return t_encoded(balaur.ua.CallResponse { response_header: header, results: .Some(results) })
+    }
     if t_decoded<balaur.ua.UnregisterNodesRequest>(body) is .Some(q) {
         if too_many(t.config.limits.register, (q.nodes_to_unregister ?? []).len()) { return refused }
         return t_encoded(balaur.ua.UnregisterNodesResponse { response_header: header })
@@ -576,6 +633,22 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
     t_fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code)
 }
 
+/// Method 1 gives back what it gets, method 2 dislikes its last argument, and there are no others.
+priv fn toy_call(c: balaur.ua.CallMethodRequest) -> balaur.ua.CallMethodResult {
+    let n = (c.input_arguments ?? []).len()
+    match t_num(c.method_id) {
+        1 => balaur.ua.CallMethodResult { output_arguments: c.input_arguments.clone() }
+        // ConditionRefresh, Acknowledge and the like.
+        3875 | 9111 | 9113 | 9029 => balaur.ua.CallMethodResult {}
+        2 => {
+            let checked: Vec<StatusCode> = Vec.filled(n, StatusCode {})
+            if n > 0 { checked[n - 1] = balaur.status.BAD_TYPE_MISMATCH }
+            balaur.ua.CallMethodResult { status_code: balaur.status.BAD_INVALID_ARGUMENT, input_argument_results: .Some(checked) }
+        }
+        _ => balaur.ua.CallMethodResult { status_code: balaur.status.BAD_METHOD_INVALID }
+    }
+}
+
 priv fn toy_endpoint(t: Toy) -> balaur.ua.EndpointDescription {
     balaur.ua.EndpointDescription {
         endpoint_url: .Some(T_URL.clone()),
@@ -593,7 +666,7 @@ priv fn toy_endpoints(t: Toy, first: bool) -> Vec<balaur.ua.EndpointDescription>
     let (policy, mode) = t.config.secured ?? { return out }
     let lie: ToyLie = if first { t.config.lie } else { .Nothing }
     let e = balaur.ua.EndpointDescription {
-        server: balaur.ua.ApplicationDescription { application_uri: .Some("urn:toy") },
+        server: balaur.ua.ApplicationDescription { application_uri: .Some(t.config.name.clone()) },
         server_certificate: .Some(t.config.certificate.clone()),
         security_mode: mode_on_wire(policy, mode),
         security_policy_uri: .Some(policy.uri()),
@@ -626,7 +699,7 @@ priv fn toy_read(t: Toy, node: NodeId) -> DataValue {
     }
     let l = t.config.limits
     let limit: Option<u32> = if node.namespace_index != 0 { .None } else {
-        match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), 11711 => .Some(l.register), 11714 => .Some(l.monitored_items), _ => .None }
+        match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), 11711 => .Some(l.register), 11709 => .Some(l.call), 11714 => .Some(l.monitored_items), _ => .None }
     }
     if limit is .Some(n) {
         // An optional node that isn't there.

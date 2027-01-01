@@ -5,6 +5,7 @@ trusted/, the clients that it lets in. It knows one user: user, with password1, 
 certificate trusted/user.der.
 Under Objects it has 1:Numbers with the Int32 variable 1:Level, the array 1:Series and the structure 1:Pump, of a type
 that only this server has. All can be written.
+Its methods are 1:add, 1:raise, which makes an event of a severity, and 1:alarm, which starts or ends a condition.
 It also has Moving, with the value 1, in the namespace urn:balaur:moving, which is the second of its own. With a third
 argument another namespace comes before that, with a Moving of its own, with the value 2.
 """
@@ -13,7 +14,8 @@ import asyncio
 import pathlib
 import sys
 
-from asyncua import Server, ua
+from asyncua import Server, ua, uamethod
+from asyncua.common.event_objects import BaseEvent, Condition
 from asyncua.common.structures104 import new_enum, new_struct, new_struct_field
 from asyncua.crypto.permission_rules import User, UserRole
 from asyncua.crypto.truststore import TrustStore
@@ -54,9 +56,40 @@ async def add_pump(server, folder):
     await node.set_writable()
 
 
+async def add_methods(server, folder):
+    raised = await server.get_event_generator_from_event(BaseEvent())
+    event = Condition()
+    event.add_property("NodeId", ua.NodeId("Heat", 1), ua.VariantType.NodeId)
+    event.ConditionName = "Heat"
+    event.BranchId = ua.NodeId()
+    event.Severity = 800
+    setattr(event, "EnabledState/Id", True)
+    condition = await server.get_event_generator_from_event(event)
+
+    @uamethod
+    def add(parent, a, b):
+        return ua.Variant(a + b, ua.VariantType.Int32)
+
+    @uamethod
+    async def make_event(parent, severity):
+        raised.event.Severity = severity
+        await raised.trigger(message=f"severity {severity}")
+
+    @uamethod
+    async def alarm(parent, on):
+        condition.event.Retain = on
+        await condition.trigger(message="hot" if on else "cool")
+
+    kind = ua.Argument.scalar
+    await folder.add_method(1, "add", add, [kind(ua.NodeIds.Int32), kind(ua.NodeIds.Int32)], [kind(ua.NodeIds.Int32)])
+    await folder.add_method(1, "raise", make_event, [kind(ua.NodeIds.UInt16)], [])
+    await folder.add_method(1, "alarm", alarm, [kind(ua.NodeIds.Boolean)], [])
+
+
 async def main():
     own = pathlib.Path(sys.argv[2])
     server = Server(user_manager=Users(own / "trusted"))
+    server.iserver.bind_condition_methods = True
     await server.init()
     server.set_endpoint(f"opc.tcp://127.0.0.1:{sys.argv[1]}/asyncua")
     kinds = ["NoSecurity"]
@@ -75,6 +108,7 @@ async def main():
     series = await numbers.add_variable(1, "Series", list(range(10)), ua.VariantType.Int32)
     await series.set_writable()
     await add_pump(server, numbers)
+    await add_methods(server, numbers)
     for uri, value in [("urn:balaur:other", 2)] * (len(sys.argv) > 3) + [("urn:balaur:moving", 1)]:
         index = await server.register_namespace(uri)
         await numbers.add_variable_with_id(ua.NodeId("Moving", index), ua.QualifiedName("Moving", index), ua.Variant(value, ua.VariantType.Int32))

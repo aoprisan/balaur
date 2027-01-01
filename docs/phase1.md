@@ -41,8 +41,7 @@ Blood 0.0.28, Part 6 v1.05, schemas from UA-Nodeset `UA-1.05.07-2026-07-30`.
   and reserved mask bits are refused. Variant type ids 26 to 31 read as ByteString, as the spec asks.
 - `Show` hides passwords, authentication tokens and nonces, and prints an ExtensionObject's length
   but not its body.
-- EventNotificationList isn't generated, since events are out of scope. It arrives as an undecoded
-  ExtensionObject.
+- EventNotificationList wasn't generated, since events were out of scope. Since 0.4.0 it is.
 
 ## What was checked
 

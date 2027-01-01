@@ -108,6 +108,7 @@ test "a certificate from a CA needs lists that are up to date" {
     let ok = Option<balaur.TrustError>.None
     let unknown = Option<balaur.TrustError>.Some(.RevocationUnknown)
     let revoked = Option<balaur.TrustError>.Some(.Revoked)
+    let unusable = Option<balaur.TrustError>.Some(.Unavailable)
     let cases: Vec<(Vec<str>, Option<balaur.TrustError>, Option<balaur.TrustError>)> = [
         ([L_ROOT, L_MIDDLE], ok, ok),
         ([L_MIDDLE, L_ROOT], ok, ok),
@@ -127,8 +128,8 @@ test "a certificate from a CA needs lists that are up to date" {
         ([L_ROOT, L_MIDDLE_NAMES_LEAF, L_MIDDLE], revoked, revoked),
         // Outdated or from the future, but signed by the CA.
         ([L_ROOT, L_MIDDLE_OUTDATED], unknown, revoked), ([L_ROOT, L_MIDDLE, L_MIDDLE_FUTURE], unknown, revoked),
-        // Anybody could have written this one.
-        ([L_ROOT, L_MIDDLE_FORGED], unknown, ok), ([L_ROOT, L_MIDDLE, L_MIDDLE_FORGED], ok, ok),
+        // No known CA has signed this one. Ignoring it could mean missing what it says.
+        ([L_ROOT, L_MIDDLE_FORGED], unusable, unusable), ([L_ROOT, L_MIDDLE, L_MIDDLE_FORGED], unusable, unusable),
         // Another CA with the same key, and its own serial numbers.
         ([L_ROOT, L_MIDDLE, L_SAME_KEY], ok, ok),
     ]
@@ -139,11 +140,23 @@ test "a certificate from a CA needs lists that are up to date" {
         }
     }
     // This CA isn't allowed to sign lists.
-    assert c_check_lists([C_LEAF, C_MIDDLE_NO_LISTS], [C_ROOT], [], [L_ROOT, L_MIDDLE], strict) == unknown
+    assert c_check_lists([C_LEAF, C_MIDDLE_NO_LISTS], [C_ROOT], [], [L_ROOT, L_MIDDLE], strict) == unusable
+    // But a CA with the same name that is allowed to, and known, has signed them for its own certificates.
+    assert c_check_lists([C_LEAF, C_MIDDLE_NO_LISTS], [C_ROOT, C_MIDDLE_NO_LISTS], [C_MIDDLE], [L_ROOT, L_MIDDLE], strict) != unusable
     // Nobody has to vouch for a certificate without a CA.
     assert c_check_lists([C_SELF], [C_SELF], [], [], strict) is .None
     // The checks before this one still come first.
     assert c_check_lists([C_LEAF, C_MIDDLE, C_ROOT], [], [], [L_ROOT, L_MIDDLE_NAMES_LEAF], strict) == .Some(.Untrusted)
+}
+
+test "a revocation list with a signature that isn't supported is an error" {
+    for strict in [Strictness {}, Strictness { revocation: false }] {
+        assert c_check_lists([C_OTHER_LEAF], [C_OTHER_CA], [], [L_OTHER], strict) is .None
+        // This one names the server, and is signed with SHA-1.
+        for lists in [[L_OTHER_SHA1].to_vec(), [L_OTHER, L_OTHER_SHA1], [L_OTHER_SHA1, L_OTHER]] {
+            assert c_check_lists([C_OTHER_LEAF], [C_OTHER_CA], [], lists, strict) == .Some(.Unavailable)
+        }
+    }
 }
 
 test "a revocation list's contents are read" {
@@ -161,6 +174,7 @@ test "a damaged revocation list never helps, and nothing traps" {
     let good = c_der(L_MIDDLE_NAMES_LEAF)
     let chain = [c_cert(C_LEAF)?, c_cert(C_MIDDLE)?, c_cert(C_ROOT)?]
     let root = RevocationList.parse(c_der(L_ROOT))?
+    let middle_name = chain[1].subject
     let q = c_ask(c_der(C_LEAF))
     for i in 0..good.len() {
         assert (try RevocationList.parse(good[0..i])) is .Err(_)
@@ -168,7 +182,7 @@ test "a damaged revocation list never helps, and nothing traps" {
             let bad = good.clone()
             bad[i] ^= 1u8 << bit
             let l = RevocationList.parse(bad) ?? { continue }
-            assert (try check(q, chain, [], [root.clone(), l])) == .Err(.RevocationUnknown)
+            assert (try check(q, chain, [], [root.clone(), l.clone()])) == .Err(if l.issuer == middle_name { .Unavailable } else { .RevocationUnknown })
         }
     }
     let more = good.clone()
@@ -287,7 +301,8 @@ test "the folder finds revocation lists, and ignores none that it can't use" {
 
                 // Two in one file, broken ones, and one that can't be used.
                 for bad in [std.bytes.of_str("$clean$named").clone(), std.bytes.of_str(clean)[0..200].to_vec(),
-                    c_der(L_MIDDLE)[0..200].to_vec(), c_der(L_BAD_DELTA)] {
+                    c_der(L_MIDDLE)[0..200].to_vec(), c_der(L_BAD_DELTA), [], std.bytes.of_str(clean)[0..20].to_vec(),
+                    std.bytes.of_str(std.enc.base64_str(c_der(L_MIDDLE), .Standard))] {
                     std.sys.Fs.write("$dir/crl/middle.crl", bad)?
                     assert (try balaur.Trust.check(q)) == .Err(.Unavailable)
                 }
@@ -299,9 +314,9 @@ test "the folder finds revocation lists, and ignores none that it can't use" {
                 std.sys.Fs.create_dir("$dir/crl/folder")?
                 assert (try balaur.Trust.check(q)) == .Err(.Unavailable)
                 std.sys.Fs.remove_tree("$dir/crl/folder")?
-                for i in 0..MAX_LISTS { std.sys.Fs.write("$dir/crl/$i", [])? }
+                for i in 0..MAX_LISTS { std.sys.Fs.write("$dir/crl/$i.txt", [])? }
                 assert (try balaur.Trust.check(q)) == .Err(.Unavailable)
-                for i in 0..MAX_LISTS { std.sys.Fs.remove("$dir/crl/$i")? }
+                for i in 0..MAX_LISTS { std.sys.Fs.remove("$dir/crl/$i.txt")? }
                 for name in ["crl/root.crl", "trusted/root.der", "trusted/self.der", "issuers/middle.der"] { std.sys.Fs.remove("$dir/$name")? }
             }
         }

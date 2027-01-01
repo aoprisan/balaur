@@ -3147,3 +3147,475 @@ impl balaur.Structure for SetMonitoringModeResponse {
 impl balaur.Response for SetMonitoringModeResponse {
     fn header(x: SetMonitoringModeResponse) -> ResponseHeader { x.response_header.clone() }
 }
+
+@derive(Eq, Show)
+pub struct Argument {
+    pub name: Option<str> = .None
+    pub data_type: balaur.NodeId = balaur.NodeId {}
+    pub value_rank: i32 = 0
+    pub array_dimensions: Option<Vec<u32>> = .None
+    pub description: balaur.LocalizedText = balaur.LocalizedText {}
+}
+
+impl balaur.Codec for Argument {
+    fn encode(x: Argument, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.name, mut e)?
+        balaur.Codec.encode(x.data_type, mut e)?
+        balaur.Codec.encode(x.value_rank, mut e)?
+        e.array(x.array_dimensions)?
+        balaur.Codec.encode(x.description, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> Argument fails { balaur.DecodeError } {
+        let out = Argument {}
+        out.name = balaur.Codec.decode(mut d)?
+        out.data_type = balaur.Codec.decode(mut d)?
+        out.value_rank = balaur.Codec.decode(mut d)?
+        out.array_dimensions = d.array()?
+        out.description = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for Argument {
+    fn binary_id() -> u32 { 298 }
+}
+
+@derive(Eq, Show)
+pub struct CallMethodRequest {
+    pub object_id: balaur.NodeId = balaur.NodeId {}
+    pub method_id: balaur.NodeId = balaur.NodeId {}
+    pub input_arguments: Option<Vec<balaur.Variant>> = .None
+}
+
+impl balaur.Codec for CallMethodRequest {
+    fn encode(x: CallMethodRequest, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.object_id, mut e)?
+        balaur.Codec.encode(x.method_id, mut e)?
+        e.array(x.input_arguments)?
+    }
+    fn decode(mut d: balaur.Decoder) -> CallMethodRequest fails { balaur.DecodeError } {
+        let out = CallMethodRequest {}
+        out.object_id = balaur.Codec.decode(mut d)?
+        out.method_id = balaur.Codec.decode(mut d)?
+        out.input_arguments = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for CallMethodRequest {
+    fn binary_id() -> u32 { 706 }
+}
+
+@derive(Eq, Show)
+pub struct CallRequest {
+    pub request_header: RequestHeader = RequestHeader {}
+    pub methods_to_call: Option<Vec<CallMethodRequest>> = .None
+}
+
+impl balaur.Codec for CallRequest {
+    fn encode(x: CallRequest, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.request_header, mut e)?
+        e.array(x.methods_to_call)?
+    }
+    fn decode(mut d: balaur.Decoder) -> CallRequest fails { balaur.DecodeError } {
+        let out = CallRequest {}
+        out.request_header = balaur.Codec.decode(mut d)?
+        out.methods_to_call = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for CallRequest {
+    fn binary_id() -> u32 { 712 }
+}
+
+impl balaur.Request for CallRequest {
+    fn set_header(mut x: CallRequest, move h: RequestHeader) { x.request_header = h }
+}
+
+@derive(Eq, Show)
+pub struct CallMethodResult {
+    pub status_code: balaur.StatusCode = balaur.StatusCode {}
+    pub input_argument_results: Option<Vec<balaur.StatusCode>> = .None
+    pub input_argument_diagnostic_infos: Option<Vec<balaur.DiagnosticInfo>> = .None
+    pub output_arguments: Option<Vec<balaur.Variant>> = .None
+}
+
+impl balaur.Codec for CallMethodResult {
+    fn encode(x: CallMethodResult, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.status_code, mut e)?
+        e.array(x.input_argument_results)?
+        e.array(x.input_argument_diagnostic_infos)?
+        e.array(x.output_arguments)?
+    }
+    fn decode(mut d: balaur.Decoder) -> CallMethodResult fails { balaur.DecodeError } {
+        let out = CallMethodResult {}
+        out.status_code = balaur.Codec.decode(mut d)?
+        out.input_argument_results = d.array()?
+        out.input_argument_diagnostic_infos = d.array()?
+        out.output_arguments = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for CallMethodResult {
+    fn binary_id() -> u32 { 709 }
+}
+
+@derive(Eq, Show)
+pub struct CallResponse {
+    pub response_header: ResponseHeader = ResponseHeader {}
+    pub results: Option<Vec<CallMethodResult>> = .None
+    pub diagnostic_infos: Option<Vec<balaur.DiagnosticInfo>> = .None
+}
+
+impl balaur.Codec for CallResponse {
+    fn encode(x: CallResponse, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.response_header, mut e)?
+        e.array(x.results)?
+        e.array(x.diagnostic_infos)?
+    }
+    fn decode(mut d: balaur.Decoder) -> CallResponse fails { balaur.DecodeError } {
+        let out = CallResponse {}
+        out.response_header = balaur.Codec.decode(mut d)?
+        out.results = d.array()?
+        out.diagnostic_infos = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for CallResponse {
+    fn binary_id() -> u32 { 715 }
+}
+
+impl balaur.Response for CallResponse {
+    fn header(x: CallResponse) -> ResponseHeader { x.response_header.clone() }
+}
+
+@derive(Eq, Show)
+pub struct SimpleAttributeOperand {
+    pub type_definition_id: balaur.NodeId = balaur.NodeId {}
+    pub browse_path: Option<Vec<balaur.QualifiedName>> = .None
+    pub attribute_id: u32 = 0
+    pub index_range: Option<str> = .None
+}
+
+impl balaur.Codec for SimpleAttributeOperand {
+    fn encode(x: SimpleAttributeOperand, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.type_definition_id, mut e)?
+        e.array(x.browse_path)?
+        balaur.Codec.encode(x.attribute_id, mut e)?
+        balaur.Codec.encode(x.index_range, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> SimpleAttributeOperand fails { balaur.DecodeError } {
+        let out = SimpleAttributeOperand {}
+        out.type_definition_id = balaur.Codec.decode(mut d)?
+        out.browse_path = d.array()?
+        out.attribute_id = balaur.Codec.decode(mut d)?
+        out.index_range = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for SimpleAttributeOperand {
+    fn binary_id() -> u32 { 603 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterOperator {
+    Equals
+    IsNull
+    GreaterThan
+    LessThan
+    GreaterThanOrEqual
+    LessThanOrEqual
+    Like
+    Not
+    Between
+    InList
+    And
+    Or
+    Cast
+    InView
+    OfType
+    RelatedTo
+    BitwiseAnd
+    BitwiseOr
+    /// A value that the schema doesn't define, kept as it came.
+    Other(i32)
+}
+
+impl balaur.Codec for FilterOperator {
+    fn encode(x: FilterOperator, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        let value: i32 = match x {
+            .Equals => 0
+            .IsNull => 1
+            .GreaterThan => 2
+            .LessThan => 3
+            .GreaterThanOrEqual => 4
+            .LessThanOrEqual => 5
+            .Like => 6
+            .Not => 7
+            .Between => 8
+            .InList => 9
+            .And => 10
+            .Or => 11
+            .Cast => 12
+            .InView => 13
+            .OfType => 14
+            .RelatedTo => 15
+            .BitwiseAnd => 16
+            .BitwiseOr => 17
+            .Other(n) => n
+        }
+        balaur.Codec.encode(value, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> FilterOperator fails { balaur.DecodeError } {
+        let value: i32 = balaur.Codec.decode(mut d)?
+        match value {
+            0 => .Equals
+            1 => .IsNull
+            2 => .GreaterThan
+            3 => .LessThan
+            4 => .GreaterThanOrEqual
+            5 => .LessThanOrEqual
+            6 => .Like
+            7 => .Not
+            8 => .Between
+            9 => .InList
+            10 => .And
+            11 => .Or
+            12 => .Cast
+            13 => .InView
+            14 => .OfType
+            15 => .RelatedTo
+            16 => .BitwiseAnd
+            17 => .BitwiseOr
+            n => .Other(n)
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct ContentFilterElement {
+    pub filter_operator: FilterOperator = .Equals
+    pub filter_operands: Option<Vec<balaur.ExtensionObject>> = .None
+}
+
+impl balaur.Codec for ContentFilterElement {
+    fn encode(x: ContentFilterElement, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.filter_operator, mut e)?
+        e.array(x.filter_operands)?
+    }
+    fn decode(mut d: balaur.Decoder) -> ContentFilterElement fails { balaur.DecodeError } {
+        let out = ContentFilterElement {}
+        out.filter_operator = balaur.Codec.decode(mut d)?
+        out.filter_operands = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for ContentFilterElement {
+    fn binary_id() -> u32 { 585 }
+}
+
+@derive(Eq, Show)
+pub struct ContentFilter {
+    pub elements: Option<Vec<ContentFilterElement>> = .None
+}
+
+impl balaur.Codec for ContentFilter {
+    fn encode(x: ContentFilter, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        e.array(x.elements)?
+    }
+    fn decode(mut d: balaur.Decoder) -> ContentFilter fails { balaur.DecodeError } {
+        let out = ContentFilter {}
+        out.elements = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for ContentFilter {
+    fn binary_id() -> u32 { 588 }
+}
+
+@derive(Eq, Show)
+pub struct EventFilter {
+    pub select_clauses: Option<Vec<SimpleAttributeOperand>> = .None
+    pub where_clause: ContentFilter = ContentFilter {}
+}
+
+impl balaur.Codec for EventFilter {
+    fn encode(x: EventFilter, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        e.array(x.select_clauses)?
+        balaur.Codec.encode(x.where_clause, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> EventFilter fails { balaur.DecodeError } {
+        let out = EventFilter {}
+        out.select_clauses = d.array()?
+        out.where_clause = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for EventFilter {
+    fn binary_id() -> u32 { 727 }
+}
+
+@derive(Eq, Show)
+pub struct ContentFilterElementResult {
+    pub status_code: balaur.StatusCode = balaur.StatusCode {}
+    pub operand_status_codes: Option<Vec<balaur.StatusCode>> = .None
+    pub operand_diagnostic_infos: Option<Vec<balaur.DiagnosticInfo>> = .None
+}
+
+impl balaur.Codec for ContentFilterElementResult {
+    fn encode(x: ContentFilterElementResult, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.status_code, mut e)?
+        e.array(x.operand_status_codes)?
+        e.array(x.operand_diagnostic_infos)?
+    }
+    fn decode(mut d: balaur.Decoder) -> ContentFilterElementResult fails { balaur.DecodeError } {
+        let out = ContentFilterElementResult {}
+        out.status_code = balaur.Codec.decode(mut d)?
+        out.operand_status_codes = d.array()?
+        out.operand_diagnostic_infos = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for ContentFilterElementResult {
+    fn binary_id() -> u32 { 606 }
+}
+
+@derive(Eq, Show)
+pub struct ContentFilterResult {
+    pub element_results: Option<Vec<ContentFilterElementResult>> = .None
+    pub element_diagnostic_infos: Option<Vec<balaur.DiagnosticInfo>> = .None
+}
+
+impl balaur.Codec for ContentFilterResult {
+    fn encode(x: ContentFilterResult, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        e.array(x.element_results)?
+        e.array(x.element_diagnostic_infos)?
+    }
+    fn decode(mut d: balaur.Decoder) -> ContentFilterResult fails { balaur.DecodeError } {
+        let out = ContentFilterResult {}
+        out.element_results = d.array()?
+        out.element_diagnostic_infos = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for ContentFilterResult {
+    fn binary_id() -> u32 { 609 }
+}
+
+@derive(Eq, Show)
+pub struct EventFilterResult {
+    pub select_clause_results: Option<Vec<balaur.StatusCode>> = .None
+    pub select_clause_diagnostic_infos: Option<Vec<balaur.DiagnosticInfo>> = .None
+    pub where_clause_result: ContentFilterResult = ContentFilterResult {}
+}
+
+impl balaur.Codec for EventFilterResult {
+    fn encode(x: EventFilterResult, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        e.array(x.select_clause_results)?
+        e.array(x.select_clause_diagnostic_infos)?
+        balaur.Codec.encode(x.where_clause_result, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> EventFilterResult fails { balaur.DecodeError } {
+        let out = EventFilterResult {}
+        out.select_clause_results = d.array()?
+        out.select_clause_diagnostic_infos = d.array()?
+        out.where_clause_result = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for EventFilterResult {
+    fn binary_id() -> u32 { 736 }
+}
+
+@derive(Eq, Show)
+pub struct EventFieldList {
+    pub client_handle: u32 = 0
+    pub event_fields: Option<Vec<balaur.Variant>> = .None
+}
+
+impl balaur.Codec for EventFieldList {
+    fn encode(x: EventFieldList, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.client_handle, mut e)?
+        e.array(x.event_fields)?
+    }
+    fn decode(mut d: balaur.Decoder) -> EventFieldList fails { balaur.DecodeError } {
+        let out = EventFieldList {}
+        out.client_handle = balaur.Codec.decode(mut d)?
+        out.event_fields = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for EventFieldList {
+    fn binary_id() -> u32 { 919 }
+}
+
+@derive(Eq, Show)
+pub struct EventNotificationList {
+    pub events: Option<Vec<EventFieldList>> = .None
+}
+
+impl balaur.Codec for EventNotificationList {
+    fn encode(x: EventNotificationList, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        e.array(x.events)?
+    }
+    fn decode(mut d: balaur.Decoder) -> EventNotificationList fails { balaur.DecodeError } {
+        let out = EventNotificationList {}
+        out.events = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for EventNotificationList {
+    fn binary_id() -> u32 { 916 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ElementOperand {
+    pub index: u32 = 0
+}
+
+impl balaur.Codec for ElementOperand {
+    fn encode(x: ElementOperand, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.index, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> ElementOperand fails { balaur.DecodeError } {
+        let out = ElementOperand {}
+        out.index = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for ElementOperand {
+    fn binary_id() -> u32 { 594 }
+}
+
+@derive(Eq, Show)
+pub struct LiteralOperand {
+    pub value: balaur.Variant = .Empty
+}
+
+impl balaur.Codec for LiteralOperand {
+    fn encode(x: LiteralOperand, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.value, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> LiteralOperand fails { balaur.DecodeError } {
+        let out = LiteralOperand {}
+        out.value = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for LiteralOperand {
+    fn binary_id() -> u32 { 597 }
+}

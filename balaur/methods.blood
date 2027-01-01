@@ -1,0 +1,82 @@
+/// Calling methods (Part 4, 5.12).
+namespace balaur
+
+/// Requests that failed half-way. A method can't be taken back, so this says what is known.
+@derive(Eq, Show)
+pub struct CallError {
+    /// Results of the first calls, from requests that were answered. Of the next ones, up to the limit for one
+    /// request, nothing is known unless `error` is a `Fault`: **they may have been carried out**. The rest weren't sent.
+    pub done: Vec<balaur.ua.CallMethodResult>
+    pub error: ClientError
+}
+
+@derive(Copy, Eq, Show)
+pub struct CallOptions {
+    /// How long to wait for the answer to each request; 0 for the session's `request_timeout_ms`. After that the
+    /// server may still be working on it.
+    pub timeout_ms: u32 = 0
+}
+
+/// What a method takes and gives back.
+@derive(Eq, Show)
+pub struct MethodSignature {
+    pub inputs: Vec<balaur.ua.Argument>
+    pub outputs: Vec<balaur.ua.Argument>
+}
+
+/// Calls methods, in as many requests as the server's limits need, with one result for each.
+///
+/// The server may carry out the calls of one request in any order, or at the same time. If the order matters, call them one by
+/// one. Nothing is ever called twice by itself, not even after `reconnect`.
+///
+/// A bad `status_code` in a result means that this method failed. If it is `BadInvalidArgument`, `input_argument_results` says which
+/// argument was wrong.
+pub fn Session.call(mut s: Session, calls: [balaur.ua.CallMethodRequest], options: CallOptions = CallOptions {}) -> Vec<balaur.ua.CallMethodResult>
+    needs { Link, UaCrypto, std.sys.Clock } fails { CallError } {
+    let size = batch_size(s, s.limits.call)
+    let timeout = if options.timeout_ms == 0 { s.config.request_timeout_ms } else { options.timeout_ms }
+    let done: Vec<balaur.ua.CallMethodResult> = []
+    while done.len() < calls.len() {
+        let end = std.num.min<u64>(calls.len(), done.len() + size)
+        let asked = end - done.len()
+        let request = balaur.ua.CallRequest { methods_to_call: .Some(calls[done.len()..end].to_vec()) }
+        let answer: balaur.ua.CallResponse = exchange_for(mut s, request, timeout) catch { e => fail CallError { done, error: e } }
+        let results = answer.results ?? []
+        if results.len() != asked { fail CallError { done, error: .BadResponse } }
+        done.append_move(results)
+    }
+    done
+}
+
+/// Calls one method of an object. `arguments` have to have the types that `method_signature` tells.
+pub fn Session.call_method(mut s: Session, object: NodeId, method: NodeId, arguments: [Variant]) -> balaur.ua.CallMethodResult
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let one = balaur.ua.CallMethodRequest { object_id: object.clone(), method_id: method.clone(), input_arguments: .Some(arguments.to_vec()) }
+    let results = s.call([one]) catch { CallError { error, .. } => fail error }
+    results[0].clone()
+}
+
+/// Asks what a method takes and gives back. A method without arguments often has no lists, so nothing tells it
+/// from a node that isn't a method.
+pub fn Session.method_signature(mut s: Session, method: NodeId) -> MethodSignature needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let properties = balaur.ua.BrowseDescription { reference_type_id: NodeId.numeric(0, balaur.ids.HAS_PROPERTY), ..children_of(method) }
+    let found = s.browse([properties])?
+    if found[0].status.is_bad() { fail .Fault(balaur.ua.ResponseHeader { service_result: found[0].status }) }
+    let out = MethodSignature { inputs: [], outputs: [] }
+    for r in found[0].references {
+        if r.browse_name == QualifiedName.new(0, "InputArguments") { out.inputs = read_arguments(mut s, r.node_id.node)? }
+        if r.browse_name == QualifiedName.new(0, "OutputArguments") { out.outputs = read_arguments(mut s, r.node_id.node)? }
+    }
+    out
+}
+
+priv fn read_arguments(mut s: Session, node: NodeId) -> Vec<balaur.ua.Argument> needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let v = s.read_value(node)?
+    if v.status.is_bad() { fail .Fault(balaur.ua.ResponseHeader { service_result: v.status }) }
+    if v.value is .Empty { return [] }
+    let .Array(a) = v.value else { fail .BadResponse }
+    let .ExtensionObject(items) = a.values else { fail .BadResponse }
+    let out: Vec<balaur.ua.Argument> = []
+    for x in items ?? [] { out.push(x.decode_as<balaur.ua.Argument>(s.config.channel.limits) catch { _ => fail .BadResponse }) }
+    out
+}

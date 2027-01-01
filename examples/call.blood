@@ -1,0 +1,72 @@
+/// Calls a method:
+///
+///     blood run examples.call.main -- opc.tcp://localhost:4840 OBJECT METHOD VALUE...
+///
+/// OBJECT and METHOD are node ids such as `ns=2;s=Pump`, or paths from Objects such as `/2:Hall/2:Pump/2:start`. Without the right
+/// number of values it says what the method wants, and calls nothing. The connection has no security: anybody on the way
+/// can read and change what it sends. See `examples/secure.blood` for one that has.
+namespace examples.call
+
+/// A message ready to print.
+@derive(Eq, Show)
+priv struct Failed { priv why: str }
+
+priv fn failed(e: balaur.ClientError) -> Failed { Failed { why: e.message() } }
+
+/// Such as `speed (i=11), start (i=1)`.
+priv fn names_of(arguments: [balaur.ua.Argument]) -> str {
+    let out: Vec<str> = []
+    for a in arguments { out.push("${a.name ?? "?"} (${a.data_type}${if a.value_rank >= 0 { ", an array" } else { "" }})") }
+    if out.len() == 0 { "nothing" } else { std.text.join(out, ", ") }
+}
+
+priv fn call(mut s: balaur.Session, args: [str]) -> str needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Failed } {
+    let nodes = examples.find.nodes(mut s, args[0..2]) catch { e => fail Failed { why: e.why } }
+    let known = s.method_signature(nodes[1]) catch { e => fail failed(e) }
+    let texts = args[2..args.len()]
+    if known.inputs.len() != texts.len() { fail Failed { why: "the method wants ${names_of(known.inputs)}, and gives ${names_of(known.outputs)}" } }
+
+    let book = balaur.TypeBook.new()
+    let types: Vec<balaur.NodeId> = []
+    for a in known.inputs { types.push(a.data_type.clone()) }
+    s.learn_types(mut book, types) catch { e => fail failed(e) }
+    let values: Vec<balaur.Variant> = []
+    for i in 0..texts.len() {
+        let name = known.inputs[i].name ?? "?"
+        if known.inputs[i].value_rank >= 0 { fail Failed { why: "$name: this example can't send arrays" } }
+        values.push(book.parse(types[i], texts[i]) catch {
+            balaur.TextError.WrongText => fail Failed { why: "$name: ${texts[i]} isn't a value of the type ${types[i]}" }
+            balaur.TextError.NoSimpleType(t) => fail Failed { why: "$name: the type $t can't be written from text" }
+        })
+    }
+
+    let r = s.call_method(nodes[0], nodes[1], values) catch { e => fail failed(e) }
+    if r.status_code.is_bad() { fail Failed { why: "the method failed: ${r.status_code}" } }
+    let results = r.output_arguments ?? []
+    s.learn_values(mut book, results) catch { e => fail failed(e) }
+    let out = "${r.status_code}\n"
+    for i in 0..results.len() {
+        let name = if i < known.outputs.len() { known.outputs[i].name ?? "?" } else { "?" }
+        let text = if results[i] is .ExtensionObject(x) && (try book.decode(x, balaur.Limits {})) is .Ok(record) { examples.text.record_text(book, record) }
+            else { examples.text.text_of(results[i]) }
+        out.push("${examples.text.printable(name, 80)} = ${examples.text.printable(text, 500)}\n")
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, balaur.Link.Tcp } {
+        let args = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: call opc.tcp://host:port/path OBJECT METHOD VALUE...")
+            return 2
+        }
+        try {
+            let s = balaur.Session.open(args[0], .Anonymous, balaur.SessionConfig {}) catch { e => fail failed(e) }
+            let result = try call(mut s, args[1..args.len()])
+            let _ = s.close()
+            std.sys.Stdio.write_out(result?) ?? ()
+            0
+        } catch { Failed { why } => { std.sys.Stdio.eprintln(examples.text.printable(why, 500)); 1 } }
+    }
+}

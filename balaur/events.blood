@@ -1,0 +1,196 @@
+/// Events (Part 4, 7.22.3): which fields of which events to report. They come from `Session.next_notice`, like values.
+namespace balaur
+
+/// What an item that watches events has reported.
+@derive(Eq, Show)
+pub struct ServerEvent {
+    /// From `Monitored`.
+    pub handle: u32
+    /// One for each field that the item's filter asks for, in that order. `.Empty` if the event doesn't have the field, and
+    /// a StatusCode if the server can't tell its value.
+    pub fields: Vec<Variant>
+    /// This isn't an event of its own: the server had to drop some, because the queue of this item was full.
+    pub overflow: bool
+    /// True if newer events have already been reported.
+    pub late: bool = false
+}
+
+@derive(Eq, Show)
+pub struct EventList {
+    pub subscription: Subscription
+    /// Number of the message.
+    pub sequence: u32
+    pub published: DateTime
+    /// True if newer notices have already been reported. The message had been given up as lost.
+    pub late: bool
+    pub events: Vec<ServerEvent>
+}
+
+/// Which events to report.
+@derive(Eq, Show)
+pub enum EventTest {
+    /// Events of this type or one of its subtypes.
+    OfType(NodeId)
+    /// A field next to a value, for example `.GreaterThanOrEqual` and `.UInt16(500)` for the severity. An event without the field doesn't pass.
+    Compare { field: balaur.ua.SimpleAttributeOperand, operator: balaur.ua.FilterOperator, value: Variant }
+    Not(Box<EventTest>)
+    /// An empty list of these two tests nothing, wherever it stands.
+    All(Vec<EventTest>)
+    Any(Vec<EventTest>)
+}
+
+/// A field of an event, such as `Severity`, `AckedState/Id` or `2:Pump/2:Speed`, where the number before a name is its
+/// namespace. It may belong to any type of event.
+pub fn event_field(path: str) -> balaur.ua.SimpleAttributeOperand fails { std.Malformed } {
+    let names: Vec<QualifiedName> = []
+    for part in path.split("/") {
+        let name = read_qualified(part) catch { _ => fail std.Malformed { at: 0 } }
+        if (name.name ?? "").is_empty() { fail std.Malformed { at: 0 } }
+        names.push(name)
+    }
+    value_field(names)
+}
+
+priv fn value_field(names: Vec<QualifiedName>) -> balaur.ua.SimpleAttributeOperand {
+    balaur.ua.SimpleAttributeOperand {
+        type_definition_id: NodeId.numeric(0, balaur.ids.BASE_EVENT_TYPE), browse_path: .Some(names.clone()), attribute_id: balaur.ids.ATTRIBUTE_VALUE,
+    }
+}
+
+/// Watches the events of a node, such as the Server object (`balaur.ids.SERVER`), which reports those of the whole server.
+///
+/// If `EventType` isn't among the fields, it's added as the last one, because only it shows that the server dropped events.
+pub fn watch_events(node: NodeId, fields: [balaur.ua.SimpleAttributeOperand], events: EventTest) -> MonitorItem fails { EncodeError } {
+    let selected = fields.to_vec()
+    let type_field = value_field([QualifiedName.new(0, "EventType")])
+    if !selected.any({ x => x.browse_path == type_field.browse_path && x.attribute_id == type_field.attribute_id }) { selected.push(type_field) }
+    let filter = balaur.ua.EventFilter { select_clauses: .Some(selected), where_clause: where_clause(events)? }
+    MonitorItem {
+        target: balaur.ua.ReadValueId { node_id: node.clone(), attribute_id: balaur.ids.ATTRIBUTE_EVENT_NOTIFIER },
+        sampling_ms: 0.0, queue_size: 1000, filter: ExtensionObject.from(filter, Limits {})?,
+    }
+}
+
+/// The test as the list that the server wants, in which each element comes before its operands.
+priv fn where_clause(t: EventTest) -> balaur.ua.ContentFilter fails { EncodeError } {
+    let out: Vec<balaur.ua.ContentFilterElement> = []
+    let _root = add_test(t, mut out, 0)?
+    balaur.ua.ContentFilter { elements: if out.len() == 0 { .None } else { .Some(out) } }
+}
+
+/// Adds the elements for a test, and gives the place of the first. None if it tests nothing.
+priv fn add_test(t: EventTest, mut out: Vec<balaur.ua.ContentFilterElement>, level: u64) -> Option<u64> fails { EncodeError } {
+    if level > 100 { fail .TooDeep }
+    let at = out.len()
+    match t {
+        .OfType(kind) => out.push(balaur.ua.ContentFilterElement { filter_operator: .OfType, filter_operands: .Some([literal(.NodeId(kind.clone()))?]) })
+        .Compare { field, operator, value } => out.push(balaur.ua.ContentFilterElement {
+            filter_operator: operator, filter_operands: .Some([ExtensionObject.from(field, Limits {})?, literal(value)?]),
+        })
+        .Not(x) => {
+            out.push(balaur.ua.ContentFilterElement { filter_operator: .Not })
+            let inner = add_test(x.view(), mut out, level + 1)? ?? { out.truncate(at); return .None }
+            out[at].filter_operands = .Some([element(inner)?])
+        }
+        .All(xs) => return add_tests(xs, .And, mut out, level)?
+        .Any(xs) => return add_tests(xs, .Or, mut out, level)?
+    }
+    .Some(at)
+}
+
+/// And and Or take two operands each, so more become a chain.
+priv fn add_tests(tests: [EventTest], operator: balaur.ua.FilterOperator, mut out: Vec<balaur.ua.ContentFilterElement>, level: u64) -> Option<u64> fails { EncodeError } {
+    let real: Vec<u64> = []
+    for i in 0..tests.len() { if !tests_nothing(tests[i], level)? { real.push(i) } }
+    if real.len() == 0 { return .None }
+    let first = out.len()
+    // The chain first: element k joins test k with the next element, the last one joins the last two tests.
+    for _ in 1..real.len() { out.push(balaur.ua.ContentFilterElement { filter_operator: operator }) }
+    let places: Vec<u64> = []
+    for i in real { places.push(add_test(tests[i], mut out, level + 1)? ?? 0) }
+    for k in 1..real.len() {
+        let rest = if k + 1 < real.len() { first + k } else { places[k] }
+        out[first + k - 1].filter_operands = .Some([element(places[k - 1])?, element(rest)?])
+    }
+    .Some(if real.len() == 1 { places[0] } else { first })
+}
+
+priv fn tests_nothing(t: EventTest, level: u64) -> bool fails { EncodeError } {
+    if level > 100 { fail .TooDeep }
+    match t {
+        .Not(x) => return tests_nothing(x.view(), level + 1)?
+        .All(xs) | .Any(xs) => { for x in xs { if !tests_nothing(x, level + 1)? { return false } }; return true }
+        _ => return false
+    }
+}
+
+priv fn literal(value: Variant) -> ExtensionObject fails { EncodeError } { ExtensionObject.from(balaur.ua.LiteralOperand { value: value.clone() }, Limits {})? }
+priv fn element(at: u64) -> ExtensionObject fails { EncodeError } { ExtensionObject.from(balaur.ua.ElementOperand { index: at.to_u32() }, Limits {})? }
+
+priv fn read_events(key: Subscription, m: balaur.ua.NotificationMessage, late: bool, data: ExtensionObject, mut budget: Limits) -> Option<Notice> {
+    let n = read_part<balaur.ua.EventNotificationList>(data, mut budget) ?? { return .None }
+    let events: Vec<ServerEvent> = []
+    let full = Variant.NodeId(NodeId.numeric(0, balaur.ids.EVENT_QUEUE_OVERFLOW_EVENT_TYPE))
+    for x in n.events ?? [] {
+        let fields = x.event_fields.clone() ?? []
+        let overflow = fields.any({ f => f == full })
+        events.push(ServerEvent { handle: x.client_handle, fields, overflow, late })
+    }
+    .Some(.Events(EventList { subscription: key, sequence: m.sequence_number, published: m.publish_time, late, events }))
+}
+
+/// The indices of namespaces that an item names, outside of namespace 0.
+priv fn indices_in(item: MonitorItem) -> Vec<u16> {
+    let seen: Vec<u16> = []
+    let _same = renumber_item(item, Map.new(), mut seen)
+    seen
+}
+
+/// The item with its namespaces renumbered, in the node, the data encoding and a filter for events. `seen` gets the old indices.
+priv fn renumber_item(item: MonitorItem, moves: Map<u16, u16>, mut seen: Vec<u16>) -> MonitorItem {
+    let out = item.clone()
+    renumber(mut out.target.node_id.namespace_index, moves, mut seen)
+    renumber(mut out.target.data_encoding.namespace_index, moves, mut seen)
+    let filter = match (try item.filter.decode_as<balaur.ua.EventFilter>(Limits {})) { .Ok(f) => f.clone(), .Err(_) => return out }
+    let clauses = filter.select_clauses.clone() ?? []
+    for i in 0..clauses.len() { renumber_field(mut clauses[i], moves, mut seen) }
+    filter.select_clauses = .Some(clauses)
+    let elements = filter.where_clause.elements.clone() ?? []
+    for i in 0..elements.len() {
+        let operands = elements[i].filter_operands.clone() ?? []
+        for k in 0..operands.len() { operands[k] = renumber_operand(operands[k], moves, mut seen) }
+        elements[i].filter_operands = .Some(operands)
+    }
+    filter.where_clause.elements = .Some(elements)
+    out.filter = ExtensionObject.from(filter, Limits {}) ?? { return out }
+    out
+}
+
+priv fn renumber(mut index: u16, moves: Map<u16, u16>, mut seen: Vec<u16>) {
+    if index == 0 { return }
+    if !seen.contains(index) { seen.push(index) }
+    index = moves.get(index) ?? index
+}
+
+priv fn renumber_field(mut f: balaur.ua.SimpleAttributeOperand, moves: Map<u16, u16>, mut seen: Vec<u16>) {
+    renumber(mut f.type_definition_id.namespace_index, moves, mut seen)
+    let path = f.browse_path.clone() ?? []
+    for i in 0..path.len() { renumber(mut path[i].namespace_index, moves, mut seen) }
+    f.browse_path = .Some(path)
+}
+
+priv fn renumber_operand(x: ExtensionObject, moves: Map<u16, u16>, mut seen: Vec<u16>) -> ExtensionObject {
+    if (try x.decode_as<balaur.ua.SimpleAttributeOperand>(Limits {})) is .Ok(field) {
+        let f = field.clone()
+        renumber_field(mut f, moves, mut seen)
+        return ExtensionObject.from(f, Limits {}) ?? x.clone()
+    }
+    let value = match (try x.decode_as<balaur.ua.LiteralOperand>(Limits {})) { .Ok(l) => l.value.clone(), .Err(_) => return x.clone() }
+    let moved = match move value {
+        .NodeId(n) => { let id = n; renumber(mut id.namespace_index, moves, mut seen); Variant.NodeId(id) }
+        .ExpandedNodeId(n) => { let id = n; renumber(mut id.node.namespace_index, moves, mut seen); Variant.ExpandedNodeId(id) }
+        .QualifiedName(n) => { let name = n; renumber(mut name.namespace_index, moves, mut seen); Variant.QualifiedName(name) }
+        _ => return x.clone()
+    }
+    literal(moved) ?? x.clone()
+}

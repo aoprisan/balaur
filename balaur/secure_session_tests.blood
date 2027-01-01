@@ -234,6 +234,49 @@ test "a session of a user with a certificate gets over a broken connection" {
     }
 }
 
+/// Trusts two servers, and whatever they call themselves.
+priv layer Trust.Both: Trust {
+    fn check(q: CertificateQuestion) fails { TrustError } {
+        let c = leaf_of(q.certificate)
+        if c != .Some(toy_server()) && c != .Some(toy_certificate("mallory", 256)) { fail .Untrusted }
+    }
+}
+
+test "after a broken connection only the same server will do, even if another one is trusted" {
+    let secured = ToyConfig { secured: .Some(Y_SECURED), secured_logins: [login(.UserName, .None)] }
+    let clear = ToyConfig { secured: .Some(Y_SECURED), logins: [login(.UserName, .Some(SecurityPolicy.Basic256Sha256.uri()))] }
+    for (first, config) in [(secured, y_config(Y_SECURED)), (clear, SessionConfig {})] {
+        provide { std.sys.Clock.Test, ToyRandom(3), std.sys.Net.Live, ToyCrypto(toy_client()), Trust.Both, ToyLink(first.clone()) } {
+            let s = Session.open(T_URL, y_user(), config.clone())?
+            let _ = ToyLog.act(.Cut)
+            let other = first.clone()
+            other.name = "urn:mallory"
+            other.certificate = toy_certificate("mallory", 256)
+            provide { ToyLink(other) } {
+                let report = try s.reconnect(y_user())
+                let _ = s.close()
+                assert report is .Err(.NotTheServer)
+                // Without a secured channel the old login is tried first, and only the first server can read that.
+                if y_token() is .Some(token) {
+                    assert config.channel.policy == .None
+                    assert toy_unblocks(Y_SECURED.0, toy_certificate("mallory", 256), token.password ?? []) is .None
+                    assert toy_unblocks(Y_SECURED.0, toy_server(), token.password ?? []) is .Some(_)
+                }
+            }
+        }
+    }
+}
+
+test "the first connection can ask for a certain server" {
+    for (uri, expected) in [("urn:toy", Option<ClientError>.None), ("urn:other", .Some(.NotTheServer))] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, ToyCrypto(toy_client()), Trust.Toy, ToyLink(ToyConfig { secured: .Some(Y_SECURED) }) } {
+            let config = y_config(Y_SECURED)
+            config.server_uri = .Some(uri.clone())
+            assert y_open(.Anonymous, config) == expected
+        }
+    }
+}
+
 test "passwords over 64 bytes are refused where they have to be encrypted" {
     for n in [0u64, 64, 65, 1000] {
         let config = ToyConfig { secured: .Some(Y_SECURED), secured_logins: [login(.UserName, .None)] }

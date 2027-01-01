@@ -5,9 +5,9 @@ runs next to the others, and the restarts come last.
 
 | Server | Version | Phase | Policy | Last run | Result |
 |---|---|---|---|---|---|
-| asyncua (Python) | 3.0.1 | 2 to 5 | None, and all three with both modes | 2026-12-31 | passed |
-| open62541 (C) | 1.5.11, commit `0efcedd79fde` | 2 to 5 | None, and all three with both modes | 2026-12-31 | passed |
-| Eclipse Milo (Java), `milo-server-examples` | 1.1.8 | 2 to 5 | None, `Basic256Sha256` with SignAndEncrypt | 2026-12-31 | passed |
+| asyncua (Python) | 3.0.1 | all | None, and all three with both modes | 2027-01-01 | passed |
+| open62541 (C) | 1.5.11, commit `0efcedd79fde` | all | None, and all three with both modes | 2027-01-01 | passed |
+| Eclipse Milo (Java), `milo-server-examples` | 1.1.8 | all | None, `Basic256Sha256` with SignAndEncrypt | 2027-01-01 | passed |
 
 Phase 6 ran everything secured once more with `BALAUR_CRYPTO=experimental`, on the same day and with the same results.
 
@@ -52,6 +52,20 @@ After the steps of phase 2, in a session with an anonymous login:
     end is `BadIndexRangeNoData` on all three.
 
 The browse and write examples were run against all three.
+
+## Methods, events and alarms (0.4.0)
+
+In one session, next to all the rest (`interop/client/events.blood`):
+
+1. Call a method, compare the result and the declared arguments, then call it without arguments and with wrong ones.
+2. Watch the events of the Server object from a severity of 500 up, leaving out conditions, and make events of 100, 700, 499 and 500:
+   only 700 and 500 may arrive. Milo's example server gives all its events the severity 2, so there it's only a test that some arrive.
+3. asyncua and open62541: refresh without alarms, start one, learn of it again from another refresh, end it. On open62541
+   also acknowledge it with a comment, acknowledge the old state again, which has to fail, and confirm.
+
+asyncua has no methods for acknowledging, and its condition is of ConditionType itself, see below. Milo's example server has no conditions. The examples
+`call`, `alarms` and `check` were run against all three. open62541 is built with its full namespace 0 and its
+support for alarms, which it calls experimental.
 
 ## What phase 4 runs
 
@@ -98,6 +112,12 @@ lists. The servers' keys have 2048 bits, open62541's 4096.
 
 ## What differs between servers
 
+- **asyncua's `OfType` doesn't know subtypes**: only an event of exactly this type passes. So `watch_alarms` sees no AlarmConditionType there.
+- asyncua can't answer a select clause whose path is null instead of empty, and only offers ConditionRefresh if the program sets
+  `bind_condition_methods`. Without it the answer is `BadNothingToDo`.
+- **open62541 1.5.11 silently ignores a comment without a language.** Its events after an acknowledgement have no Time.
+- Too few arguments of a method are `BadArgumentsMissing` on all three. Two texts instead of numbers are `BadInvalidArgument` on asyncua and
+  open62541. Milo's method takes one number, and two texts are `BadTooManyArguments`.
 - **asyncua doesn't describe the standard's own structures**, such as `Argument` or `ServerStatusDataType`: they have
   no DataTypeDefinition there. `x.decode_as<balaur.ua.Argument>(..)` reads those. open62541 and Milo describe them.
 - open62541 makes no node for the encoding of a type that an application adds, so only `learn_variables` finds that type.

@@ -102,3 +102,9 @@ AWS-LC stays the one to use. Results and limits: `docs/phase6.md`. Nothing was p
 - [x] `find_servers`, registered nodes, parts of arrays
 - [x] Namespaces by URI; `reconnect` follows them when their indices change
 - [x] 0.3.0: all of these together
+- [x] Errors as sentences
+- [x] Methods (`docs/methods.md`), events, alarms and conditions (`docs/events.md`); examples: `call`, `alarms`, `check`
+- [x] A security review of our own, and what an outside auditor needs (`docs/audit.md`)
+- [ ] An audit by somebody else
+- [ ] A real device
+- [x] 0.4.0: all of these together

@@ -3,7 +3,7 @@
 OPC UA client library in Blood (blood-lang.org). `solomonar` is a separate SOAP library; don't mix
 them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
-override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocation.md`.
+override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocation.md`. For security: `docs/audit.md`.
 
 ## Ground rules
 
@@ -29,7 +29,7 @@ override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocat
 | `balaur_awslc/` | `UaCrypto` layer over AWS-LC (needs `allow_ffi`) |
 | `balaur_experimental_crypto/` | `UaCrypto` in pure Blood. An unaudited experiment: never a default, a fallback or in an example. No FFI |
 | `codegen/` | generates `balaur/ua/` from the official schemas in `codegen/schemas/` |
-| `examples/` | browse, subscribe, secure |
+| `examples/` | browse, subscribe, write, call, alarms, secure; `check` reports about a device and only reads |
 | `interop/` | `simulator.py` runs asyncua against the test server; `run.sh` builds and starts reference servers, `client/` is the program that runs against them; `timing/` looks for timing leaks |
 | `docs/phase0-probe/` | throwaway AWS-LC probe, its own workspace; not part of the build |
 
@@ -47,6 +47,8 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
   `toy_socket_tests.blood` puts that server behind a socket. It stays test code: a real server would be a package of its own.
 - `TypeBook` in `records.blood` decodes structures that the server defines. Decoding is pure; `Session.learn_*` asks.
   Definitions are hostile input, too: every structure and field counts against `Limits.max_elements` (`docs/types.md`).
+- `message()` (`messages.blood`) is for people, one line without control characters; `Show` is for developers and can hold text from the server.
+- `events.blood` makes the filters and reads the events, `alarms.blood` is Part 9 on top: `AlarmBook` is pure, and says itself when it's incomplete.
 - `Feed` in `subscription.blood` holds a session's subscriptions, and `Sequencer` (pure) the order of their
   messages. Every sequence number leaves it as a message or as lost.
 
@@ -63,7 +65,7 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - Enforce depth, length, chunk-count and message-size limits while decoding, not afterwards.
 - A service fault and a per-item bad StatusCode are different things in the API.
 - Never send a password unencrypted. Never lose subscription data silently: each way to lose it has a notice (`docs/phase4.md`).
-- A namespace index can mean something else after a restart. Whatever keeps node ids over a new session keeps the URI, too, as `ItemState.home` does.
+- A namespace index can mean something else after a restart. Whatever keeps node ids over a new session keeps the URI, too, as `ItemState.homes` does.
 - Security failures on receive all give the same error and close the channel; verify the signature
   before looking at the padding.
 - In `balaur_experimental_crypto` nothing may branch on a secret or use one as an index. Blood's overflow check on
@@ -71,11 +73,12 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - Unknown certificates are rejected by default. A certificate on its CA's newest revocation list is always refused, and a
   list that can't be used is an error, never ignored (`docs/revocation.md`).
 - A package's `caps` have to list everything it `needs`, and dependents pass that on. The workspace doesn't notice when one is missing; `just outside` does.
+- Work and memory for what a server sends have a limit and grow no faster than its size: take from a `VecDeque`, not with `remove(0)` from a long list.
 - Closures that capture can't be stored: notifications are pull-based, not callbacks.
 
 ## Out of scope
 
-Server side, PubSub, historical access, alarms and conditions, methods, HTTPS/WebSocket transport,
+Server side, PubSub, historical access, HTTPS/WebSocket transport,
 JSON/XML encoding, ECC policies, Basic128Rsa15, Basic256. Leave room, but don't build them.
 
 ## Commands
