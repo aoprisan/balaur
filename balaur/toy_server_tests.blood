@@ -70,6 +70,7 @@ priv struct ToyConfig {
     priv certificate: Vec<u8> = toy_server()
     priv secured_logins: Vec<balaur.ua.UserTokenPolicy> = [balaur.ua.UserTokenPolicy { policy_id: .Some("anon") }]
     priv lie: ToyLie = .Nothing
+    priv types: Vec<ToyType> = []
 }
 
 /// What a dishonest server, or somebody in between, does.
@@ -504,7 +505,8 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
         let items = q.nodes_to_read ?? []
         if too_many(t.config.limits.read, items.len()) { return refused }
         let results: Vec<DataValue> = []
-        for i in items { results.push(toy_read(t, i.node_id)) }
+        for i in items { results.push(if i.attribute_id == balaur.ids.ATTRIBUTE_DATA_TYPE_DEFINITION { toy_definition(t, i.node_id) }
+            else if i.attribute_id == balaur.ids.ATTRIBUTE_DATA_TYPE { DataValue { value: .NodeId(i.node_id.clone()) } } else { toy_read(t, i.node_id) }) }
         shorten(mut results, m)
         return t_encoded(balaur.ua.ReadResponse { response_header: header, results: .Some(results) })
     }
@@ -535,7 +537,7 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
         let asked = q.requested_max_references_per_node.to_u64()
         let page = if asked == 0 { t.config.page } else { std.num.min<u64>(asked, t.config.page) }
         let results: Vec<balaur.ua.BrowseResult> = []
-        for i in items { results.push(toy_page(mut t, t_num(i.node_id), 0, page)) }
+        for i in items { results.push(if i.browse_direction == .Inverse { toy_source(t, i) } else { toy_page(mut t, t_num(i.node_id), 0, page) }) }
         shorten(mut results, m)
         return t_encoded(balaur.ua.BrowseResponse { response_header: header, results: .Some(results) })
     }
@@ -632,6 +634,32 @@ priv fn toy_page(mut t: Toy, node: u64, from: u64, page: u64) -> balaur.ua.Brows
         t.peak = std.num.max<u64>(t.peak, t.open.len())
     }
     r
+}
+
+/// A data type of the test server.
+@derive(Eq, Show)
+priv struct ToyType {
+    priv id: NodeId
+    priv parent: NodeId
+    priv definition: Variant = .Empty
+    priv encoding: NodeId = NodeId {}
+}
+
+priv fn toy_definition(t: Toy, node: NodeId) -> DataValue {
+    for x in t.config.types { if x.id == node && !(x.definition is .Empty) { return DataValue { value: x.definition.clone() } } }
+    DataValue { status: balaur.status.BAD_ATTRIBUTE_ID_INVALID }
+}
+
+/// Where a reference to a data type or an encoding comes from.
+priv fn toy_source(t: Toy, q: balaur.ua.BrowseDescription) -> balaur.ua.BrowseResult {
+    let references: Vec<balaur.ua.ReferenceDescription> = []
+    for x in t.config.types {
+        let from: Option<NodeId> = if q.reference_type_id == NodeId.numeric(0, balaur.ids.HAS_SUBTYPE) && x.id == q.node_id { .Some(x.parent.clone()) }
+            else if q.reference_type_id == NodeId.numeric(0, balaur.ids.HAS_ENCODING) && x.encoding == q.node_id { .Some(x.id.clone()) }
+            else { .None }
+        if from is .Some(n) { references.push(balaur.ua.ReferenceDescription { node_id: ExpandedNodeId { node: n.clone() } }) }
+    }
+    balaur.ua.BrowseResult { references: .Some(references) }
 }
 
 priv fn toy_reference(node: u64, k: u64) -> balaur.ua.ReferenceDescription {

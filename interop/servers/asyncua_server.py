@@ -3,7 +3,8 @@
 The second argument is a folder with its certificate and key, server.pem and server.key, and with
 trusted/, the clients that it lets in. It knows one user: user, with password1, or with the
 certificate trusted/user.der.
-Under Objects it has 1:Numbers with the Int32 variable 1:Level, which can be written.
+Under Objects it has 1:Numbers with the Int32 variable 1:Level, and the structure 1:Pump, of a type
+that only this server has. Both can be written.
 """
 
 import asyncio
@@ -11,6 +12,7 @@ import pathlib
 import sys
 
 from asyncua import Server, ua
+from asyncua.common.structures104 import new_enum, new_struct, new_struct_field
 from asyncua.crypto.permission_rules import User, UserRole
 from asyncua.crypto.truststore import TrustStore
 from asyncua.crypto.validator import CertificateValidator, CertificateValidatorOptions
@@ -27,6 +29,27 @@ class Users:
         if certificate is not None and certificate not in self.known:
             return None
         return User(role=UserRole.User)
+
+
+async def add_pump(server, folder):
+    mode = await new_enum(server, 1, "PumpMode", ["Off", "On", "Service"])
+    limits = await new_struct(server, 1, "PumpLimits", [
+        new_struct_field("Low", ua.NodeId(ua.ObjectIds.Double)),
+        new_struct_field("High", ua.NodeId(ua.ObjectIds.Double)),
+    ])
+    pump = await new_struct(server, 1, "PumpType", [
+        new_struct_field("Name", ua.NodeId(ua.ObjectIds.String)),
+        new_struct_field("Speed", ua.NodeId(ua.ObjectIds.Double)),
+        new_struct_field("Mode", mode.nodeid),
+        new_struct_field("Limits", limits[0].nodeid),
+        new_struct_field("Readings", ua.NodeId(ua.ObjectIds.Float), array=True),
+        new_struct_field("Note", ua.NodeId(ua.ObjectIds.String), optional=True),
+        new_struct_field("Serial", ua.NodeId(ua.ObjectIds.UInt32), optional=True),
+    ])
+    await server.load_data_type_definitions()
+    value = ua.PumpType(Name="P1", Speed=1.5, Mode=ua.PumpMode.On, Limits=ua.PumpLimits(Low=0.0, High=9.0), Readings=[1.0, 2.0], Serial=7)
+    node = await folder.add_variable(1, "Pump", value, ua.VariantType.ExtensionObject, datatype=pump[0].nodeid)
+    await node.set_writable()
 
 
 async def main():
@@ -47,6 +70,7 @@ async def main():
     numbers = await server.nodes.objects.add_folder(1, "Numbers")
     level = await numbers.add_variable(1, "Level", 0, ua.VariantType.Int32)
     await level.set_writable()
+    await add_pump(server, numbers)
     async with server:
         await asyncio.Event().wait()
 

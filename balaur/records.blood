@@ -1,0 +1,613 @@
+/// Structures, enumerations and option sets that a server defines itself (Part 3, 5.8.3 and 8.47 to 8.52).
+///
+/// The library can't know these when it's compiled. `Session.learn_types` and `Session.learn_values` ask the
+/// server what they look like and keep the answers in a `TypeBook`, which turns an `ExtensionObject` into a
+/// `Record` with named fields and back:
+///
+///     let book = balaur.TypeBook.new()
+///     let read = session.read_value(node)?
+///     session.learn_values(mut book, [read.value])?
+///     if read.value is .ExtensionObject(x) { let pump = book.decode(x, limits)? }
+///
+/// Only the DataTypeDefinition attribute is read (OPC UA 1.04). Older servers describe their types in other
+/// ways, and theirs stay unknown.
+namespace balaur
+
+/// A structure with the values of its fields, in the order of the definition.
+@derive(Eq, Show)
+pub struct Record {
+    pub data_type: NodeId
+    /// Optional fields that aren't there are left out. A union has the one field that it holds, or none.
+    pub fields: Vec<Field>
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str
+    pub value: FieldValue
+}
+
+@derive(Eq, Show)
+pub enum FieldValue {
+    /// A built-in type, or an array of one. Enumerations are `.Int32`; `TypeBook.name_of` has the names.
+    Plain(Variant)
+    Nested(Record)
+    NestedArray(RecordArray)
+}
+
+@derive(Eq, Show)
+pub struct RecordArray {
+    /// `.None` is the null array.
+    pub items: Option<Vec<Record>>
+    /// Empty unless there are two or more, as in `VariantArray`.
+    pub dimensions: Vec<u32> = []
+}
+
+pub fn Record.get(r: Record, name: str) -> Option<FieldValue> {
+    for f in r.fields { if f.name == name { return .Some(f.value.clone()) } }
+    .None
+}
+
+/// Changes a field, or adds it.
+pub fn Record.set(mut r: Record, name: str, move value: FieldValue) {
+    for i in 0..r.fields.len() {
+        if r.fields[i].name == name {
+            r.fields[i].value = value
+            return
+        }
+    }
+    r.fields.push(Field { name: name.clone(), value })
+}
+
+@derive(Eq, Show)
+pub enum RecordError {
+    /// The book has no usable definition for this type, or this encoding.
+    UnknownType(NodeId)
+    /// This field is missing, or the definition doesn't have it, or its value has another type.
+    WrongField(str)
+    Decode(DecodeError)
+    Encode(EncodeError)
+}
+
+/// What one server has said about its types. Don't use it for another: the ids belong to the server.
+pub struct TypeBook {
+    priv entries: Map<NodeId, TypeEntry>
+    /// From the node of a binary encoding to its type.
+    priv encodings: Map<NodeId, NodeId>
+    /// How long the definitions were on the wire.
+    priv bytes: u64
+}
+
+priv struct TypeEntry {
+    /// For structures, once it's checked.
+    priv layout: Option<balaur.ua.StructureDefinition> = .None
+    /// For enumerations and option sets.
+    priv names: Vec<balaur.ua.EnumField> = []
+    /// For everything else than structures.
+    priv parent: Option<NodeId> = .None
+    /// Found out once its supertypes are known.
+    priv kind: Option<TypeKind> = .None
+}
+
+/// How a type is encoded.
+@derive(Eq)
+priv enum TypeKind {
+    /// The id of a built-in type. 22 is an ExtensionObject and 24 a Variant.
+    Builtin(u8)
+    Structure(NodeId)
+}
+
+/// Most types to learn, so that a server can't go on for ever.
+priv const MAX_TYPES: u64 = 2000
+/// Longest that all definitions together can be, in bytes.
+priv const MAX_DEFINITIONS: u64 = 16_777_216
+/// Most dimensions of an array.
+priv const MAX_RANK: i32 = 32
+/// Longest text or bytes in a node id; the standard allows 4096 characters.
+priv const MAX_ID: u64 = 16_384
+/// Deepest line of supertypes.
+priv const MAX_PARENTS: u64 = 50
+priv const ID_EXTENSION_OBJECT: u8 = 22
+priv const ID_VARIANT: u8 = 24
+
+pub fn TypeBook.new() -> TypeBook {
+    let entries: Map<NodeId, TypeEntry> = Map.new()
+    entries.insert(NodeId.numeric(0, balaur.ids.OPTION_SET), TypeEntry { layout: .Some(option_set()), kind: .Some(.Structure(NodeId.numeric(0, balaur.ids.OPTION_SET))) })
+    TypeBook { entries, encodings: Map.new(), bytes: 0 }
+}
+
+/// The kind of a standard type that a field or a supertype names.
+priv fn standard_kind(id: NodeId) -> Option<TypeKind> {
+    if id.namespace_index != 0 { return .None }
+    let .Numeric(n) = id.id else { return .None }
+    // 25 is DiagnosticInfo, which no Variant can hold.
+    if n >= 1 && n <= 24 { return .Some(.Builtin(n.to_u8())) }
+    if n == balaur.ids.ENUMERATION { return .Some(.Builtin(6)) }
+    // Abstract numbers travel as Variants (Part 6, 5.1.6), from Number to UInteger.
+    if n >= balaur.ids.NUMBER && n <= balaur.ids.U_INTEGER { return .Some(.Builtin(ID_VARIANT)) }
+    // A Decimal looks like an ExtensionObject (Part 6, 5.1.10), and any union can only come as one.
+    if n == balaur.ids.DECIMAL || n == balaur.ids.UNION { return .Some(.Builtin(ID_EXTENSION_OBJECT)) }
+    if n == balaur.ids.OPTION_SET { return .Some(.Structure(id.clone())) }
+    .None
+}
+
+/// OptionSet itself: two ByteStrings. Its subtypes only give their bits names.
+priv fn option_set() -> balaur.ua.StructureDefinition {
+    let bytes = balaur.ua.StructureField { name: .Some("Value"), data_type: NodeId.numeric(0, 15), value_rank: -1 }
+    let valid = balaur.ua.StructureField { name: .Some("ValidBits"), ..bytes.clone() }
+    balaur.ua.StructureDefinition { fields: .Some([bytes, valid]) }
+}
+
+priv fn TypeBook.kind_of(b: TypeBook, id: NodeId) -> Option<TypeKind> {
+    if standard_kind(id) is .Some(k) { return .Some(k.clone()) }
+    let .Some(entry) = b.entries.get_view(id) else { return .None }
+    entry.kind.clone()
+}
+
+/// Follows the supertypes to one whose encoding is known.
+priv fn TypeBook.resolve(b: TypeBook, id: NodeId) -> Option<TypeKind> {
+    let at = id.clone()
+    for _ in 0..MAX_PARENTS {
+        let .Some(entry) = b.entries.get_view(at) else { return .None }
+        // What a supertype looks like doesn't say what the type looks like.
+        if entry.layout is .Some(_) { return if at == id { .Some(.Structure(at)) } else { .None } }
+        let .Some(parent) = entry.parent else { return .None }
+        if standard_kind(parent) is .Some(k) {
+            if parent == NodeId.numeric(0, balaur.ids.DECIMAL) { return .Some(k.clone()) }
+            // Without a definition, all that's known of a structure is that it is one.
+            return if k == .Builtin(ID_EXTENSION_OBJECT) || k == .Builtin(ID_VARIANT) { .None } else { .Some(k.clone()) }
+        }
+        at = parent.clone()
+    }
+    .None
+}
+
+priv fn settle(mut b: TypeBook) {
+    for (id, entry) in b.entries.entries() {
+        if entry.kind is .Some(_) { continue }
+        let kind = b.resolve(id)
+        if kind is .Some(_) { b.entries.insert(id.clone(), TypeEntry { kind: kind.clone(), ..entry.clone() }) }
+    }
+}
+
+/// Whether fields can be read by this definition.
+priv fn is_usable(x: balaur.ua.StructureDefinition) -> bool {
+    if x.structure_type is .Other(_) { return false }
+    let optional: u64 = 0
+    for f in x.fields ?? [] {
+        if f.is_optional { optional += 1 }
+        // Anything else isn't allowed, because nobody could tell what comes.
+        if f.value_rank != -1 && f.value_rank < 1 || f.value_rank > MAX_RANK { return false }
+    }
+    x.structure_type != .StructureWithOptionalFields || optional <= 32
+}
+
+priv fn allows_subtypes(t: balaur.ua.StructureType) -> bool { t == .StructureWithSubtypedValues || t == .UnionWithSubtypedValues }
+priv fn is_union(t: balaur.ua.StructureType) -> bool { t == .Union || t == .UnionWithSubtypedValues }
+
+/// How a field is encoded.
+priv fn TypeBook.field_kind(b: TypeBook, layout: balaur.ua.StructureDefinition, f: balaur.ua.StructureField) -> TypeKind fails { RecordError } {
+    let kind = b.kind_of(f.data_type)
+    // `is_optional` means something else here: any subtype may come (Part 6, 5.1.7).
+    if allows_subtypes(layout.structure_type) && f.is_optional {
+        let structured = match kind {
+            .Some(.Structure(_)) => true
+            .Some(.Builtin(n)) => n == ID_EXTENSION_OBJECT
+            .None => fail .UnknownType(f.data_type.clone())
+        }
+        return .Builtin(if structured { ID_EXTENSION_OBJECT } else { ID_VARIANT })
+    }
+    kind ?? { fail .UnknownType(f.data_type.clone()) }
+}
+
+/// True if the book knows how this type is encoded. The types of its fields may still be unknown.
+pub fn TypeBook.knows(b: TypeBook, data_type: NodeId) -> bool { b.kind_of(data_type) is .Some(_) }
+
+/// The name of an enumeration's value, or of an option set's bit, counted from 0.
+pub fn TypeBook.name_of(b: TypeBook, data_type: NodeId, value: i64) -> Option<str> {
+    let .Some(entry) = b.entries.get_view(data_type) else { return .None }
+    for f in entry.names {
+        if f.value != value { continue }
+        return if f.name is .Some(_) { f.name.clone() } else { f.display_name.text.clone() }
+    }
+    .None
+}
+
+/// The definition of a structure as the server gave it: with its fields, and their types.
+pub fn TypeBook.definition(b: TypeBook, data_type: NodeId) -> Option<balaur.ua.StructureDefinition> {
+    let .Some(entry) = b.entries.get_view(data_type) else { return .None }
+    entry.layout.clone()
+}
+
+/// The type of a structure's field, for `name_of` if it's an enumeration.
+pub fn TypeBook.field_type(b: TypeBook, data_type: NodeId, name: str) -> Option<NodeId> {
+    let .Some(entry) = b.entries.get_view(data_type) else { return .None }
+    let .Some(layout) = entry.layout else { return .None }
+    for f in layout.fields ?? [] { if f.name == .Some(name.clone()) { return .Some(f.data_type.clone()) } }
+    .None
+}
+
+/// Reads the fields of a structure whose type the book knows.
+pub fn TypeBook.decode(b: TypeBook, x: ExtensionObject, limits: Limits) -> Record fails { RecordError } {
+    let data_type = b.encodings.get(x.type_id) ?? { fail .UnknownType(x.type_id.clone()) }
+    let .Binary(raw) = x.body else { fail .Decode(DecodeError { fault: .WrongType, at: 0 }) }
+    let id = match b.kind_of(data_type) {
+        .Some(.Structure(id)) => id
+        _ => fail .UnknownType(data_type.clone())
+    }
+    let d = Decoder.new(raw.clone(), limits) catch { e => fail .Decode(e) }
+    let out = decode_record(b, id, mut d)?
+    d.finish() catch { e => fail .Decode(e) }
+    // An option set's own type has the names.
+    out.data_type = data_type.clone()
+    out
+}
+
+/// Each structure and field counts like an array element, or like several if its name is long. A structure
+/// without fields takes no bytes, so a small message and a strange definition could otherwise fill the memory.
+priv fn count_name(mut d: Decoder, length: u64) fails { RecordError } {
+    let n = 1 + length / 16
+    if n > d.limits.max_elements - d.elements { fail .Decode(decode_error(d, .TooManyElements)) }
+    d.elements += n
+}
+
+priv fn length_of(id: NodeId) -> u64 {
+    match id.id {
+        .Text(t) => if t is .Some(x) { x.len() } else { 0 }
+        .Opaque(t) => if t is .Some(x) { x.len() } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn read_switch(mut d: Decoder) -> u32 fails { RecordError } { Codec.decode<u32>(mut d) catch { e => fail .Decode(e) } }
+
+priv fn decode_record(b: TypeBook, id: NodeId, mut d: Decoder) -> Record fails { RecordError } {
+    nest_in(mut d) catch { e => fail .Decode(e) }
+    let .Some(entry) = b.entries.get_view(id) else { fail .UnknownType(id.clone()) }
+    let .Some(layout) = entry.layout else { fail .UnknownType(id.clone()) }
+    count_name(mut d, length_of(id))?
+    // Not a copy: there can be many elements of a type with many fields.
+    let .Some(all) = layout.fields else { fail .UnknownType(id.clone()) }
+    let out = Record { data_type: id.clone(), fields: [] }
+    if is_union(layout.structure_type) {
+        let n = read_switch(mut d)?.to_u64()
+        if n > all.len() { fail .Decode(DecodeError { fault: .BadEncoding, at: d.at - 4 }) }
+        if n > 0 { out.fields.push(decode_field(b, layout, all[n - 1], mut d)?) }
+    } else {
+        let masked = layout.structure_type == .StructureWithOptionalFields
+        let mask = if masked { read_switch(mut d)? } else { 0 }
+        let start = d.at
+        for f in all {
+            if masked && f.is_optional {
+                let here = mask & 1 != 0
+                mask >>= 1
+                if !here { continue }
+            }
+            out.fields.push(decode_field(b, layout, f, mut d)?)
+        }
+        // "Decoders shall report an error if unassigned bits are not 0."
+        if mask != 0 { fail .Decode(DecodeError { fault: .BadEncoding, at: start - 4 }) }
+    }
+    unnest_in(mut d)
+    out
+}
+
+priv fn decode_field(b: TypeBook, layout: balaur.ua.StructureDefinition, f: balaur.ua.StructureField, mut d: Decoder) -> Field fails { RecordError } {
+    count_name(mut d, length_of(f.data_type) + if f.name is .Some(t) { t.len() } else { 0 })?
+    let value: FieldValue = match b.field_kind(layout, f)? {
+        .Builtin(n) => .Plain(decode_builtin(n, f.value_rank, mut d) catch { e => fail .Decode(e) })
+        .Structure(id) => {
+            if f.value_rank == -1 { .Nested(Record { data_type: f.data_type.clone(), ..decode_record(b, id, mut d)? }) } else {
+                let shape = read_shape(f.value_rank, mut d) catch { e => fail .Decode(e) }
+                let items: Option<Vec<Record>> = .None
+                if shape.count is .Some(n) {
+                    let list: Vec<Record> = []
+                    for _ in 0..n { list.push(Record { data_type: f.data_type.clone(), ..decode_record(b, id, mut d)? }) }
+                    items = .Some(list)
+                }
+                .NestedArray(RecordArray { items, dimensions: shape.dimensions })
+            }
+        }
+    }
+    Field { name: f.name.clone() ?? "", value }
+}
+
+priv fn decode_builtin(type_id: u8, rank: i32, mut d: Decoder) -> Variant fails { DecodeError } {
+    if rank == -1 { return if type_id == ID_VARIANT { Codec.decode(mut d)? } else { decode_scalar(type_id, mut d)? } }
+    if rank == 1 { return Variant.array(decode_elements(type_id, .None, mut d)?) }
+    let shape = read_shape(rank, mut d)?
+    .Array(VariantArray { values: decode_elements(type_id, .Some(shape.count ?? 0), mut d)?, dimensions: shape.dimensions })
+}
+
+priv struct Shape {
+    /// `.None` for a null array.
+    priv count: Option<u64>
+    priv dimensions: Vec<u32> = []
+}
+
+/// The length of an array, or the dimensions of a matrix (Part 6, 5.2.5), which stand in front of the values.
+/// Counted and checked against the input, so the result is safe to allocate for.
+priv fn read_shape(rank: i32, mut d: Decoder) -> Shape fails { DecodeError } {
+    if rank == 1 { return Shape { count: read_array_length(mut d)? } }
+    let start = d.at
+    let sizes: Vec<i32> = d.array<i32>()? ?? []
+    let product: u64 = 1
+    let dimensions: Vec<u32> = []
+    for size in sizes {
+        if size <= 0 { return Shape { count: .Some(0) } }
+        dimensions.push(size.to_u32())
+        product *= size.to_u64()
+        if product > d.limits.max_array { fail DecodeError { fault: .ArrayTooLong, at: start } }
+    }
+    if sizes.len() == 0 { return Shape { count: .Some(0) } }
+    if sizes.len() != rank.to_u64() { fail DecodeError { fault: .BadDimensions, at: start } }
+    if product > d.remaining() { fail decode_error(d, .Truncated) }
+    if product > d.limits.max_elements - d.elements { fail decode_error(d, .TooManyElements) }
+    d.elements += product
+    Shape { count: .Some(product), dimensions }
+}
+
+/// Writes a structure, for `Session.write_value` as a `Variant.ExtensionObject`. All fields that aren't optional
+/// have to be there, with exactly the type of the definition.
+pub fn TypeBook.encode(b: TypeBook, r: Record, limits: Limits) -> ExtensionObject fails { RecordError } {
+    let type_id = NodeId {}
+    if b.entries.get_view(r.data_type) is .Some(entry) && entry.layout is .Some(layout) { type_id = layout.default_encoding_id.clone() }
+    // Option sets have no definition that could say it.
+    for (encoding, data_type) in b.encodings.entries() { if type_id.is_null() && data_type == r.data_type { type_id = encoding.clone() } }
+    let id = match b.kind_of(r.data_type) {
+        .Some(.Structure(id)) => id
+        _ => fail .UnknownType(r.data_type.clone())
+    }
+    if type_id.is_null() { fail .UnknownType(r.data_type.clone()) }
+    let e = Encoder.new(limits)
+    encode_record(b, id, r.fields, mut e)?
+    let raw = e.finish() catch { why => fail .Encode(why) }
+    ExtensionObject { type_id, body: .Binary(raw) }
+}
+
+priv fn encode_record(b: TypeBook, id: NodeId, fields: [Field], mut e: Encoder) fails { RecordError } {
+    nest_out(mut e) catch { why => fail .Encode(why) }
+    let .Some(entry) = b.entries.get_view(id) else { fail .UnknownType(id.clone()) }
+    let .Some(layout) = entry.layout else { fail .UnknownType(id.clone()) }
+    // Not a copy: there can be many elements of a type with many fields.
+    let .Some(all) = layout.fields else { fail .UnknownType(id.clone()) }
+    // Where each field of the definition is in `fields`.
+    let places: Vec<Option<u64>> = []
+    let found: u64 = 0
+    for f in all {
+        let name = f.name ?? ""
+        let place = fields.find_index({ x => x.name == name })
+        if place is .Some(_) { found += 1 }
+        places.push(place)
+    }
+    // One that the definition doesn't have, or one twice.
+    for i in 0..fields.len() {
+        let name = fields[i].name.clone()
+        if !places.any({ p => p == .Some(i) }) { fail .WrongField(name) }
+    }
+    if is_union(layout.structure_type) {
+        if found > 1 { fail .WrongField(fields[1].name.clone()) }
+        let at: u64 = 0
+        for i in 0..places.len() { if places[i] is .Some(_) { at = i + 1 } }
+        e.out.push_u32_le(at.to_u32())
+    } else if layout.structure_type == .StructureWithOptionalFields {
+        let mask: u32 = 0
+        let bit: u32 = 1
+        for i in 0..all.len() {
+            if !all[i].is_optional { continue }
+            if places[i] is .Some(_) { mask |= bit }
+            bit = bit << 1
+        }
+        e.out.push_u32_le(mask)
+    }
+    for i in 0..all.len() {
+        let place = places[i] ?? {
+            if is_union(layout.structure_type) || layout.structure_type == .StructureWithOptionalFields && all[i].is_optional { continue }
+            fail .WrongField(all[i].name.clone() ?? "")
+        }
+        encode_field(b, layout, all[i], fields[place].value, mut e)?
+    }
+    unnest_out(mut e)
+}
+
+priv fn encode_field(b: TypeBook, layout: balaur.ua.StructureDefinition, f: balaur.ua.StructureField, value: FieldValue, mut e: Encoder) fails { RecordError } {
+    let wrong = RecordError.WrongField(f.name.clone() ?? "")
+    match b.field_kind(layout, f)? {
+        .Builtin(n) => {
+            let .Plain(v) = value else { fail wrong }
+            if !encode_builtin(n, f.value_rank, v, mut e)? { fail wrong }
+        }
+        .Structure(id) => match value {
+            .Plain(_) => fail wrong
+            .Nested(r) => {
+                if f.value_rank != -1 || r.data_type != f.data_type { fail wrong }
+                encode_record(b, id, r.fields, mut e)?
+            }
+            .NestedArray(a) => {
+                let items = a.items ?? []
+                if f.value_rank == -1 || !write_shape(f.value_rank, a.items is .None, items.len(), a.dimensions, mut e)? { fail wrong }
+                for r in items {
+                    if r.data_type != f.data_type { fail wrong }
+                    encode_record(b, id, r.fields, mut e)?
+                }
+            }
+        }
+    }
+}
+
+/// False if the value doesn't fit the type.
+priv fn encode_builtin(type_id: u8, rank: i32, v: Variant, mut e: Encoder) -> bool fails { RecordError } {
+    if rank == -1 {
+        if type_id == ID_VARIANT { Codec.encode(v, mut e) catch { why => fail .Encode(why) }; return true }
+        if variant_type(v) != type_id { return false }
+        encode_bare(v, mut e) catch { why => fail .Encode(why) }
+        return true
+    }
+    let .Array(a) = v else { return false }
+    if elements_type(a.values) != type_id { return false }
+    if rank == 1 {
+        if a.dimensions.len() > 1 { return false }
+        encode_elements(a.values, false, mut e) catch { why => fail .Encode(why) }
+        return true
+    }
+    if !write_shape(rank, false, a.values.len(), a.dimensions, mut e)? { return false }
+    encode_elements(a.values, true, mut e) catch { why => fail .Encode(why) }
+    true
+}
+
+/// The length, or the dimensions of a matrix. False if they don't fit.
+priv fn write_shape(rank: i32, null: bool, n: u64, dimensions: [u32], mut e: Encoder) -> bool fails { RecordError } {
+    if rank == 1 {
+        if dimensions.len() > 1 { return false }
+        if null { e.out.push_u32_le(NULL_LENGTH) } else { write_length(mut e, n) catch { why => fail .Encode(why) } }
+        return true
+    }
+    if n == 0 {
+        e.out.push_u32_le(rank.to_u32())
+        for _ in 0..rank { e.out.push_u32_le(0) }
+        return true
+    }
+    if dimensions.len() != rank.to_u64() || !dimensions_fit(dimensions, n) { return false }
+    write_length(mut e, dimensions.len()) catch { why => fail .Encode(why) }
+    for size in dimensions { e.out.push_u32_le(size) }
+    true
+}
+
+/// Ids to ask about, each once, and no more than there can be types.
+priv struct Wanted {
+    priv list: Vec<NodeId>
+    priv known: Set<NodeId>
+}
+
+priv fn Wanted.new() -> Wanted { Wanted { list: [], known: Set.new() } }
+
+priv fn Wanted.add(mut w: Wanted, id: NodeId) {
+    if w.list.len() >= MAX_TYPES || w.known.contains(id) { return }
+    w.known.insert(id.clone())
+    w.list.push(id.clone())
+}
+
+/// Collects the encodings of all structures in a value that `book` can't place yet.
+priv fn strange_encodings(v: Variant, book: TypeBook, level: u32, mut out: Wanted) {
+    if too_deep(level, DEPTH_CAP) { return }
+    match v {
+        .ExtensionObject(x) => note_encoding(x, book, mut out)
+        .DataValue(x) => strange_encodings(x.view().value, book, level + 1, mut out)
+        .Array(a) => match a.values {
+            .ExtensionObject(items) => for x in items ?? [] { note_encoding(x, book, mut out) }
+            .DataValue(items) => for x in items ?? [] { strange_encodings(x.value, book, level + 1, mut out) }
+            .Variant(items) => for x in items ?? [] { strange_encodings(x, book, level + 1, mut out) }
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+priv fn note_encoding(x: ExtensionObject, book: TypeBook, mut out: Wanted) {
+    if x.body is .Binary(_) && !book.encodings.contains(x.type_id) { out.add(x.type_id) }
+}
+
+/// Asks for the one node that a reference of this kind comes from.
+priv fn source_of(node: NodeId, reference: u32) -> balaur.ua.BrowseDescription {
+    balaur.ua.BrowseDescription {
+        node_id: node.clone(), browse_direction: .Inverse, reference_type_id: NodeId.numeric(0, reference), include_subtypes: false,
+        result_mask: ALL_FIELDS,
+    }
+}
+
+priv fn Session.sources(mut s: Session, nodes: [NodeId], reference: u32) -> Vec<Option<NodeId>>
+    needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let ask: Vec<balaur.ua.BrowseDescription> = []
+    for n in nodes { ask.push(source_of(n, reference)) }
+    let out: Vec<Option<NodeId>> = []
+    for found in s.browse(ask, BrowseOptions { max_references: 1 })? {
+        let source: Option<NodeId> = .None
+        for r in found.references {
+            if r.node_id.server_index == 0 && r.node_id.namespace_uri is .None { source = .Some(r.node_id.node.clone()) }
+        }
+        out.push(source)
+    }
+    out
+}
+
+/// Learns the types of all structures in `values`, and of everything inside those. What the server doesn't
+/// describe stays unknown, which isn't an error here. Structures in a field of an abstract type show up only
+/// after decoding: learn from that field, then.
+pub fn Session.learn_values(mut s: Session, mut book: TypeBook, values: [Variant]) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let strange = Wanted.new()
+    for v in values { strange_encodings(v, book, 0, mut strange) }
+    let encodings = strange.list
+    if encodings.len() == 0 { return }
+    let types: Vec<NodeId> = []
+    let sources = s.sources(encodings, balaur.ids.HAS_ENCODING)?
+    for source in sources { if source is .Some(t) { types.push(t.clone()) } }
+    s.learn_types(mut book, types)?
+    for i in 0..sources.len() {
+        if sources[i] is .Some(t) && book.encodings.len() < 2 * MAX_TYPES { book.encodings.insert(encodings[i].clone(), t.clone()) }
+    }
+}
+
+/// Learns the types that these variables say they have, for servers that have no nodes for their encodings.
+pub fn Session.learn_variables(mut s: Session, mut book: TypeBook, variables: [NodeId]) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let ask: Vec<balaur.ua.ReadValueId> = []
+    for v in variables { ask.push(balaur.ua.ReadValueId { node_id: v.clone(), attribute_id: balaur.ids.ATTRIBUTE_DATA_TYPE }) }
+    let types: Vec<NodeId> = []
+    for answer in s.read(ask)? { if answer.value is .NodeId(t) { types.push(t.clone()) } }
+    s.learn_types(mut book, types)?
+}
+
+/// Learns types by their own ids, such as a variable's DataType attribute, and the types of their fields.
+pub fn Session.learn_types(mut s: Session, mut book: TypeBook, types: [NodeId]) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let wanted = Wanted.new()
+    for t in types { want(t, book, mut wanted) }
+    while wanted.list.len() > 0 {
+        let batch = wanted.list.clone()
+        wanted = Wanted.new()
+        let ask: Vec<balaur.ua.ReadValueId> = []
+        for t in batch { ask.push(balaur.ua.ReadValueId { node_id: t.clone(), attribute_id: balaur.ids.ATTRIBUTE_DATA_TYPE_DEFINITION }) }
+        let answers = s.read(ask)?
+        let entries: Vec<TypeEntry> = []
+        // Everything but a structure is encoded like its supertype.
+        let plain: Vec<NodeId> = []
+        for i in 0..batch.len() {
+            entries.push(entry_from(answers[i], mut book.bytes, s.config.channel.limits))
+            if entries[i].layout is .None { plain.push(batch[i].clone()) }
+        }
+        let parents = s.sources(plain, balaur.ids.HAS_SUBTYPE)?
+        let next: u64 = 0
+        for i in 0..batch.len() {
+            if entries[i].layout is .Some(layout) {
+                let encoding = layout.default_encoding_id.clone()
+                if !encoding.is_null() && !book.encodings.contains(encoding) { book.encodings.insert(encoding, batch[i].clone()) }
+            } else {
+                entries[i].parent = parents[next].clone()
+                next += 1
+            }
+            if book.entries.len() < MAX_TYPES { book.entries.insert(batch[i].clone(), entries[i].clone()) }
+        }
+        if book.entries.len() >= MAX_TYPES { break }
+        for e in entries {
+            if e.parent is .Some(p) { want(p, book, mut wanted) }
+            if e.layout is .Some(layout) { for f in layout.fields ?? [] { want(f.data_type, book, mut wanted) } }
+        }
+    }
+    settle(mut book)
+}
+
+priv fn want(t: NodeId, book: TypeBook, mut wanted: Wanted) {
+    if standard_kind(t) is .None && !t.is_null() && length_of(t) <= MAX_ID && !book.entries.contains(t) { wanted.add(t) }
+}
+
+/// What the answer to one question says. A definition that can't be used counts as none.
+priv fn entry_from(answer: DataValue, mut bytes: u64, limits: Limits) -> TypeEntry {
+    let .ExtensionObject(x) = answer.value else { return TypeEntry {} }
+    let .Binary(raw) = x.body else { return TypeEntry {} }
+    if answer.status.is_bad() || raw.len() > MAX_DEFINITIONS - bytes { return TypeEntry {} }
+    bytes += raw.len()
+    if (try x.decode_as<balaur.ua.StructureDefinition>(limits)) is .Ok(layout) && is_usable(layout) {
+        if layout.fields is .None { layout.fields = .Some([]) }
+        return TypeEntry { layout: .Some(layout) }
+    }
+    if (try x.decode_as<balaur.ua.EnumDefinition>(limits)) is .Ok(names) { return TypeEntry { names: names.fields ?? [] } }
+    TypeEntry {}
+}

@@ -88,6 +88,7 @@ priv fn run(url: str, part: str, extra: str)
         "channel" => exercise_channel(url, std.num.parse_u64(extra) ?? 5)?
         "session" => {
             exercise_session(url, extra)?
+            exercise_types_at(url)?
             let _ = exercise_subscriptions(url, extra)?
         }
         "restart" => survive_restart(url, extra)?
