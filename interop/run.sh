@@ -45,7 +45,8 @@ build_open62541() {
 }
 
 build_milo() {
-    [ -d "$work/milo-lib" ] && return
+    compgen -G "$work/milo-lib/milo-sdk-client-*.jar" > /dev/null && return
+    rm -rf "$work/milo-lib" "$work/milo-lib.new"
     # With its full name and version, Maven needn't ask the internet what `dependency` is.
     mvn -q -f interop/servers/milo/pom.xml "org.apache.maven.plugins:maven-dependency-plugin:3.7.0:copy-dependencies" -DoutputDirectory="$work/milo-lib.new"
     mv "$work/milo-lib.new" "$work/milo-lib"

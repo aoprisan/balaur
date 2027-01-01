@@ -1,0 +1,70 @@
+/// Where values come from: the service that the program provides, and a layer that keeps them in memory.
+namespace balaur_server
+
+/// Who uses a session.
+@derive(Eq, Show)
+pub enum User {
+    Anonymous
+    /// Logged in with a password.
+    Named(str)
+    /// Logged in with this certificate, in DER.
+    Certificate(Vec<u8>)
+}
+
+@derive(Eq, Show)
+pub struct Caller {
+    pub session: balaur.NodeId
+    pub user: User
+}
+
+/// The values of the program's variables. All of this runs in the server's only thread, so an answer that takes long holds everybody up.
+/// The server has already checked that the node is a variable with the right access level, and that a written value has its type.
+pub shareable service Nodes {
+    /// The value with its status, and the time when it was true. Without a server timestamp it gets the present one.
+    fn read(caller: Caller, node: balaur.NodeId) -> balaur.DataValue
+    /// Takes the whole value. For one that came with a status or a timestamp, fail with `BAD_WRITE_NOT_SUPPORTED` if that can't be kept.
+    fn write(caller: Caller, node: balaur.NodeId, value: balaur.DataValue) fails { balaur.StatusCode }
+    /// What this user may do with a node that has the access level `level`: that, or less.
+    fn access(_caller: Caller, _node: balaur.NodeId, level: u8) -> u8 { level }
+}
+
+/// The program's side of `Nodes.Memory`.
+pub shareable service Values {
+    /// Sets a value that is good from now on.
+    fn set(node: balaur.NodeId, value: balaur.Variant)
+    /// Sets a value with its status and times.
+    fn set_data(node: balaur.NodeId, value: balaur.DataValue)
+    fn get(node: balaur.NodeId) -> Option<balaur.DataValue>
+}
+
+priv fn nothing_kept() -> std.sync.Shared<std.sync.Mutex<Map<balaur.NodeId, balaur.DataValue>>> { std.sync.Shared.new_mutex(Map.new()) }
+
+/// Keeps the values in memory. Clients may write what the access level allows. A variable without a value has the status
+/// `BAD_WAITING_FOR_INITIAL_DATA`.
+pub layer Nodes.Memory(): Nodes, Values needs { std.sys.Clock } {
+    let kept: std.sync.Shared<std.sync.Mutex<Map<balaur.NodeId, balaur.DataValue>>> = nothing_kept()
+
+    fn read(_caller: Caller, node: balaur.NodeId) -> balaur.DataValue {
+        kept.with_mutex { mut m => m.lookup(node) } ?? balaur.DataValue { status: balaur.status.BAD_WAITING_FOR_INITIAL_DATA }
+    }
+
+    fn write(_caller: Caller, node: balaur.NodeId, value: balaur.DataValue) fails { balaur.StatusCode } {
+        let v = value.clone()
+        if v.source_timestamp == balaur.DATE_TIME_MIN { v.source_timestamp = moment().wall }
+        kept.with_mutex { mut m => m.insert(node.clone(), v.clone()) }
+    }
+
+    fn set(node: balaur.NodeId, value: balaur.Variant) {
+        let v = balaur.DataValue { value: value.clone(), source_timestamp: moment().wall }
+        kept.with_mutex { mut m => m.insert(node.clone(), v.clone()) }
+    }
+
+    fn set_data(node: balaur.NodeId, value: balaur.DataValue) { kept.with_mutex { mut m => m.insert(node.clone(), value.clone()) } }
+
+    fn get(node: balaur.NodeId) -> Option<balaur.DataValue> { kept.with_mutex { mut m => m.lookup(node) } }
+}
+
+/// The present, by both clocks.
+pub fn moment() -> balaur.Now needs { std.sys.Clock } {
+    balaur.Now { ns: std.sys.Clock.now(), wall: balaur.DateTime.from_timestamp(std.sys.Clock.wall()) }
+}

@@ -4,8 +4,42 @@ namespace balaur_server
 priv const T_URL: str = "opc.tcp://mixer.example.com:4840"
 priv const T_URI: str = "urn:mixer.example.com:test"
 
+priv const T_NS: u16 = 2
+
+/// Objects/Mixer with Speed (Double, writable), Name (String), Table (Int32[3], writable), State (enumeration ServerState), Any, and a folder Many
+/// with 25 variables.
+priv fn t_space() -> AddressSpace fails { SpaceError } {
+    let s = AddressSpace.new(T_URI)
+    let ns = s.namespace("urn:mixer")
+    let mixer = s.object(ns0(balaur.ids.OBJECTS_FOLDER), t_id("Mixer"), "Mixer")?
+    let rw = READ | WRITE
+    s.variable(mixer, t_id("Speed"), "Speed", VariableInfo { data_type: ns0(11), access: rw })?
+    s.variable(mixer, t_id("Name"), "Name", VariableInfo { data_type: ns0(12) })?
+    s.variable(mixer, t_id("Table"), "Table", VariableInfo { data_type: ns0(6), value_rank: 1, dimensions: .Some([3]), access: rw })?
+    s.variable(mixer, t_id("State"), "State", VariableInfo { data_type: ns0(852), access: rw })?
+    s.variable(mixer, t_id("Any"), "Any", VariableInfo { value_rank: -2, access: rw })?
+    s.variable(mixer, t_id("Hidden"), "Hidden", VariableInfo { data_type: ns0(6), access: WRITE })?
+    let many = s.folder(mixer, t_id("Many"), "Many")?
+    for i in 0..25 { s.variable(many, balaur.NodeId.numeric(ns, i.to_u32()), "V$i", VariableInfo { data_type: ns0(28) })? }
+    s
+}
+
+/// Different bytes each time, but the same ones in every run. They're no secret.
+priv layer t_random(): std.sys.Random {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(1)
+    fn bytes(len: u64) -> Vec<u8> fails { std.os.Errno } { std.rand.stream_bytes(n.fetch_add(1, .SeqCst), len) }
+}
+
+/// No values, for helpers that can't be given any.
+priv layer t_nothing(): Nodes {
+    fn read(_caller: Caller, _node: balaur.NodeId) -> balaur.DataValue { balaur.DataValue {} }
+    fn write(_caller: Caller, _node: balaur.NodeId, _value: balaur.DataValue) fails { balaur.StatusCode } { fail balaur.status.BAD_WRITE_NOT_SUPPORTED }
+}
+
+priv fn t_id(name: str) -> balaur.NodeId { balaur.NodeId.text(T_NS, name) }
+
 priv fn t_config() -> ServerConfig {
-    ServerConfig { application_uri: T_URI, product_uri: "urn:test", name: "Test", urls: [T_URL], unsecured: true }
+    ServerConfig { application_uri: T_URI, product_uri: "urn:test", name: "Test", urls: [T_URL], unsecured: true, anonymous: true }
 }
 
 /// The server and the bytes on their way to each client.
@@ -38,18 +72,20 @@ priv fn route(mut h: Hosted, move out: Vec<Output>) {
 /// Lets a test look at the server.
 priv service Peephole {
     fn lines() -> u64
+    fn sessions() -> u64
 }
 
 priv fn t_hosted(server: Server) -> std.sync.Shared<std.sync.Mutex<Hosted>> { std.sync.Shared.new_mutex(Hosted { server: server.clone() }) }
 
 priv layer ServerLink(move server: Server): balaur.Link, Peephole
-    needs { balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    needs { balaur.UaCrypto, balaur.Trust, Nodes, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let state: std.sync.Shared<std.sync.Mutex<Hosted>> = t_hosted(server)
 
     fn lines() -> u64 { state.with_mutex { mut h => h.server.lines() } }
+    fn sessions() -> u64 { state.with_mutex { mut h => h.server.sessions() } }
 
     fn connect(_host: str, _port: u16, _deadline_ns: u64) -> balaur.Wire fails { balaur.LinkError } {
-        let now = clock()
+        let now = moment()
         balaur.Wire.handle(state.with_mutex { mut h =>
             let out: Vec<Output> = []
             let line = h.server.connect(now, mut out)
@@ -60,7 +96,7 @@ priv layer ServerLink(move server: Server): balaur.Link, Peephole
     }
 
     fn turn(wire: balaur.Wire, out: [u8], mut into: std.bytes.Bytes, max: u64, deadline_ns: u64) -> balaur.Turn fails { balaur.LinkError } {
-        let now = clock()
+        let now = moment()
         let line = (wire.number() ?? 0).to_u32()
         let sent = out.to_vec()
         let (got, ended, next) = state.with_mutex { mut h =>
@@ -88,7 +124,7 @@ priv layer ServerLink(move server: Server): balaur.Link, Peephole
 
     fn close(move wire: balaur.Wire) {
         let line = (wire.number() ?? 0).to_u32()
-        let now = clock()
+        let now = moment()
         state.with_mutex { mut h =>
             let out: Vec<Output> = []
             h.server.lose(now, line, mut out)

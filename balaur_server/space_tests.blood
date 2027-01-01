@@ -1,0 +1,57 @@
+/// The address space: namespace 0 as it was generated, and what a program adds.
+namespace balaur_server
+
+test "every line of the generated nodes was understood" {
+    let s = AddressSpace.new(T_URI)
+    let lines: u64 = 0
+    let references: u64 = 0
+    for line in NS0.lines() {
+        if line.is_empty() { continue }
+        lines += 1
+        for _ in 0..line.split(":").len() - 1 { references += 1 }
+    }
+    assert lines > 500 && s.len() == lines
+    let arrows: u64 = 0
+    for a in s.arrows { arrows += a.len() }
+    assert arrows == 2 * references
+    for i in 0..s.nodes.len() {
+        // All but the two roots of the types hang somewhere, and everything has a name.
+        assert !(s.nodes[i].browse_name.name ?? "").is_empty()
+        if s.nodes[i].kind is .Variable(info) { assert s.has(info.data_type) && type_of(s, i) is .Some(_) }
+        if s.nodes[i].kind is .Object { .. } { assert type_of(s, i) is .Some(_) }
+    }
+}
+
+priv fn t_at(s: AddressSpace, id: u32) -> u64 { place(s, ns0(id)) ?? 0 }
+
+test "types know what is above them" {
+    let s = AddressSpace.new(T_URI)
+    assert is_a(s, t_at(s, balaur.ids.HAS_COMPONENT), ns0(balaur.ids.HIERARCHICAL_REFERENCES))
+    assert !is_a(s, t_at(s, balaur.ids.HAS_TYPE_DEFINITION), ns0(balaur.ids.HIERARCHICAL_REFERENCES))
+    // Duration is a Double, and UtcTime a DateTime.
+    assert is_a(s, t_at(s, 290), ns0(11)) && is_a(s, t_at(s, 294), ns0(13)) && !is_a(s, t_at(s, 290), ns0(10))
+    assert supertype(s, t_at(s, balaur.ids.BASE_DATA_TYPE)) is .None
+}
+
+test "a program adds its nodes, and mistakes are noticed" {
+    let s = AddressSpace.new(T_URI)
+    let ns = s.namespace("urn:mixer")
+    assert ns == 2 && s.namespace("urn:mixer") == 2 && s.namespaces() == ["http://opcfoundation.org/UA/", T_URI, "urn:mixer"]
+    let objects = ns0(balaur.ids.OBJECTS_FOLDER)
+    let id = balaur.NodeId.text(ns, "Mixer")
+    let mixer = s.object(objects, id, "Mixer")?
+    let speed = s.variable(mixer, balaur.NodeId.text(ns, "Speed"), "Speed", VariableInfo { data_type: ns0(11) })?
+    assert s.node(speed) is .Some(n) && n.browse_name == balaur.QualifiedName { namespace_index: 2, name: .Some("Speed") }
+    assert (try s.folder(objects, id, "Mixer")) == .Err(.Duplicate)
+    let other = balaur.NodeId.text(ns, "x")
+    assert (try s.folder(other, other, "x")) == .Err(.Unknown)
+    assert (try s.folder(objects, balaur.NodeId.text(3, "x"), "x")) == .Err(.BadNamespace)
+    assert (try s.folder(objects, balaur.NodeId.numeric(0, 99_999), "x")) == .Err(.BadNamespace)
+    assert (try s.variable(objects, other, "x", VariableInfo { data_type: ns0(99_999) })) == .Err(.Unknown)
+    assert (try s.variable(objects, other, "x", VariableInfo { data_type: ns0(balaur.ids.FOLDER_TYPE) })) == .Err(.WrongClass)
+    let node = named_node(other, "x", .Object { event_notifier: 0 })
+    assert (try s.add(node.clone(), objects, ns0(balaur.ids.ORGANIZES), .None)) == .Err(.WrongClass)
+    assert (try s.add(node.clone(), objects, ns0(balaur.ids.HIERARCHICAL_REFERENCES), .Some(ns0(balaur.ids.FOLDER_TYPE)))) == .Err(.WrongClass)
+    assert (try s.add(node, objects, ns0(balaur.ids.HAS_TYPE_DEFINITION), .Some(ns0(balaur.ids.FOLDER_TYPE)))) == .Err(.WrongClass)
+    assert !s.has(other)
+}

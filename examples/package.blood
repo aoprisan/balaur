@@ -8,5 +8,6 @@ Package {
         Dep { name: "balaur", source: .Workspace, caps: [.Clock, .Net, .Random] },
         Dep { name: "balaur_awslc", source: .Workspace, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true },
         Dep { name: "balaur_certs", source: .Workspace, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "balaur_server", source: .Workspace, caps: [.Clock, .Net, .Random] },
     ]
 }

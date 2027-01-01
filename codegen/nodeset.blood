@@ -1,0 +1,292 @@
+/// Picks the nodes of namespace 0 that `balaur_server` needs from the official node set, and writes them as text that the server
+/// reads when it starts.
+namespace codegen
+
+@derive(Eq, Show)
+pub struct NodeDef {
+    /// Without the prefix, such as `Variable` or `DataType`.
+    pub class: str
+    pub id: u32
+    pub name: str
+    pub display: str = ""
+    pub inverse: str = ""
+    pub data_type: Option<u32> = .None
+    pub rank: i64 = -1
+    pub dimensions: str = ""
+    pub is_abstract: bool = false
+    pub symmetric: bool = false
+    pub notifier: u32 = 0
+    /// Type and target of all references, as in the file.
+    pub forward: Vec<(u32, u32)> = []
+    pub inverted: Vec<(u32, u32)> = []
+    /// The texts of an array of LocalizedText, if that's the value.
+    pub texts: Vec<str> = []
+}
+
+pub struct NodeSet {
+    pub notice: str
+    pub nodes: Vec<NodeDef>
+    /// Where the node with an id is.
+    pub index: Map<u32, u64>
+}
+
+priv const HAS_COMPONENT: u32 = 47
+priv const HAS_PROPERTY: u32 = 46
+priv const HAS_SUBTYPE: u32 = 45
+priv const HAS_TYPE_DEFINITION: u32 = 40
+priv const HAS_MODELLING_RULE: u32 = 37
+
+priv fn numeric(text: str, aliases: Map<str, str>) -> u32 fails { Fault } {
+    let name = text.trim().clone()
+    let id = aliases.lookup(name) ?? name.clone()
+    if !id.starts_with("i=") { fail Fault { msg: "the node set has a node id $id outside of namespace 0" } }
+    number(id[2..].clone())?
+}
+
+priv fn flag(tag: xml.Token, buf: [u8], name: str) -> bool { attribute(tag, buf, name) == .Some("true") }
+
+pub fn parse_nodeset(src: [u8]) -> NodeSet fails { Fault } {
+    let scan = xml.Scanner.new()
+    scan.push(src)
+    scan.finish()
+    let notice: Option<str> = .None
+    let aliases: Map<str, str> = Map.new()
+    let out = NodeSet { notice: "", nodes: [], index: Map.new() }
+    let node: Option<NodeDef> = .None
+    // The element that the next text belongs to.
+    let inside = ""
+    let in_value = false
+    let alias = ""
+    let kind: u32 = 0
+    let is_forward = true
+    let text = ""
+    loop {
+        let step = scan.next() catch { e => fail Fault { msg: "bad XML: $e" } }
+        let tag = match step {
+            .Token { token } => token
+            _ => break
+        }
+        let buf = scan.buffer()
+        if tag.kind is .Comment {
+            if notice is .None { notice = .Some(text_of(tag.content(buf))?) }
+            continue
+        }
+        if tag.kind is .Text {
+            if inside != "" { text.push(text_of(tag.content(buf))?) }
+            continue
+        }
+        let what = text_of(tag.local(buf))?
+        if tag.kind is .StartTag | .EmptyTag {
+            if what.starts_with("UA") && attribute(tag, buf, "NodeId") is .Some(id) {
+                let made = NodeDef { class: what[2..].clone(), id: numeric(id, aliases)?, name: required(tag, buf, "BrowseName")? }
+                if made.class == "Variable" || made.class == "VariableType" {
+                    made.data_type = .Some(numeric(attribute(tag, buf, "DataType") ?? "i=24", aliases)?)
+                    let rank = attribute(tag, buf, "ValueRank") ?? "-1"
+                    made.rank = std.num.parse_i64(rank) catch { _ => fail Fault { msg: "bad ValueRank $rank" } }
+                    made.dimensions = attribute(tag, buf, "ArrayDimensions") ?? ""
+                }
+                made.is_abstract = flag(tag, buf, "IsAbstract")
+                made.symmetric = flag(tag, buf, "Symmetric")
+                made.notifier = number(attribute(tag, buf, "EventNotifier") ?? "0")?
+                node = .Some(made)
+            } else if what == "Alias" {
+                alias = required(tag, buf, "Alias")?
+                inside = what.clone()
+            } else if what == "Reference" {
+                kind = numeric(required(tag, buf, "ReferenceType")?, aliases)?
+                is_forward = attribute(tag, buf, "IsForward") != .Some("false")
+                inside = what.clone()
+            } else if what == "Value" {
+                in_value = tag.kind is .StartTag
+            } else if (what == "DisplayName" || what == "InverseName") && !in_value || in_value && what == "Text" {
+                inside = what.clone()
+            }
+            text = ""
+        }
+        if tag.kind is .EndTag {
+            if what == "Value" { in_value = false }
+            if what.starts_with("UA") && node.take() is .Some(done) {
+                out.index.insert(done.id, out.nodes.len())
+                out.nodes.push(done)
+            } else if what == inside {
+                if what == "Alias" { aliases.insert(alias.clone(), text.trim().clone()) }
+                if node.take() is .Some(n) {
+                    let m = n
+                    match what {
+                        "Reference" => if is_forward { m.forward.push((kind, numeric(text, aliases)?)) } else { m.inverted.push((kind, numeric(text, aliases)?)) }
+                        // Only the first one; others are translations.
+                        "DisplayName" => if m.display.is_empty() { m.display = text.clone() }
+                        "InverseName" => if m.inverse.is_empty() { m.inverse = text.clone() }
+                        "Text" => m.texts.push(text.clone())
+                        _ => {}
+                    }
+                    node = .Some(m)
+                }
+                inside = ""
+            }
+        }
+    }
+    out.notice = notice ?? { fail Fault { msg: "the node set has no license notice" } }
+    out
+}
+
+priv struct Pick {
+    priv set: NodeSet
+    /// All references, in both directions: from, type, to.
+    priv out_of: Map<u32, Vec<(u32, u32)>>
+    priv into: Map<u32, Vec<(u32, u32)>>
+    priv taken: Map<u32, bool>
+    /// Variables that the server has a value for. The others only describe types.
+    priv live: Map<u32, bool>
+}
+
+priv fn add_link(mut m: Map<u32, Vec<(u32, u32)>>, from: u32, kind: u32, to: u32) {
+    let list = m.lookup(from) ?? []
+    if list.any({ x => x.0 == kind && x.1 == to }) { return }
+    list.push((kind, to))
+    m.insert(from, list)
+}
+
+priv fn links(m: Map<u32, Vec<(u32, u32)>>, from: u32) -> Vec<(u32, u32)> { m.lookup(from) ?? [] }
+
+priv fn def(p: Pick, id: u32) -> NodeDef fails { Fault } {
+    let i = p.set.index.get(id) catch { _ => fail Fault { msg: "the node set has no node i=$id" } }
+    p.set.nodes[i].clone()
+}
+
+/// A node with everything that describes it: type, data type, modelling rule, supertypes.
+priv fn take(mut p: Pick, id: u32) fails { Fault } {
+    if p.taken.contains(id) { return }
+    let node = def(p, id)?
+    p.taken.insert(id, true)
+    if node.data_type is .Some(t) { take(mut p, t)? }
+    for (kind, to) in links(p.out_of, id) { if kind == HAS_TYPE_DEFINITION || kind == HAS_MODELLING_RULE { take(mut p, to)? } }
+    for (kind, from) in links(p.into, id) { if kind == HAS_SUBTYPE { take(mut p, from)? } }
+}
+
+/// Also its properties and components, all the way down, except methods and those named in `without`.
+priv fn take_parts(mut p: Pick, id: u32, live: bool, without: [str]) fails { Fault } {
+    take(mut p, id)?
+    if live { p.live.insert(id, true) }
+    for (kind, to) in links(p.out_of, id) {
+        if kind != HAS_COMPONENT && kind != HAS_PROPERTY { continue }
+        let part = def(p, to)?
+        if part.class == "Method" || without.any({ x => x == part.name }) { continue }
+        take_parts(mut p, to, live, without)?
+    }
+}
+
+/// A type and all its subtypes.
+priv fn take_subtypes(mut p: Pick, id: u32, parts: bool) fails { Fault } {
+    if parts { take_parts(mut p, id, false, [])? } else { take(mut p, id)? }
+    for (kind, to) in links(p.out_of, id) { if kind == HAS_SUBTYPE { take_subtypes(mut p, to, parts)? } }
+}
+
+priv fn named(p: Pick, name: str, ids: Map<str, u32>) -> u32 fails { Fault } {
+    let id = ids.get(name) catch { _ => fail Fault { msg: "NodeIds.csv has no $name" } }
+    def(p, id)?
+    id
+}
+
+/// Parts of the Server object that this server has. Everything below them comes along, except `SERVER_WITHOUT`.
+priv const SERVER_PARTS: [str; 9] = [
+    "Server_ServerArray"
+    "Server_NamespaceArray"
+    "Server_ServerStatus"
+    "Server_ServiceLevel"
+    "Server_Auditing"
+    "Server_ServerCapabilities"
+    "Server_ServerDiagnostics"
+    "Server_VendorServerInfo"
+    "Server_ServerRedundancy"
+]
+
+/// Optional ones for what it doesn't do.
+priv const SERVER_WITHOUT: [str; 14] = [
+    "RoleSet"
+    "HistoryServerCapabilities"
+    "ConformanceUnits"
+    "AggregateFunctions"
+    "RedundantServerArray"
+    "SamplingIntervalDiagnosticsArray"
+    "MaxNodesPerHistoryReadData"
+    "MaxNodesPerHistoryReadEvents"
+    "MaxNodesPerHistoryUpdateData"
+    "MaxNodesPerHistoryUpdateEvents"
+    "MaxNodesPerNodeManagement"
+    "MaxNodesPerMethodCall"
+    "MaxSelectClauseParameters"
+    "MaxWhereClauseParameters"
+]
+
+priv fn choose(move set: NodeSet, ids: Map<str, u32>) -> Pick fails { Fault } {
+    let p = Pick { set, out_of: Map.new(), into: Map.new(), taken: Map.new(), live: Map.new() }
+    for n in p.set.nodes {
+        for (kind, to) in n.forward {
+            add_link(mut p.out_of, n.id, kind, to)
+            if kind != HAS_TYPE_DEFINITION && kind != HAS_MODELLING_RULE { add_link(mut p.into, to, kind, n.id) }
+        }
+        for (kind, from) in n.inverted {
+            add_link(mut p.out_of, from, kind, n.id)
+            add_link(mut p.into, n.id, kind, from)
+        }
+    }
+    for name in ["RootFolder", "ObjectsFolder", "TypesFolder", "ViewsFolder", "ObjectTypesFolder", "VariableTypesFolder", "DataTypesFolder", "ReferenceTypesFolder"] {
+        take(mut p, named(p, name, ids)?)?
+    }
+    take_subtypes(mut p, named(p, "References", ids)?, false)?
+    take_subtypes(mut p, named(p, "BaseDataType", ids)?, false)?
+    for n in p.set.nodes {
+        if n.name != "EnumStrings" || n.texts.len() == 0 { continue }
+        for (_, of) in links(p.into, n.id) {
+            if p.taken.contains(of) && def(p, of)?.class == "DataType" { take_parts(mut p, n.id, true, [])? }
+        }
+    }
+    take_subtypes(mut p, named(p, "DataItemType", ids)?, true)?
+    take_parts(mut p, named(p, "BaseEventType", ids)?, false, [])?
+    take(mut p, named(p, "Server", ids)?)?
+    for name in SERVER_PARTS { take_parts(mut p, named(p, name, ids)?, true, SERVER_WITHOUT)? }
+    // Mandatory, and here they are empty.
+    take(mut p, named(p, "Server_ServerCapabilities_AggregateFunctions", ids)?)?
+    p
+}
+
+/// For a place between two bars in a string literal.
+priv fn plain(text: str) -> str fails { Fault } {
+    for c in std.bytes.of_str(text) {
+        if c < ' ' || c == '|' || c == '"' || c == '\\' || c == '$' { fail Fault { msg: "the node set has a name that can't be written: $text" } }
+    }
+    text.clone()
+}
+
+priv fn bit(x: bool) -> str { if x { "1" } else { "0" } }
+
+/// `balaur_server/ns0.blood`. One line for each node: class, id, browse name, display name if it's another one, attributes,
+/// references, texts.
+pub fn emit_ns0(move set: NodeSet, ids: Map<str, u32>) -> str fails { Fault } {
+    let out = banner("Opc.Ua.NodeSet2.xml", set.notice)
+    let p = choose(move set, ids)?
+    out.push("\n/// Part of namespace 0, as text for `read_nodes` in `space.blood`.\nnamespace balaur_server\n\npriv const NS0: str = \"\"\"")
+    for n in p.set.nodes {
+        if !p.taken.contains(n.id) { continue }
+        let data_type = if n.data_type is .Some(t) { "$t" } else { "" }
+        let (class, attributes): (str, str) = match n.class {
+            "Object" => ("o", "${n.notifier}")
+            "Variable" => ("v", "$data_type,${n.rank},${bit(p.live.contains(n.id))},${n.dimensions.replace(",", "x")}")
+            "ObjectType" => ("O", bit(n.is_abstract))
+            "VariableType" => ("V", "$data_type,${n.rank},${bit(n.is_abstract)},${n.dimensions.replace(",", "x")}")
+            "DataType" => ("D", bit(n.is_abstract))
+            "ReferenceType" => ("R", "${bit(n.is_abstract)},${bit(n.symmetric)}")
+            _ => fail Fault { msg: "a node of the class ${n.class} was chosen" }
+        }
+        let refs: Vec<str> = []
+        for (kind, to) in links(p.out_of, n.id) { if p.taken.contains(to) { refs.push("$kind:$to") } }
+        let texts: Vec<str> = []
+        if n.class == "ReferenceType" { texts.push(plain(n.inverse)?) }
+        if n.name == "EnumStrings" { for t in n.texts { texts.push(plain(t)?) } }
+        let display = if n.display == n.name { "" } else { plain(n.display)? }
+        out.push("\n$class|${n.id}|${plain(n.name)?}|$display|$attributes|${std.text.join(refs, " ")}|${std.text.join(texts, ";")}")
+    }
+    out.push("\n\"\"\"\n")
+    out
+}

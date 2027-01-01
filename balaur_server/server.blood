@@ -18,8 +18,23 @@ pub struct ServerConfig {
     pub securities: Vec<balaur.ChannelSecurity> = []
     /// Also offers an endpoint without security, where everybody on the way can read and change everything.
     pub unsecured: bool = false
-    /// Connections at once. If one more comes, the oldest one that isn't used goes.
+    /// Lets everybody in who asks. Without it, clients have to log in.
+    pub anonymous: bool = false
+    /// The name and version of the program, for the Server object.
+    pub product: Product = Product {}
+    /// Connections at once. If one more comes, the oldest one without a session goes, or the new one if there's none.
     pub max_connections: u64 = 100
+    /// Sessions at once. If one more comes, the oldest one that was never activated goes.
+    pub max_sessions: u64 = 100
+    /// Sessions end after this much silence: what the client asks for, but within these.
+    pub min_session_timeout_ms: u32 = 10_000
+    pub max_session_timeout_ms: u32 = 3_600_000
+    /// Most nodes in one request.
+    pub max_nodes: u32 = 1000
+    /// Most references in one response.
+    pub max_references: u32 = 10_000
+    /// For each session, so many results of Browse can wait for their rest.
+    pub max_continuation_points: u16 = 10
     /// Everything about one connection. Its `securities` are those above.
     pub channel: balaur.ServerChannelConfig = balaur.ServerChannelConfig {}
 }
@@ -27,13 +42,15 @@ pub struct ServerConfig {
 /// What is wrong with a configuration.
 @derive(Copy, Eq, Show)
 pub enum ConfigError {
-    /// The application URI is empty.
+    /// The application URI is empty, or the address space has another one.
     NoUri
     NoUrl
     /// A URL isn't one of `opc.tcp`, or is longer than the protocol allows.
     BadUrl
     /// Neither `securities` nor `unsecured`.
     NoEndpoint
+    /// Nobody could log in.
+    NoLogin
     /// A number that can't work.
     BadLimit
     /// There is no randomness.
@@ -69,9 +86,17 @@ pub struct Server {
     /// In the order in which they came.
     priv lines: Vec<Line>
     priv last_line: u32
+    /// Nodes can be added at any time.
+    pub space: AddressSpace
+    priv sessions: Vec<Session>
+    priv last_session: u32
+    priv started: balaur.DateTime
+    /// Counts all requests.
+    priv requests: u64
 }
 
-pub fn Server.new(config: ServerConfig) -> Server needs { balaur.UaCrypto, std.sys.Random } fails { ConfigError } {
+/// `space` has to be made with the same application URI.
+pub fn Server.new(now: balaur.Now, config: ServerConfig, move space: AddressSpace) -> Server needs { balaur.UaCrypto, std.sys.Random } fails { ConfigError } {
     if config.application_uri.is_empty() { fail .NoUri }
     if config.urls.len() == 0 { fail .NoUrl }
     for url in config.urls {
@@ -79,13 +104,20 @@ pub fn Server.new(config: ServerConfig) -> Server needs { balaur.UaCrypto, std.s
     }
     if config.securities.len() == 0 && !config.unsecured { fail .NoEndpoint }
     for s in config.securities { if s.policy == .None { fail .NoEndpoint } }
-    if config.max_connections == 0 || !config.channel.is_valid() { fail .BadLimit }
+    if !config.anonymous { fail .NoLogin }
+    if space.uris[1] != config.application_uri { fail .NoUri }
+    let c = config
+    let some = [c.max_connections, c.max_sessions, c.max_nodes.to_u64(), c.max_references.to_u64(), c.max_continuation_points.to_u64()]
+    if some.any({ n => n == 0 }) || !c.channel.is_valid() { fail .BadLimit }
+    if c.min_session_timeout_ms == 0 || c.min_session_timeout_ms > c.max_session_timeout_ms { fail .BadLimit }
     let certificate: Vec<u8> = []
     if config.securities.len() > 0 { certificate = balaur.UaCrypto.certificate() catch { _ => fail .NoCertificate } }
     let own = config.clone()
     own.channel.securities = config.securities.clone()
     // Otherwise a client from before a restart could take a new channel for its old one (Part 6, 6.7.2.2).
-    Server { config: own, certificate, lines: [], last_line: random_u32()? }
+    Server {
+        config: own, certificate, lines: [], last_line: random_u32()?, space, sessions: [], last_session: random_u32()?, started: now.wall, requests: 0,
+    }
 }
 
 priv fn random_u32() -> u32 needs { std.sys.Random } fails { ConfigError } {
@@ -99,48 +131,51 @@ pub fn Server.lines(s: Server) -> u64 { s.lines.len() }
 
 priv fn line_at(s: Server, line: u32) -> Option<u64> { s.lines.find_index({ x => x.channel.id() == line }) }
 
+pub fn Server.sessions(s: Server) -> u64 { s.sessions.len() }
+
 /// A new connection. Gives its number, which is also that of its channel.
-pub fn Server.connect(mut s: Server, now: balaur.Now, mut out: Vec<Output>) -> u32 needs { balaur.UaCrypto, balaur.Trust } {
-    if s.lines.len() >= s.config.max_connections { make_room(mut s, now, mut out) }
+pub fn Server.connect(mut s: Server, now: balaur.Now, mut out: Vec<Output>) -> u32 needs { balaur.UaCrypto, balaur.Trust, Nodes, std.sys.Random } {
     while true {
         s.last_line = if s.last_line == std.u32.MAX { 1 } else { s.last_line + 1 }
         if line_at(s, s.last_line) is .None { break }
     }
-    s.lines.push(Line { channel: balaur.ServerChannel.new(s.last_line, now, s.config.channel) })
-    s.last_line
-}
-
-/// Part 4, 5.6.2.1: the oldest one without a session goes, rather than that nobody can connect any more.
-priv fn make_room(mut s: Server, now: balaur.Now, mut out: Vec<Output>) needs { balaur.UaCrypto, balaur.Trust } {
-    drive(mut s, now, 0, .Close(balaur.status.BAD_TCP_SERVER_TOO_BUSY), mut out)
-    sweep(mut s)
+    let line = s.last_line
+    s.lines.push(Line { channel: balaur.ServerChannel.new(line, now, s.config.channel) })
+    if s.lines.len() > s.config.max_connections {
+        // Part 4, 5.6.2.1: the oldest one without a session goes, rather than that nobody can connect any more. If all have one, that's the new one.
+        let i = s.lines.find_index({ x => !s.sessions.any({ y => y.active && y.line == x.channel.id() }) }) ?? { return line }
+        drive(mut s, now, i, .Close(balaur.status.BAD_TCP_SERVER_TOO_BUSY), mut out)
+        sweep(mut s)
+    }
+    line
 }
 
 /// Bytes came on a line. For a line that is closed already nothing happens.
 pub fn Server.receive(mut s: Server, now: balaur.Now, line: u32, move bytes: Vec<u8>, mut out: Vec<Output>)
-    needs { balaur.UaCrypto, balaur.Trust } {
+    needs { balaur.UaCrypto, balaur.Trust, Nodes, std.sys.Random } {
     let i = line_at(s, line) ?? { return }
     drive(mut s, now, i, .Received(move bytes), mut out)
     sweep(mut s)
 }
 
 /// A connection broke.
-pub fn Server.lose(mut s: Server, now: balaur.Now, line: u32, mut out: Vec<Output>) needs { balaur.UaCrypto, balaur.Trust } {
+pub fn Server.lose(mut s: Server, now: balaur.Now, line: u32, mut out: Vec<Output>) needs { balaur.UaCrypto, balaur.Trust, Nodes, std.sys.Random } {
     let i = line_at(s, line) ?? { return }
     drive(mut s, now, i, .Lost, mut out)
     sweep(mut s)
 }
 
 /// Time went by; `next_deadline` says when this is needed.
-pub fn Server.tick(mut s: Server, now: balaur.Now, mut out: Vec<Output>) needs { balaur.UaCrypto, balaur.Trust } {
+pub fn Server.tick(mut s: Server, now: balaur.Now, mut out: Vec<Output>) needs { balaur.UaCrypto, balaur.Trust, Nodes, std.sys.Random } {
     for i in 0..s.lines.len() {
         if s.lines[i].channel.next_deadline() is .Some(t) && now.ns >= t { drive(mut s, now, i, .Tick, mut out) }
     }
     sweep(mut s)
+    expire_sessions(mut s, now)
 }
 
 /// Ends all connections and tells the clients.
-pub fn Server.shut_down(mut s: Server, now: balaur.Now, mut out: Vec<Output>) needs { balaur.UaCrypto, balaur.Trust } {
+pub fn Server.shut_down(mut s: Server, now: balaur.Now, mut out: Vec<Output>) needs { balaur.UaCrypto, balaur.Trust, Nodes, std.sys.Random } {
     for i in 0..s.lines.len() { drive(mut s, now, i, .Close(balaur.status.BAD_SERVER_HALTED), mut out) }
     sweep(mut s)
 }
@@ -148,6 +183,7 @@ pub fn Server.shut_down(mut s: Server, now: balaur.Now, mut out: Vec<Output>) ne
 pub fn Server.next_deadline(s: Server) -> Option<u64> {
     let first: Option<u64> = .None
     for x in s.lines { first = earlier(first, x.channel.next_deadline()) }
+    for x in s.sessions { first = earlier(first, .Some(x.deadline)) }
     first
 }
 
@@ -161,7 +197,7 @@ priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 priv fn sweep(mut s: Server) { s.lines.retain({ x => !x.channel.is_closed() }) }
 
 priv fn drive(mut s: Server, now: balaur.Now, i: u64, move input: balaur.ChannelInput, mut out: Vec<Output>)
-    needs { balaur.UaCrypto, balaur.Trust } {
+    needs { balaur.UaCrypto, balaur.Trust, Nodes, std.sys.Random } {
     let line = s.lines[i].channel.id()
     let happened = s.lines[i].channel.step(now, move input)
     for x in move happened {

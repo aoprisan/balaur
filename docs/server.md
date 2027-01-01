@@ -12,7 +12,7 @@ subscribe to them, first unsecured, then with the same RSA policies as the clien
 |---|---|---|
 | `ServerChannel`, the server side of the secure channel | `balaur/server_channel.blood` | It needs framing, keys, sealing and wiping, and these are `priv` in `balaur`. Opening them to other packages would make the insides of the security code public |
 | Sessions, address space, services, subscriptions, the loop | new package `balaur_server` | Who only needs a client shouldn't get a server. No FFI |
-| Example: `serve` | `examples/serve/` | |
+| Example: `serve` | `examples/serve.blood` | |
 
 `ServerChannel` is pure, like `Channel`: event and time in, actions out. `balaur_server` only uses public names of `balaur`.
 
@@ -91,12 +91,27 @@ channels, renew one-second tokens for some seconds, and get endpoints and server
 
 ### S2: sessions and a server that can be browsed
 
-- [ ] CreateSession, ActivateSession, CloseSession; time-outs; a limit for sessions; anonymous login only if asked for
-- [ ] Address space, `Nodes`, namespace 0
-- [ ] Browse, BrowseNext, TranslateBrowsePathsToNodeIds, RegisterNodes; continuation points with a limit per session
-- [ ] Read and Write with all attributes, index ranges, access levels, status per item
-- [ ] Example: `serve`; balaur's own `browse`, `write` and `check` against it
-- [ ] Interop with three foreign clients: asyncua, open62541, Milo
+- [x] CreateSession, ActivateSession, CloseSession; time-outs; a limit for sessions; anonymous login only if asked for
+- [x] Address space, `Nodes`, namespace 0
+- [x] Browse, BrowseNext, TranslateBrowsePathsToNodeIds, RegisterNodes; continuation points with a limit per session
+- [x] Read and Write with all attributes, index ranges, access levels, status per item
+- [x] Example: `serve`; balaur's own `browse`, `write` and `check` against it
+- [x] Interop with three foreign clients: asyncua, open62541, Milo
+
+Done: `interop/serve.sh` runs balaur's client, asyncua 3.0.1, open62541 1.5.11 and Milo 1.1.8 against `interop/server`. All four open sessions,
+browse 3000 nodes in one folder page by page, read and write with types and status codes as the specification has them. asyncua wrote and read a part of a matrix,
+and open62541 took its session along to a new channel.
+
+- A program makes an `AddressSpace`, gives it to `Server.new`, and provides the values through `Nodes`, for example with `Nodes.Memory` and `Values.set`.
+  See `examples/serve.blood`.
+- Namespace 0 is written by codegen as one text, `balaur_server/ns0.blood`, and read when the address space is made.
+- Continuation points: 10 per session. Those of earlier requests make room for new ones; within one request the surplus nodes get
+  `Bad_NoContinuationPoints`, which Part 4, 7.9 provides for.
+- A moved session needs the same user and the same security as before. Only the anonymous user exists so far.
+- Diagnostics are off: their values are `Bad_NodeIdUnknown`, as Part 5, 6.3.3 allows. `ServerProfileArray` is empty, because nobody has tested the server against a profile.
+- **Not there:** the attribute `DataTypeDefinition`. So clients that don't know a structure from the standard can't decode it, balaur's own `browse`
+  among them: it shows `ServerStatus` as bytes, and only its parts with their values. Views, and adding nodes as a client, aren't there either.
+- No limit for reading one large array beyond the message size: what doesn't fit is answered with `Bad_ResponseTooLarge`.
 
 ### S3: security
 

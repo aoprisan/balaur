@@ -1,0 +1,66 @@
+/// Index ranges.
+namespace balaur
+
+priv fn t_range(text: str) -> NumericRange fails { std.Malformed } { NumericRange.parse(text)? }
+
+priv fn t_ints(n: i32) -> Variant {
+    let xs: Vec<i32> = []
+    for i in 0..n { xs.push(i) }
+    Variant.array(.Int32(.Some(xs)))
+}
+
+test "ranges are read as the specification writes them" {
+    assert t_range("6")?.dimensions == [(6, 6)]
+    assert t_range("5:7")?.dimensions == [(5, 7)]
+    assert t_range("1:2,0:1,3")?.dimensions == [(1, 2), (0, 1), (3, 3)]
+    assert t_range("4294967295")?.dimensions == [(std.u32.MAX, std.u32.MAX)]
+    for bad in ["", "7:5", "5:5", " 1", "1 ", "1:", ":1", "1,", ",1", "-1", "1:2:3", "4294967296", "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1"] {
+        assert (try NumericRange.parse(bad)) is .Err(_)
+    }
+    // What this library writes, it can read.
+    assert t_range(index_range([(0, 9), (3, 3)]) ?? "")?.dimensions == [(0, 9), (3, 3)]
+}
+
+test "a range takes what there is" {
+    let none = balaur.status.BAD_INDEX_RANGE_NO_DATA
+    assert t_range("2:3")?.of(t_ints(10))? == Variant.array(.Int32(.Some([2, 3])))
+    assert t_range("8:4294967295")?.of(t_ints(10))? == Variant.array(.Int32(.Some([8, 9])))
+    for (text, v) in [("10", t_ints(10)), ("0,0", t_ints(10)), ("0", Variant.Int32(5)), ("0", t_ints(0)), ("0", Variant.Empty), ("5", Variant.Text(.Some("abcde")))] {
+        assert (try t_range(text)?.of(v)) == .Err(none)
+    }
+    let m = Variant.matrix(.Int32(.Some([0, 1, 2, 3, 4, 5, 6, 7, 8])), [3, 3])?
+    assert t_range("1:2,0:1")?.of(m)? == Variant.matrix(.Int32(.Some([3, 4, 6, 7])), [2, 2])?
+    assert t_range("1,1")?.of(m)? == Variant.matrix(.Int32(.Some([4])), [1, 1])?
+    assert (try t_range("1")?.of(m)) == .Err(none)
+}
+
+test "a range can go inside strings" {
+    assert t_range("1:2")?.of(.Text(.Some("aäbc")))? == Variant.Text(.Some("äb"))
+    assert t_range("1:9")?.of(.ByteString(.Some([1, 2, 3])))? == Variant.ByteString(.Some([2, 3]))
+    let all = Variant.array(.Text(.Some([.Some("abc"), .Some("d"), .None])))
+    assert t_range("0:1")?.of(all)? == Variant.array(.Text(.Some([.Some("abc"), .Some("d")])))
+    assert t_range("0:2,1")?.of(all)? == Variant.array(.Text(.Some([.Some("b"), .None, .None])))
+    assert (try t_range("0:2,5")?.of(all)) == .Err(balaur.status.BAD_INDEX_RANGE_NO_DATA)
+}
+
+test "a range is written as a whole or not at all" {
+    let v = t_ints(5)
+    t_range("1:2")?.put(mut v, Variant.array(.Int32(.Some([7, 8]))))?
+    assert v == Variant.array(.Int32(.Some([0, 7, 8, 3, 4])))
+    let none = balaur.status.BAD_INDEX_RANGE_NO_DATA
+    let mismatch = balaur.status.BAD_INDEX_RANGE_DATA_MISMATCH
+    for (text, part, why) in [
+        ("4:5", Variant.array(.Int32(.Some([1, 2]))), none), ("1:2", Variant.array(.Int32(.Some([1]))), mismatch),
+        ("1:2", Variant.array(.UInt32(.Some([1, 2]))), mismatch), ("1", Variant.Int32(1), mismatch), ("1", Variant.array(.Int32(.None)), mismatch),
+        ("1,1", Variant.array(.Int32(.Some([1]))), none),
+    ] {
+        let before = v.clone()
+        assert (try t_range(text)?.put(mut v, part)) == .Err(why) && v == before
+    }
+    let m = Variant.matrix(.Byte(.Some([0, 0, 0, 0, 0, 0])), [2, 3])?
+    t_range("0:1,2")?.put(mut m, Variant.matrix(.Byte(.Some([1, 2])), [2, 1])?)?
+    assert m == Variant.matrix(.Byte(.Some([0, 0, 1, 0, 0, 2])), [2, 3])?
+    let b = Variant.ByteString(.Some([1, 2, 3]))
+    t_range("0:1")?.put(mut b, .ByteString(.Some([8, 9])))?
+    assert b == Variant.ByteString(.Some([8, 9, 3]))
+}

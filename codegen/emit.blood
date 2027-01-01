@@ -4,7 +4,7 @@ namespace codegen
 /// What the client services need. Types that these refer to are added on their own.
 ///
 /// Historical access is out of scope.
-priv const ROOTS: [str; 68] = [
+priv const ROOTS: [str; 72] = [
     "ServiceFault"
     "OpenSecureChannelRequest"
     "OpenSecureChannelResponse"
@@ -73,10 +73,14 @@ priv const ROOTS: [str; 68] = [
     "EventNotificationList"
     "ElementOperand"
     "LiteralOperand"
+    "ServerStatusDataType"
+    "ServerDiagnosticsSummaryDataType"
+    "Range"
+    "EUInformation"
 ]
 
 /// Well-known nodes, by their name in NodeIds.csv.
-priv const NODES: [str; 55] = [
+priv const NODES: [str; 94] = [
     "References"
     "HierarchicalReferences"
     "NonHierarchicalReferences"
@@ -132,6 +136,45 @@ priv const NODES: [str; 55] = [
     "AcknowledgeableConditionType_Acknowledge"
     "AcknowledgeableConditionType_Confirm"
     "AlarmConditionType"
+    "FolderType"
+    "BaseObjectType"
+    "BaseDataVariableType"
+    "PropertyType"
+    "DataItemType"
+    "AnalogItemType"
+    "TwoStateDiscreteType"
+    "BaseVariableType"
+    "Server_ServerStatus_StartTime"
+    "Server_ServerStatus_BuildInfo"
+    "Server_ServerStatus_BuildInfo_ProductUri"
+    "Server_ServerStatus_BuildInfo_BuildNumber"
+    "Server_ServerStatus_BuildInfo_BuildDate"
+    "Server_ServerStatus_SecondsTillShutdown"
+    "Server_ServerStatus_ShutdownReason"
+    "Server_ServiceLevel"
+    "Server_Auditing"
+    "Server_ServerCapabilities"
+    "Server_ServerCapabilities_ServerProfileArray"
+    "Server_ServerCapabilities_LocaleIdArray"
+    "Server_ServerCapabilities_MinSupportedSampleRate"
+    "Server_ServerCapabilities_MaxQueryContinuationPoints"
+    "Server_ServerCapabilities_MaxHistoryContinuationPoints"
+    "Server_ServerCapabilities_SoftwareCertificates"
+    "Server_ServerCapabilities_MaxArrayLength"
+    "Server_ServerCapabilities_MaxStringLength"
+    "Server_ServerCapabilities_MaxByteStringLength"
+    "Server_ServerCapabilities_MaxSessions"
+    "Server_ServerCapabilities_MaxSubscriptions"
+    "Server_ServerCapabilities_MaxMonitoredItems"
+    "Server_ServerCapabilities_MaxSubscriptionsPerSession"
+    "Server_ServerCapabilities_MaxMonitoredItemsPerSubscription"
+    "Server_ServerCapabilities_MaxMonitoredItemsQueueSize"
+    "Server_ServerDiagnostics_EnabledFlag"
+    "Server_ServerDiagnostics_ServerDiagnosticsSummary"
+    "Server_ServerDiagnostics_SubscriptionDiagnosticsArray"
+    "Server_ServerRedundancy_RedundancySupport"
+    "AnalogItemType_EURange"
+    "HasModellingRule"
 ]
 
 /// Fields that `Show` must hide: the password, the token that authorizes a session, and the

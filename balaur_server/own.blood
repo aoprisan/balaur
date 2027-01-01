@@ -1,0 +1,89 @@
+/// The values of namespace 0: what the server says about itself (Part 5, 6.3).
+namespace balaur_server
+
+/// The program's name and version, as the Server object shows them.
+@derive(Eq, Show)
+pub struct Product {
+    pub manufacturer: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub build: str = ""
+    pub build_date: balaur.DateTime = balaur.DATE_TIME_MIN
+}
+
+priv fn build_info(s: Server) -> balaur.ua.BuildInfo {
+    let p = s.config.product
+    balaur.ua.BuildInfo {
+        product_uri: .Some(s.config.product_uri.clone()), manufacturer_name: .Some(p.manufacturer.clone()), product_name: .Some(p.name.clone()),
+        software_version: .Some(p.version.clone()), build_number: .Some(p.build.clone()), build_date: p.build_date,
+    }
+}
+
+priv fn status_now(s: Server, call: Call) -> balaur.ua.ServerStatusDataType {
+    balaur.ua.ServerStatusDataType { start_time: s.started, current_time: call.now.wall, state: .Running, build_info: build_info(s) }
+}
+
+priv fn packed<T: balaur.Codec + balaur.Structure>(s: Server, x: T) -> balaur.Variant fails { balaur.StatusCode } {
+    .ExtensionObject(balaur.ExtensionObject.from(x, limits_of(s)) catch { _ => fail balaur.status.BAD_ENCODING_LIMITS_EXCEEDED })
+}
+
+priv fn texts(list: [str]) -> balaur.Variant {
+    let out: Vec<Option<str>> = []
+    for x in list { out.push(.Some(x.clone())) }
+    balaur.Variant.array(.Text(.Some(out)))
+}
+
+priv fn u32_of(n: u64) -> balaur.Variant { .UInt32(std.num.min<u64>(n, std.u32.MAX.to_u64()).to_u32()) }
+
+priv fn own_value(s: Server, call: Call, at: u64) -> balaur.DataValue fails { balaur.StatusCode } {
+    if s.space.fixed.lookup(at) is .Some(v) { return balaur.DataValue { value: v } }
+    let .Numeric(id) = s.space.nodes[at].id.id else { fail balaur.status.BAD_NOT_READABLE }
+    balaur.DataValue { value: own_now(s, call, id)?, source_timestamp: call.now.wall }
+}
+
+priv fn own_now(s: Server, call: Call, id: u32) -> balaur.Variant fails { balaur.StatusCode } {
+    let c = s.config
+    let limits = limits_of(s)
+    match id {
+        balaur.ids.SERVER_SERVER_ARRAY => texts([c.application_uri.clone()])
+        balaur.ids.SERVER_NAMESPACE_ARRAY => texts(s.space.uris)
+        balaur.ids.SERVER_SERVER_STATUS => packed(s, status_now(s, call))?
+        balaur.ids.SERVER_SERVER_STATUS_START_TIME => .DateTime(s.started)
+        balaur.ids.SERVER_SERVER_STATUS_CURRENT_TIME => .DateTime(call.now.wall)
+        // Running
+        balaur.ids.SERVER_SERVER_STATUS_STATE => .Int32(0)
+        balaur.ids.SERVER_SERVER_STATUS_BUILD_INFO => packed(s, build_info(s))?
+        balaur.ids.SERVER_SERVER_STATUS_BUILD_INFO_PRODUCT_URI => .Text(build_info(s).product_uri)
+        balaur.ids.SERVER_SERVER_STATUS_BUILD_INFO_MANUFACTURER_NAME => .Text(build_info(s).manufacturer_name)
+        balaur.ids.SERVER_SERVER_STATUS_BUILD_INFO_PRODUCT_NAME => .Text(build_info(s).product_name)
+        balaur.ids.SERVER_SERVER_STATUS_BUILD_INFO_SOFTWARE_VERSION => .Text(build_info(s).software_version)
+        balaur.ids.SERVER_SERVER_STATUS_BUILD_INFO_BUILD_NUMBER => .Text(build_info(s).build_number)
+        balaur.ids.SERVER_SERVER_STATUS_BUILD_INFO_BUILD_DATE => .DateTime(c.product.build_date)
+        balaur.ids.SERVER_SERVER_STATUS_SECONDS_TILL_SHUTDOWN => .UInt32(0)
+        balaur.ids.SERVER_SERVER_STATUS_SHUTDOWN_REASON => .LocalizedText(balaur.LocalizedText {})
+        balaur.ids.SERVER_SERVICE_LEVEL => .Byte(255)
+        balaur.ids.SERVER_AUDITING => .Boolean(false)
+        // Empty until the server has been tested against a profile.
+        balaur.ids.SERVER_SERVER_CAPABILITIES_SERVER_PROFILE_ARRAY => texts([])
+        balaur.ids.SERVER_SERVER_CAPABILITIES_LOCALE_ID_ARRAY => texts([])
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MIN_SUPPORTED_SAMPLE_RATE => .Double(0.0)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_BROWSE_CONTINUATION_POINTS => .UInt16(c.max_continuation_points)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_QUERY_CONTINUATION_POINTS => .UInt16(0)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_HISTORY_CONTINUATION_POINTS => .UInt16(0)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_SOFTWARE_CERTIFICATES => balaur.Variant.array(.ExtensionObject(.Some([])))
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_ARRAY_LENGTH => u32_of(limits.max_array)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_STRING_LENGTH => u32_of(limits.max_string)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_BYTE_STRING_LENGTH => u32_of(limits.max_byte_string)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_SESSIONS => u32_of(c.max_sessions)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_READ => .UInt32(c.max_nodes)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_WRITE => .UInt32(c.max_nodes)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_BROWSE => .UInt32(c.max_nodes)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_REGISTER_NODES => .UInt32(c.max_nodes)
+        balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_TRANSLATE_BROWSE_PATHS_TO_NODE_IDS => .UInt32(c.max_nodes)
+        balaur.ids.SERVER_SERVER_DIAGNOSTICS_ENABLED_FLAG => .Boolean(false)
+        // None
+        balaur.ids.SERVER_SERVER_REDUNDANCY_REDUNDANCY_SUPPORT => .Int32(0)
+        // Diagnostics, which are off (Part 5, 6.3.3).
+        _ => fail balaur.status.BAD_NODE_ID_UNKNOWN
+    }
+}

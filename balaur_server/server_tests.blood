@@ -2,7 +2,8 @@
 namespace balaur_server
 
 priv fn t_server(config: ServerConfig) -> Server fails { ConfigError } {
-    provide { balaur.UaCrypto.Unsupported, std.sys.Random.Fixed } { Server.new(config)? }
+    let space = t_space() catch { _ => fail .BadLimit }
+    provide { balaur.UaCrypto.Unsupported, std.sys.Random.Fixed } { Server.new(balaur.Now { ns: 0 }, config, space)? }
 }
 
 test "a configuration that can't work is refused" {
@@ -13,6 +14,9 @@ test "a configuration that can't work is refused" {
     let c = t_config(); c.unsecured = false; wrong.push((c, .NoEndpoint))
     let c = t_config(); c.securities = [balaur.ChannelSecurity { policy: .None }]; wrong.push((c, .NoEndpoint))
     let c = t_config(); c.securities = [balaur.ChannelSecurity { policy: .Basic256Sha256 }]; wrong.push((c, .NoCertificate))
+    let c = t_config(); c.anonymous = false; wrong.push((c, .NoLogin))
+    let c = t_config(); c.application_uri = "urn:another"; wrong.push((c, .NoUri))
+    let c = t_config(); c.min_session_timeout_ms = 0; wrong.push((c, .BadLimit))
     let c = t_config(); c.max_connections = 0; wrong.push((c, .BadLimit))
     let c = t_config(); c.channel.max_chunks = 0; wrong.push((c, .BadLimit))
     for (config, why) in wrong { assert (try t_server(config)) is .Err(e) && e == why }
@@ -20,7 +24,7 @@ test "a configuration that can't work is refused" {
 }
 
 test "balaur's client gets the endpoints, and finds the server" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Random.Fixed, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Random.Fixed, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, t_nothing() } {
         let config = t_config()
         config.urls.push("opc.tcp://10.0.0.7:4840/x")
         provide { ServerLink(t_server(config)?) } {
@@ -39,7 +43,7 @@ test "balaur's client gets the endpoints, and finds the server" {
 
 /// Opens a channel without security on a new line, and gives its number.
 priv fn t_line(mut s: Server, mut out: Vec<Output>) -> u32 {
-    provide { balaur.UaCrypto.Unsupported, balaur.Trust.Nobody } { s.connect(balaur.Now { ns: 0 }, mut out) }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, t_nothing() } { s.connect(balaur.Now { ns: 0 }, mut out) }
 }
 
 test "the oldest line makes room for a new one" {
@@ -57,7 +61,9 @@ test "the oldest line makes room for a new one" {
 
 priv fn t_call(body: Vec<u8>) -> Vec<u8> fails { ConfigError } {
     let s = t_server(t_config())?
-    handle(mut s, balaur.Now { ns: 0 }, 0, body.clone())
+    let out: Vec<Output> = []
+    t_line(mut s, mut out)
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, t_nothing() } { handle(mut s, balaur.Now { ns: 0 }, 0, body.clone()) }
 }
 
 test "what the server doesn't know or can't read gets a fault with the request's handle" {

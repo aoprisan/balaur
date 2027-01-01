@@ -1,0 +1,81 @@
+/// A server with a small simulated tank, for trying out clients. Runs until it's stopped:
+///
+///     blood run examples.serve.main -- [PORT]
+///
+/// It has no security and lets everybody in, so it only listens on this computer.
+namespace examples.serve
+
+priv const URI: str = "urn:balaur:examples:serve"
+/// The simulation's step.
+priv const STEP_MS: u64 = 100
+/// Most litres in the tank.
+priv const FULL: f64 = 100.0
+
+@derive(Eq, Show)
+priv struct Failed { priv why: str }
+
+priv fn tank_id(name: str) -> balaur.NodeId { balaur.NodeId.text(2, name) }
+
+/// Objects/Tank with Level, in litres, and two variables that clients can write: Inflow, in litres per second, and Valve.
+priv fn tank() -> balaur_server.AddressSpace fails { balaur_server.SpaceError } {
+    let s = balaur_server.AddressSpace.new(URI)
+    // Its index is 2: after the standard's and the server's own.
+    s.namespace("urn:balaur:examples:tank")
+    let rw = balaur_server.READ | balaur_server.WRITE
+    let boolean = balaur.NodeId.numeric(0, 1)
+    let double = balaur.NodeId.numeric(0, 11)
+    let tank = s.object(balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER), tank_id("Tank"), "Tank")?
+    s.variable(tank, tank_id("Tank.Level"), "Level", balaur_server.VariableInfo { data_type: double.clone() })?
+    s.variable(tank, tank_id("Tank.Inflow"), "Inflow", balaur_server.VariableInfo { data_type: double, access: rw })?
+    s.variable(tank, tank_id("Tank.Valve"), "Valve", balaur_server.VariableInfo { data_type: boolean, access: rw })?
+    s
+}
+
+priv fn number(name: str) -> f64 needs { balaur_server.Values } {
+    let v = balaur_server.Values.get(tank_id(name)) ?? { return 0.0 }
+    if v.value is .Double(x) && x.is_finite() { x } else { 0.0 }
+}
+
+/// What happens in the tank in one step. An open valve lets a tenth of it out per second.
+priv fn step() needs { balaur_server.Values } {
+    let open = balaur_server.Values.get(tank_id("Tank.Valve")) is .Some(v) && v.value == .Boolean(true)
+    let level = number("Tank.Level")
+    let change = number("Tank.Inflow") - (if open { level / 10.0 } else { 0.0 })
+    let next = std.num.min<f64>(std.num.max<f64>(level + change * STEP_MS.to_f64() / 1000.0, 0.0), FULL)
+    balaur_server.Values.set(tank_id("Tank.Level"), .Double(next))
+}
+
+priv fn serve(port: u16)
+    needs { balaur.UaCrypto, balaur.Trust, balaur_server.Nodes, balaur_server.Values, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { Failed } {
+    let config = balaur_server.ServerConfig {
+        application_uri: URI, product_uri: URI, name: "balaur's example", urls: ["opc.tcp://127.0.0.1:$port", "opc.tcp://localhost:$port"],
+        unsecured: true, anonymous: true, product: balaur_server.Product { name: "serve", version: "1" },
+    }
+    let space = tank() catch { e => fail Failed { why: "the nodes: $e" } }
+    for (name, value) in [("Tank.Level", balaur.Variant.Double(50.0)), ("Tank.Inflow", .Double(2.0)), ("Tank.Valve", .Boolean(true))] {
+        balaur_server.Values.set(tank_id(name), value)
+    }
+    let server = balaur_server.Server.new(balaur_server.moment(), config, space) catch { e => fail Failed { why: "the configuration: $e" } }
+    let host = balaur_server.Host.listen(std.sys.SocketAddr.localhost(port), balaur_server.HostConfig {}) catch {
+        e => fail Failed { why: "port $port: ${e.kind.message()}" }
+    }
+    defer host.close(mut server)
+    std.sys.Stdio.write_out("opc.tcp://localhost:$port\n") ?? ()
+    let next = balaur_server.moment().ns
+    while true {
+        let now = balaur_server.moment().ns
+        if now >= next { step(); next = now + STEP_MS * 1_000_000 }
+        host.turn(mut server, std.u64.saturating_sub(next, now)) catch { e => fail Failed { why: "sockets: ${e.kind.message()}" } }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, balaur_server.Nodes.Memory() } {
+        let args = std.os.args()
+        let port: u64 = if args.len() == 0 { 4840 } else { std.num.parse_u64(args[0]) ?? 0 }
+        if args.len() > 1 || port == 0 || port > 65_535 { std.sys.Stdio.eprintln("usage: serve [PORT]"); return 2 }
+        serve(port.to_u16()) catch { Failed { why } => { std.sys.Stdio.eprintln("error: $why"); return 1 } }
+        0
+    }
+}

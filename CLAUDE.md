@@ -30,7 +30,7 @@ override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocat
 | `balaur_experimental_crypto/` | `UaCrypto` in pure Blood. An unaudited experiment: never a default, a fallback or in an example. No FFI |
 | `balaur_server/` | the server on top of `balaur`: sessions, address space, services. No FFI. Its secure channel is `balaur/server_channel.blood` |
 | `codegen/` | generates `balaur/ua/` from the official schemas in `codegen/schemas/` |
-| `examples/` | browse, subscribe, write, call, alarms, secure; `check` reports about a device and only reads |
+| `examples/` | browse, subscribe, write, call, alarms, secure, serve; `check` reports about a device and only reads |
 | `interop/` | `simulator.py` runs asyncua against the test server; `run.sh` builds and starts reference servers, `client/` is the program that runs against them; `timing/` looks for timing leaks |
 | `docs/phase0-probe/` | throwaway AWS-LC probe, its own workspace; not part of the build |
 
@@ -43,7 +43,7 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - `Channel` (`channel.blood`) is pure: event and time in, actions out. `Connection` runs it over a
   `Link`. A change to the channel's life also has to go into `channel_model_tests.blood`.
 - `ServerChannel` (`server_channel.blood`) is its counterpart, pure as well, with its model in `server_channel_tests.blood`. In `balaur_server`, `Server` is
-  the whole server as a pure state machine, and `Host` runs it over sockets in one thread. `ServerLink` in its tests lets balaur's client talk to it without sockets.
+  the whole server as a pure state machine, and `Host` runs it over sockets in one thread. `AddressSpace` holds the nodes, `Nodes` is the service that gives their values, `ns0.blood` is generated. `ServerLink` in its tests lets balaur's client talk to it without sockets.
 
 - `Session` owns a `Connection`. Services use `exchange`, which adds the request header and turns
   faults into errors. Test them against `ToyLink` in `toy_server_tests.blood` and `toy_subscriptions_tests.blood`.

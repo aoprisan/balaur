@@ -21,6 +21,7 @@ pub fn generate() -> Vec<Output> needs { std.sys.Fs } fails { Fault } {
         Output { path: "balaur/ua/types.blood", text: emit_types(schema, ids)? }
         Output { path: "balaur/ua/ids.blood", text: emit_ids(ids, attributes)? }
         Output { path: "balaur/ua/status.blood", text: emit_status(codes)? }
+        Output { path: "balaur_server/ns0.blood", text: emit_ns0(parse_nodeset(load("Opc.Ua.NodeSet2.xml")?)?, ids)? }
     ]
 }
 

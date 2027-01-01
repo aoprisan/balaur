@@ -92,6 +92,8 @@ priv fn run(url: str, part: str, extra: str)
             let _ = exercise_subscriptions(url, extra)?
             exercise_events(url, extra)?
         }
+        // For a server without structures of its own and without subscriptions.
+        "services" => exercise_session(url, extra)?
         "events" => exercise_events(url, extra)?
         "restart" => survive_restart(url, extra)?
         "shifted-restart" => exercise_shift(url)?
