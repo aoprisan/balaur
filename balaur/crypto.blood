@@ -52,6 +52,10 @@ pub shareable service UaCrypto default UaCrypto.Unsupported {
     /// With the client's own key.
     fn asymmetric_sign(policy: SecurityPolicy, data: [u8]) -> Vec<u8> fails { CryptoError }
     fn asymmetric_verify(policy: SecurityPolicy, certificate: [u8], data: [u8], signature: [u8]) fails { CryptoError }
+    /// The certificate of the user, for `Identity.Certificate`. It can be another one than the client's.
+    fn user_certificate() -> Vec<u8> fails { CryptoError }
+    /// With the key of the user's certificate.
+    fn user_sign(policy: SecurityPolicy, data: [u8]) -> Vec<u8> fails { CryptoError }
     /// In as many RSA blocks as needed, each filled up except the last one.
     fn asymmetric_encrypt(policy: SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError }
     /// With the client's own key.
@@ -72,6 +76,8 @@ pub layer UaCrypto.Unsupported: UaCrypto {
     fn asymmetric_verify(_policy: SecurityPolicy, _certificate: [u8], _data: [u8], _signature: [u8]) fails { CryptoError } {
         fail .Unsupported
     }
+    fn user_certificate() -> Vec<u8> fails { CryptoError } { fail .Unsupported }
+    fn user_sign(_policy: SecurityPolicy, _data: [u8]) -> Vec<u8> fails { CryptoError } { fail .Unsupported }
     fn asymmetric_encrypt(_policy: SecurityPolicy, _certificate: [u8], _plain: [u8]) -> Vec<u8> fails { CryptoError } {
         fail .Unsupported
     }

@@ -65,6 +65,19 @@ command_of() { # name; sets url, port, seconds, level and command
     esac
 }
 
+# Two users who log in with a certificate. The servers know the first.
+make_users() {
+    rm -rf "$work/users"
+    mkdir -p "$work/users"
+    local name
+    for name in user stranger; do
+        openssl req -x509 -newkey rsa:2048 -noenc -sha256 -days 365 -keyout "$work/users/$name.key" -out "$work/users/$name.pem" \
+            -subj "/O=Example/CN=$name" -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=clientAuth" \
+            -addext "keyUsage=critical,digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment" 2> /dev/null
+        openssl x509 -in "$work/users/$name.pem" -outform DER -out "$work/users/$name.der"
+    done
+}
+
 # A server's certificate, made as docs/phase5.md says. The client is on its list.
 make_own() { # name uri bits
     local dir=$work/$1-own
@@ -72,6 +85,8 @@ make_own() { # name uri bits
     mkdir -p "$dir/trusted" "$work/$1-client/pki"
     cp "$work/client-own/own.der" "$dir/trusted/client.der"
     cp "$work/client-own/own.pem" "$work/client-own/own.key" "$work/$1-client/"
+    cp "$work/users/user.der" "$dir/trusted/user.der"
+    cp "$work/users/"*.{pem,key} "$work/$1-client/"
     openssl req -x509 -newkey "rsa:$3" -noenc -sha256 -days 365 -keyout "$dir/server.key" -out "$dir/server.pem" \
         -subj "/O=Example/CN=$1" -addext "subjectAltName=URI:$2,DNS:localhost,IP:127.0.0.1" \
         -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth,clientAuth" \
@@ -85,6 +100,7 @@ make_ca_own() { # name uri
     rm -rf "$dir" "$client" "$ca"
     mkdir -p "$dir/trusted" "$client/pki/trusted" "$ca"
     cp "$work/client-own/own.der" "$dir/trusted/client.der"
+    cp "$work/users/user.der" "$dir/trusted/user.der"
     cp "$work/client-own/own.pem" "$work/client-own/own.key" "$client/"
     openssl req -x509 -newkey rsa:3072 -noenc -sha256 -days 365 -keyout "$ca/ca.key" -out "$client/pki/trusted/ca.pem" \
         -subj "/O=Example/CN=$1 CA" -addext "keyUsage=critical,keyCertSign,cRLSign" 2> /dev/null
@@ -175,6 +191,7 @@ echo "openssl"
 for bits in 2048 3072 4096; do against_openssl "$bits"; done
 rm -rf "$work/client-own"
 cp -r "$work/openssl-3072" "$work/client-own"
+make_users
 for s in "${servers[@]}"; do prepare "$s"; done
 
 # Kills the server while a client listens, and starts it again.

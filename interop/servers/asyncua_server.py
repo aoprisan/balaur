@@ -1,7 +1,8 @@
 """An asyncua server on the port given as the first argument, without security and with all of it.
 
 The second argument is a folder with its certificate and key, server.pem and server.key, and with
-trusted/, the clients that it lets in. It knows one user: user, with password1.
+trusted/, the clients that it lets in. It knows one user: user, with password1, or with the
+certificate trusted/user.der.
 Under Objects it has 1:Numbers with the Int32 variable 1:Level, which can be written.
 """
 
@@ -16,15 +17,21 @@ from asyncua.crypto.validator import CertificateValidator, CertificateValidatorO
 
 
 class Users:
+    def __init__(self, trusted):
+        self.known = [f.read_bytes() for f in trusted.glob("*.der")]
+
     def get_user(self, iserver, username=None, password=None, certificate=None):
         if username is not None and (username, password) != ("user", "password1"):
+            return None
+        # For other logins it's the client's own.
+        if certificate is not None and certificate not in self.known:
             return None
         return User(role=UserRole.User)
 
 
 async def main():
     own = pathlib.Path(sys.argv[2])
-    server = Server(user_manager=Users())
+    server = Server(user_manager=Users(own / "trusted"))
     await server.init()
     server.set_endpoint(f"opc.tcp://127.0.0.1:{sys.argv[1]}/asyncua")
     kinds = ["NoSecurity"]

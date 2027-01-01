@@ -109,6 +109,8 @@ priv layer BoastfulCrypto: UaCrypto {
     fn key_bytes(_certificate: [u8]) -> u64 { 256 }
     fn asymmetric_sign(_policy: SecurityPolicy, _data: [u8]) -> Vec<u8> { [] }
     fn asymmetric_verify(_policy: SecurityPolicy, _certificate: [u8], _data: [u8], _signature: [u8]) {}
+    fn user_certificate() -> Vec<u8> { [] }
+    fn user_sign(_policy: SecurityPolicy, _data: [u8]) -> Vec<u8> { [] }
     fn asymmetric_encrypt(_policy: SecurityPolicy, _certificate: [u8], _plain: [u8]) -> Vec<u8> { [] }
     fn asymmetric_decrypt(_policy: SecurityPolicy, _cipher: [u8]) -> Vec<u8> { [] }
     fn symmetric_encrypt(_policy: SecurityPolicy, _key: [u8], _iv: [u8], _plain: [u8]) -> Vec<u8> { [] }

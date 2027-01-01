@@ -177,6 +177,41 @@ test "a self-signed identity works, and belongs to its key" {
             let signature = balaur.UaCrypto.asymmetric_sign(.Aes256Sha256RsaPss, [1])?
             balaur.UaCrypto.asymmetric_verify(.Aes256Sha256RsaPss, der, [1], signature)?
             assert (try balaur.UaCrypto.asymmetric_verify(.Basic256Sha256, der, [1], signature)) == .Err(.Failed)
+            assert (try balaur.UaCrypto.user_certificate()) == .Err(.Unsupported)
+            assert (try balaur.UaCrypto.user_sign(.Basic256Sha256, [1])) == .Err(.Unsupported)
+        }
+    }
+}
+
+test "a user has a certificate and a key of their own" {
+    provide { Sys, std.sys.Clock.Live } {
+        let app = balaur_certs.Application { name: "client", organization: "Balaur", uri: "urn:client" }
+        let own = Identity.self_signed(app, PrivateKey.parse(v_hex(W_OAEP_3072_SHA256_KEY))?, 30)?
+        let user = Identity.self_signed(app, PrivateKey.parse(v_hex(W_OAEP_2048_SHA1_KEY))?, 30)?
+        let (client_der, user_der) = (own.certificate(), user.certificate())
+        let both = own.with_user(user)
+        assert "$both" == "<redacted>"
+        provide { AwsLc(both) } {
+            assert balaur.UaCrypto.certificate()? == client_der && balaur.UaCrypto.user_certificate()? == user_der
+            for policy in [balaur.SecurityPolicy.Basic256Sha256, .Aes128Sha256RsaOaep, .Aes256Sha256RsaPss] {
+                let signature = balaur.UaCrypto.user_sign(policy, [1, 2])?
+                balaur.UaCrypto.asymmetric_verify(policy, user_der, [1, 2], signature)?
+                assert (try balaur.UaCrypto.asymmetric_verify(policy, client_der, [1, 2], signature)) == .Err(.Failed)
+            }
+            assert (try balaur.UaCrypto.user_sign(.None, [1])) == .Err(.Unsupported)
+        }
+    }
+}
+
+test "wiping an identity wipes the user's key, too" {
+    provide { Sys, std.sys.Clock.Live } {
+        let app = balaur_certs.Application { name: "client", organization: "Balaur", uri: "urn:client" }
+        let key = PrivateKey.parse(v_hex(W_OAEP_2048_SHA1_KEY))?
+        let both = Identity.self_signed(app, key.clone(), 30)?.with_user(Identity.self_signed(app, key, 30)?)
+        both.wipe()
+        provide { AwsLc(both) } {
+            assert (try balaur.UaCrypto.asymmetric_sign(.Basic256Sha256, [1])) == .Err(.Failed)
+            assert (try balaur.UaCrypto.user_sign(.Basic256Sha256, [1])) == .Err(.Failed)
         }
     }
 }
@@ -199,6 +234,8 @@ priv layer SameNonce(move own: Identity): balaur.UaCrypto needs { Sys } {
     fn asymmetric_verify(policy: balaur.SecurityPolicy, certificate: [u8], data: [u8], signature: [u8]) fails { balaur.CryptoError } {
         rsa_verify(policy, public_key(certificate)?, data, signature)?
     }
+    fn user_certificate() -> Vec<u8> fails { balaur.CryptoError } { fail .Unsupported }
+    fn user_sign(_policy: balaur.SecurityPolicy, _data: [u8]) -> Vec<u8> fails { balaur.CryptoError } { fail .Unsupported }
     fn asymmetric_encrypt(policy: balaur.SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
         oaep(true, policy, public_key(certificate)?, plain)?
     }

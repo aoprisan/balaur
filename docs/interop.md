@@ -76,6 +76,9 @@ lists. The servers' keys have 2048 bits, open62541's 4096.
    subscription** and no value was missing. open62541's source refuses a transfer once the old session
    is gone. For asyncua it isn't known why it didn't.
 5. The restart, encrypted.
+6. Log in with a user's certificate, with each policy that the server offers, and once more after `reconnect`. All
+   three accept it, also on a channel without security. asyncua and open62541 refuse a user that they don't know;
+   Milo's example server takes everybody.
 
 `examples/secure.blood` was run against open62541, with a certificate from the library and one from `openssl`.
 
