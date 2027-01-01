@@ -44,6 +44,11 @@ After the steps of phase 2, in a session with an anonymous login:
 
 9. Read every structure below Objects, learn the types, and write each again from its fields: the bytes have to be the
    same. Then change a field of a structure that only this server knows, and read it back. See [types](types.md).
+10. `find_servers`: each names only itself. Nobody tried a discovery server.
+11. Register three nodes, read and write by the new ids, and give them back. All three gave the same ids as they got, so
+    that other ids work too is known only from balaur's own test server.
+12. Two elements of an array: write them, read them, one alone, and a range whose end is too high. A range beyond the
+    end is `BadIndexRangeNoData` on all three.
 
 The browse example was run against all three.
 

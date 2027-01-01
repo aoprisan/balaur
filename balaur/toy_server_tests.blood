@@ -443,6 +443,10 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
     if t_decoded<balaur.ua.GetEndpointsRequest>(body) is .Some(_) {
         return t_encoded(balaur.ua.GetEndpointsResponse { response_header: header, endpoints: .Some(toy_endpoints(t, true)) })
     }
+    if t_decoded<balaur.ua.FindServersRequest>(body) is .Some(_) {
+        let own = balaur.ua.ApplicationDescription { application_uri: .Some("urn:toy") }
+        return t_encoded(balaur.ua.FindServersResponse { response_header: header, servers: .Some([own]) })
+    }
     if toy_subscription_answer(mut t, now, body, header.clone(), m) is .Some(answer) { return answer }
     if t_decoded<balaur.ua.CreateSessionRequest>(body) is .Some(q) {
         t.nonces += 1
@@ -517,6 +521,18 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
         for i in items { results.push(if t_num(i.node_id) % 2 == 1 { balaur.status.BAD_NOT_WRITABLE } else { StatusCode {} }) }
         shorten(mut results, m)
         return t_encoded(balaur.ua.WriteResponse { response_header: header, results: .Some(results) })
+    }
+    if t_decoded<balaur.ua.RegisterNodesRequest>(body) is .Some(q) {
+        let nodes = q.nodes_to_register ?? []
+        if too_many(t.config.limits.register, nodes.len()) { return refused }
+        let ids: Vec<NodeId> = []
+        for n in nodes { ids.push(NodeId.numeric(8, t_num(n).to_u32())) }
+        shorten(mut ids, m)
+        return t_encoded(balaur.ua.RegisterNodesResponse { response_header: header, registered_node_ids: .Some(ids) })
+    }
+    if t_decoded<balaur.ua.UnregisterNodesRequest>(body) is .Some(q) {
+        if too_many(t.config.limits.register, (q.nodes_to_unregister ?? []).len()) { return refused }
+        return t_encoded(balaur.ua.UnregisterNodesResponse { response_header: header })
     }
     if t_decoded<balaur.ua.TranslateBrowsePathsToNodeIdsRequest>(body) is .Some(q) {
         let items = q.browse_paths ?? []
@@ -603,7 +619,7 @@ priv fn toy_read(t: Toy, node: NodeId) -> DataValue {
     if node.namespace_index == 9 { return DataValue { status: balaur.status.BAD_NODE_ID_UNKNOWN } }
     let l = t.config.limits
     let limit: Option<u32> = if node.namespace_index != 0 { .None } else {
-        match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), 11714 => .Some(l.monitored_items), _ => .None }
+        match t_num(node) { 11705 => .Some(l.read), 11707 => .Some(l.write), 11710 => .Some(l.browse), 11712 => .Some(l.translate), 11711 => .Some(l.register), 11714 => .Some(l.monitored_items), _ => .None }
     }
     if limit is .Some(n) {
         // An optional node that isn't there.

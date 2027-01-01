@@ -104,17 +104,60 @@ priv fn read_and_write(mut s: balaur.Session, level: balaur.NodeId) needs { bala
     say("write: ok, 5 of 6; a read-only node is ${results[2]}, the wrong type is $wrong")
 }
 
+/// The same value, by the registered id.
+priv fn register(mut s: balaur.Session, level: balaur.NodeId) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let state = balaur.NodeId.numeric(0, balaur.ids.SERVER_SERVER_STATUS_STATE)
+    let ids = s.register_nodes([level.clone(), state, level.clone()]) catch { e => fail broken("register", "$e") }
+    let written = s.write_value(ids[0], .Int32(46)) catch { e => fail broken("register", "$e") }
+    let read = s.read([balaur.value_of(level), balaur.value_of(ids[1]), balaur.value_of(ids[2])]) catch { e => fail broken("register", "$e") }
+    s.unregister_nodes(ids) catch { e => fail broken("unregister", "$e") }
+    if !written.is_good() || read[0].value != .Int32(46) || read[1].value != .Int32(0) || read[2].value != .Int32(46) { fail broken("register", "$written, $read") }
+    say("register: ok, $level became ${ids[0]}")
+}
+
+/// A few elements of an array: read, written, and beyond its end.
+priv fn read_part(mut s: balaur.Session, level: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let path = if level.starts_with("2:HelloWorld") { "2:HelloWorld/2:ArrayTypes/2:Int32Array" } else { "1:Numbers/1:Series" }
+    let way = path_to(path)?
+    let found = s.translate([way]) catch { e => fail broken("array", "$e") }
+    let targets = found[0].targets ?? []
+    if targets.len() != 1 { fail broken("array", "$found") }
+    let node = targets[0].target_id.node.clone()
+    let part = balaur.index_range([(2, 3)])
+    let change = balaur.ua.WriteValue {
+        node_id: node.clone(), attribute_id: balaur.ids.ATTRIBUTE_VALUE, index_range: part.clone(),
+        value: balaur.DataValue { value: balaur.Variant.array(.Int32(.Some([20, 30]))) },
+    }
+    let written = s.write([change]) catch { e => fail broken("array", "$e") }
+    let ask: Vec<balaur.ua.ReadValueId> = [balaur.value_of(node)]
+    for range in [(2u32, 3u32), (3, 3), (4, 1000), (1000, 1001)] { ask.push(balaur.ua.ReadValueId { index_range: balaur.index_range([range]), ..balaur.value_of(node) }) }
+    let read = s.read(ask) catch { e => fail broken("array", "$e") }
+    if read[0].value is .Array(a) && a.values is .Int32(all) {
+        let all = all ?? []
+        let expected = [[20i32, 30].to_vec(), [30], all[4..all.len()].to_vec()]
+        let ok = written[0].is_good() && read[4].status.is_bad()
+        for i in 0..3 { if read[i + 1].value != balaur.Variant.array(.Int32(.Some(expected[i].clone()))) { ok = false } }
+        if ok { return say("array: ok, parts of ${all.len()} elements read and written; beyond the end is ${read[4].status}") }
+    }
+    fail broken("array", "$written, $read")
+}
+
 priv fn use_session(mut s: balaur.Session, level: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     say("session: ok, timeout ${s.timeout_ms()} ms, ${s.limits()}")
     browse(mut s)?
     let node = translate(mut s, level)?
     read_and_write(mut s, node)?
+    register(mut s, node)?
+    read_part(mut s, level)?
 }
 
 priv fn exercise_session(url: str, level: str) needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Stdio } fails { Broken } {
     let config = balaur.SessionConfig { session_name: .Some("balaur interop") }
     let endpoints = balaur.get_endpoints(url, config) catch { e => fail broken("endpoints", "$e") }
     say("endpoints: ok, ${endpoints.len()}")
+    let servers = balaur.find_servers(url, config) catch { e => fail broken("servers", "$e") }
+    if servers.len() != 1 { fail broken("servers", "$servers") }
+    say("servers: ok, only ${servers[0].application_uri ?? "?"}")
     let s = balaur.Session.open(url, .Anonymous, config) catch { e => fail broken("open a session", "$e") }
     let result = try use_session(mut s, level)
     let closed = s.close()

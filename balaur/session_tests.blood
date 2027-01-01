@@ -40,7 +40,7 @@ priv fn login(token: balaur.ua.UserTokenType, policy: Option<str>) -> balaur.ua.
 }
 
 test "a session opens, reads the server's limits and closes" {
-    let limits = OperationLimits { read: 7, write: 6, browse: 5, translate: 4, continuation_points: 3 }
+    let limits = OperationLimits { read: 7, write: 6, browse: 5, translate: 4, continuation_points: 3, register: 2 }
     provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits }) } {
         let config = SessionConfig { locales: ["ro"], session_name: .Some("test") }
         let s = Session.open(T_URL, .Anonymous, config)?
@@ -72,6 +72,42 @@ test "endpoints come without a session" {
         assert found.len() == 1 && found[0].endpoint_url == .Some(T_URL)
         assert ToyLog.requests().len() == 1
     }
+}
+
+test "servers are found without a session" {
+    for (mischief, works) in [(Option<(u64, Mischief)>.None, true), (.Some((0, .Fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code))), false)] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { mischief }) } {
+            let found = try find_servers(T_URL, SessionConfig { locales: ["ro"] })
+            assert works == (found is .Ok(list) && list.len() == 1 && list[0].application_uri == .Some("urn:toy"))
+            assert works != (found is .Err(.Fault(_)))
+            let asked = t_decoded<balaur.ua.FindServersRequest>(ToyLog.requests()[0]) ?? balaur.ua.FindServersRequest {}
+            assert asked.endpoint_url == .Some(T_URL) && asked.locale_ids == .Some([.Some("ro")]) && asked.request_header.authentication_token.is_null()
+        }
+    }
+}
+
+test "nodes are registered and given back, as many at a time as the server takes" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits: OperationLimits { register: 2 } }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let nodes: Vec<NodeId> = [NodeId.numeric(1, 4), NodeId.numeric(1, 3), NodeId.numeric(1, 4), NodeId.numeric(9, 7), NodeId.numeric(1, 0)]
+        let ids = try s.register_nodes(nodes)
+        let back = try s.unregister_nodes(nodes)
+        let nothing = try s.register_nodes([])
+        let _ = s.close()
+        assert ids == .Ok([NodeId.numeric(8, 4), NodeId.numeric(8, 3), NodeId.numeric(8, 4), NodeId.numeric(8, 7), NodeId.numeric(8, 0)])
+        assert back == .Ok(()) && nothing == .Ok([]) && ToyLog.requests().len() == OPENING + 3 + 3 + 1
+    }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { mischief: .Some((3, .OneShort)) }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let ids = try s.register_nodes([NodeId.numeric(1, 4), NodeId.numeric(1, 3)])
+        let _ = s.close()
+        assert ids == .Err(.BadResponse)
+    }
+}
+
+test "parts of arrays" {
+    assert index_range([(6, 6)]) == .Some("6") && index_range([(1, 2), (0, 0), (3, 4)]) == .Some("1:2,0,3:4")
+    assert index_range([(2, 1)]) is .None && index_range([(0, 1), (2, 1)]) is .None && index_range([]) is .None
 }
 
 test "a password is never sent without encryption" {
@@ -146,7 +182,7 @@ test "a server without limits, or one that takes a single node, still works" {
     // One refuses the read of the limits altogether, the other takes one item at a time.
     for (config, expected, requests) in [
         (ToyConfig { mischief: .Some((2, .Fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code))) }, OperationLimits {}, OPENING),
-        (ToyConfig { limits: OperationLimits { read: 1, browse: 9 } }, OperationLimits { read: 1, browse: 9 }, OPENING + 6),
+        (ToyConfig { limits: OperationLimits { read: 1, browse: 9 } }, OperationLimits { read: 1, browse: 9 }, OPENING + 7),
     ] {
         provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config.clone()) } {
             let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
@@ -158,16 +194,16 @@ test "a server without limits, or one that takes a single node, still works" {
 }
 
 test "reads are split, stay in order, and one bad node doesn't spoil the rest" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits: OperationLimits { read: 6 } }) } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { limits: OperationLimits { read: 7 } }) } {
         let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
-        let items = n_values([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        let items = n_values([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
         items[6] = value_of(NodeId.numeric(9, 6))
         let result = try s.read(items, .{ timestamps: .Both, max_age_ms: 250 })
         let nothing = try s.read([])
         let _ = s.close()
         let values = result?
-        assert values.len() == 13 && nothing == .Ok([])
-        for i in 0..13 {
+        assert values.len() == 15 && nothing == .Ok([])
+        for i in 0..15 {
             if i == 6 { assert values[i].status == balaur.status.BAD_NODE_ID_UNKNOWN && values[i].value == .Empty; continue }
             assert values[i].status.is_good() && values[i].value == .UInt32(i.to_u32())
             assert values[i].source_timestamp.ticks() == 1 && values[i].server_timestamp.ticks() == 2
@@ -188,8 +224,8 @@ test "the client's own item limit applies too" {
             StatusCode {}, balaur.status.BAD_NOT_WRITABLE, StatusCode {}, balaur.status.BAD_NOT_WRITABLE, StatusCode {},
             balaur.status.BAD_NOT_WRITABLE,
         ])
-        // Reading the five limits takes three requests, two more than usual.
-        assert ToyLog.requests().len() == OPENING + 2 + 3 + 1
+        // Reading the seven limits takes four requests, three more than usual.
+        assert ToyLog.requests().len() == OPENING + 3 + 3 + 1
     }
 }
 

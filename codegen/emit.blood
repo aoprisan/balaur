@@ -5,7 +5,7 @@ namespace codegen
 ///
 /// Events and alarms are out of scope, so an EventNotificationList stays an undecoded
 /// ExtensionObject.
-priv const ROOTS: [str; 51] = [
+priv const ROOTS: [str; 57] = [
     "ServiceFault"
     "OpenSecureChannelRequest"
     "OpenSecureChannelResponse"
@@ -57,10 +57,16 @@ priv const ROOTS: [str; 51] = [
     "DataChangeFilter"
     "StructureDefinition"
     "EnumDefinition"
+    "FindServersRequest"
+    "FindServersResponse"
+    "RegisterNodesRequest"
+    "RegisterNodesResponse"
+    "UnregisterNodesRequest"
+    "UnregisterNodesResponse"
 ]
 
 /// Well-known nodes, by their name in NodeIds.csv.
-priv const NODES: [str; 35] = [
+priv const NODES: [str; 36] = [
     "References"
     "HierarchicalReferences"
     "NonHierarchicalReferences"
@@ -95,6 +101,7 @@ priv const NODES: [str; 35] = [
     "Server_ServerCapabilities_OperationLimits_MaxNodesPerWrite"
     "Server_ServerCapabilities_OperationLimits_MaxNodesPerBrowse"
     "Server_ServerCapabilities_OperationLimits_MaxNodesPerTranslateBrowsePathsToNodeIds"
+    "Server_ServerCapabilities_OperationLimits_MaxNodesPerRegisterNodes"
     "Server_ServerCapabilities_OperationLimits_MaxMonitoredItemsPerCall"
 ]
 
