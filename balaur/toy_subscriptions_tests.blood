@@ -34,6 +34,13 @@ priv enum ToyOp {
     Status(u32)
     /// Deletes the subscriptions without a word.
     Forget
+    /// Another namespace comes in at index 2, and the last one goes.
+    Shift
+    /// Has no list of namespaces any more.
+    Hide
+    /// The last namespace goes, or urn:last comes.
+    Fewer
+    More
     /// Subscriptions stop doing anything.
     Freeze
 }
@@ -109,6 +116,15 @@ priv fn toy_act(mut t: Toy, now: u64, op: ToyOp) -> u64 {
         .Tokens => (t.token - T_TOKEN).to_u64()
         .Counter => t.feed.counter.to_u64()
         .Status(code) => { for i in 0..t.feed.subs.len() { t.feed.subs[i].status = .Some(code) }; 0 }
+        .Fewer => { t.config.namespaces.truncate(t.config.namespaces.len() - 1); 0 }
+        .More => { t.config.namespaces.push("urn:last"); 0 }
+        .Hide => { t.config.namespaces = []; 0 }
+        .Shift => {
+            let all = t.config.namespaces.clone()
+            t.config.namespaces = [all[0].clone(), all[1].clone(), "urn:new"]
+            for i in 2..all.len() - 1 { t.config.namespaces.push(all[i].clone()) }
+            0
+        }
         .Forget => { t.feed.subs = []; 0 }
         .Freeze => { t.feed.frozen = true; 0 }
     }
@@ -362,7 +378,7 @@ priv fn toy_subscription_answer(mut t: Toy, now: u64, body: [u8], move header: b
         if too_many(t.config.limits.monitored_items, items.len()) { return .Some(refused) }
         let results: Vec<balaur.ua.MonitoredItemCreateResult> = []
         for x in items {
-            if x.item_to_monitor.node_id.namespace_index == 9 {
+            if x.item_to_monitor.node_id.namespace_index == 9 || x.item_to_monitor.node_id.is_null() {
                 results.push(balaur.ua.MonitoredItemCreateResult { status_code: balaur.status.BAD_NODE_ID_UNKNOWN })
                 continue
             }

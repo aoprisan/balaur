@@ -646,7 +646,7 @@ priv fn Session.names_from_properties(mut s: Session, mut book: TypeBook, types:
         }
     }
     let limits = s.config.channel.limits
-    let answers = s.read_if_possible(values)?
+    let answers = read_if_possible(mut s, values)?
     for i in 0..answers.len() {
         let names = names_in(answers[i], limits)
         let size: u64 = 0
@@ -663,14 +663,14 @@ priv fn Session.names_from_properties(mut s: Session, mut book: TypeBook, types:
 priv fn is_about_content(e: ClientError) -> bool { e is .Fault(_) || e is .Decode(_) || e is .BadResponse }
 
 /// One value that can't be read, such as one that is too long, must not cost the others. So it's looked for by halves.
-priv fn Session.read_if_possible(mut s: Session, values: [balaur.ua.ReadValueId]) -> Vec<DataValue> needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+priv fn read_if_possible(mut s: Session, values: [balaur.ua.ReadValueId]) -> Vec<DataValue> needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let n = values.len()
     if n == 0 { return [] }
     let out = s.read(values) catch { e => {
         if !is_about_content(e) { fail e }
         if n <= 1 { return [DataValue {}] }
-        let first = s.read_if_possible(values[0..n / 2])?
-        first.append_move(s.read_if_possible(values[n / 2..n])?)
+        let first = read_if_possible(mut s, values[0..n / 2])?
+        first.append_move(read_if_possible(mut s, values[n / 2..n])?)
         first
     } }
     out

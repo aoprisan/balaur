@@ -118,6 +118,8 @@ priv struct ItemState {
     /// The server's id; none if the item has yet to be created.
     priv id: Option<u32>
     priv item: MonitorItem
+    /// The URI of the node's namespace, if it's known and not namespace 0.
+    priv home: Option<str> = .None
 }
 
 priv struct SubscriptionState {
@@ -300,6 +302,11 @@ pub fn Session.monitor(mut s: Session, subscription: Subscription, items: [Monit
         s.feed.last_handle += 1
         handles.push(s.feed.last_handle)
     }
+    let known = s.namespaces.uris.len()
+    if known > 0 && items.any({ x => x.target.node_id.namespace_index.to_u64() >= known }) {
+        // A refusal isn't a reason not to watch them.
+        s.read_namespaces() catch { e => if !is_about_content(e) { fail MonitorError { done: [], error: e } } else { Namespaces {} } }
+    }
     monitor_as(mut s, subscription, items, handles)?
 }
 
@@ -329,7 +336,8 @@ priv fn monitor_as(mut s: Session, key: Subscription, items: [MonitorItem], hand
             let r = results[k].clone()
             let n = from + k
             if !r.status_code.is_bad() {
-                s.feed.all[i].items.push(ItemState { handle: handles[n], id: .Some(r.monitored_item_id), item: items[n].clone() })
+                let home = home_of(s.namespaces, items[n].target.node_id)
+                s.feed.all[i].items.push(ItemState { handle: handles[n], id: .Some(r.monitored_item_id), item: items[n].clone(), home })
             }
             done.push(Monitored {
                 handle: handles[n], status: r.status_code, sampling_ms: r.revised_sampling_interval, queue_size: r.revised_queue_size,

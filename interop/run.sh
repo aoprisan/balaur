@@ -239,6 +239,11 @@ exercise() { # name
     cat "$work/$1-channel.txt" "$work/$1-session.txt" "$work/$1-secure.txt"
     restart "$1" restart "$level" || result=1
     restart "$1" secure-restart "$level" "$work/$1-client" "${layer[@]}" || result=1
+    if [ "$1" = asyncua ]; then
+        # Comes back with another namespace in between.
+        command+=(shifted)
+        restart "$1" shifted-restart "" || result=1
+    fi
     [ "$1" = milo ] || revocation "$1" || result=1
     return $result
 }

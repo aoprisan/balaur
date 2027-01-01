@@ -14,7 +14,8 @@ priv fn structures_in(mut s: balaur.Session) -> Vec<(str, balaur.NodeId, balaur.
         level = []
         for found in s.browse(ask) catch { e => fail broken("types", "$e") } {
             for r in found.references {
-                if seen.contains(r.node_id.node) { continue }
+                // open62541 1.5.11 crashes when it's asked about a subscription whose session has ended.
+                if seen.contains(r.node_id.node) || r.browse_name.name == .Some("SubscriptionDiagnosticsArray") { continue }
                 seen.insert(r.node_id.node.clone())
                 level.push(r.node_id.node.clone())
                 if r.node_class == .Variable { names.push(r.browse_name.name.clone() ?? ""); nodes.push(r.node_id.node.clone()) }

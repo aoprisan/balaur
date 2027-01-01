@@ -123,6 +123,7 @@ pub linear struct Session {
     /// When the last request was sent.
     priv last_request: u64
     priv limits: OperationLimits
+    priv namespaces: Namespaces
     /// Requests whose answers nobody needs.
     priv loose: Vec<Ticket>
     /// As typed by the caller.
@@ -232,6 +233,7 @@ priv fn unopened(url: str, config: SessionConfig, discovered: Vec<balaur.ua.Endp
         last_handle: 0,
         last_request: 0,
         limits: OperationLimits {},
+        namespaces: Namespaces {},
         loose: [],
         url: url.clone(),
         endpoints: [],
@@ -294,7 +296,11 @@ priv fn begin(mut s: Session, identity: Identity) needs { Link, UaCrypto, Trust,
     s.timeout_ms = timeout
     s.endpoints = created.server_endpoints ?? []
     activate(mut s, identity)?
-    s.limits = read_limits(mut s)?
+    let (limits, namespaces) = read_limits(mut s)?
+    // Going on without them could mean watching other nodes than before.
+    if namespaces.uris.len() == 0 && s.feed.all.any({ x => x.items.any({ i => i.home is .Some(_) }) }) { fail .BadResponse }
+    s.limits = limits
+    s.namespaces = namespaces
 }
 
 priv fn locale_ids(config: SessionConfig) -> Option<Vec<Option<str>>> {
@@ -525,8 +531,8 @@ priv fn same_offers(a: [balaur.ua.EndpointDescription], b: [balaur.ua.EndpointDe
     left.len() == 0
 }
 
-/// Servers don't have to give these limits, so a refusal means that there are none.
-priv fn read_limits(mut s: Session) -> OperationLimits needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+/// The limits and the namespaces. Servers don't have to give them, so a refusal means that there are none.
+priv fn read_limits(mut s: Session) -> (OperationLimits, Namespaces) needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let ids = [
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_READ,
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_WRITE,
@@ -535,29 +541,36 @@ priv fn read_limits(mut s: Session) -> OperationLimits needs { Link, UaCrypto, s
         balaur.ids.SERVER_SERVER_CAPABILITIES_MAX_BROWSE_CONTINUATION_POINTS,
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_MONITORED_ITEMS_PER_CALL,
         balaur.ids.SERVER_SERVER_CAPABILITIES_OPERATION_LIMITS_MAX_NODES_PER_REGISTER_NODES,
+        balaur.ids.SERVER_NAMESPACE_ARRAY,
     ]
     let nodes: Vec<balaur.ua.ReadValueId> = []
     for id in ids { nodes.push(value_of(NodeId.numeric(0, id))) }
-    let found: Vec<u32> = []
+    let found: Vec<DataValue> = []
     match (try s.read(nodes)) {
-        .Ok(values) => for v in values { found.push(limit_in(v)) }
+        .Ok(values) => found = values
         .Err(.Fault(h)) => if h.service_result.base() == balaur.status.BAD_TOO_MANY_OPERATIONS {
-            // Even seven are too many for this server.
+            // Even eight are too many for this server.
             for n in nodes {
                 match (try s.read([n.clone()])) {
-                    .Ok(values) => found.push(limit_in(values[0]))
-                    .Err(.Fault(_)) => found.push(0)
+                    .Ok(values) => found.push(values[0].clone())
+                    .Err(.Fault(_)) => found.push(DataValue {})
                     .Err(e) => fail e.clone()
                 }
             }
         }
         .Err(e) => fail e.clone()
     }
-    if found.len() < 7 { return OperationLimits {} }
-    OperationLimits {
-        read: found[0], write: found[1], browse: found[2], translate: found[3], continuation_points: found[4],
-        monitored_items: found[5], register: found[6],
+    if found.len() != nodes.len() {
+        // The server refused all of them together. Perhaps only the limits were too much.
+        let alone = read_if_possible(mut s, [nodes[nodes.len() - 1].clone()])?
+        return (OperationLimits {}, namespaces_in(alone[0]))
     }
+    let n: Vec<u32> = []
+    for v in found { n.push(limit_in(v)) }
+    let limits = OperationLimits {
+        read: n[0], write: n[1], browse: n[2], translate: n[3], continuation_points: n[4], monitored_items: n[5], register: n[6],
+    }
+    (limits, namespaces_in(found[7]))
 }
 
 priv fn limit_in(v: DataValue) -> u32 {

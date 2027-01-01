@@ -5,6 +5,8 @@ trusted/, the clients that it lets in. It knows one user: user, with password1, 
 certificate trusted/user.der.
 Under Objects it has 1:Numbers with the Int32 variable 1:Level, the array 1:Series and the structure 1:Pump, of a type
 that only this server has. All can be written.
+It also has Moving, with the value 1, in the namespace urn:balaur:moving, which is the second of its own. With a third
+argument another namespace comes before that, with a Moving of its own, with the value 2.
 """
 
 import asyncio
@@ -73,6 +75,9 @@ async def main():
     series = await numbers.add_variable(1, "Series", list(range(10)), ua.VariantType.Int32)
     await series.set_writable()
     await add_pump(server, numbers)
+    for uri, value in [("urn:balaur:other", 2)] * (len(sys.argv) > 3) + [("urn:balaur:moving", 1)]:
+        index = await server.register_namespace(uri)
+        await numbers.add_variable_with_id(ua.NodeId("Moving", index), ua.QualifiedName("Moving", index), ua.Variant(value, ua.VariantType.Int32))
     async with server:
         await asyncio.Event().wait()
 
