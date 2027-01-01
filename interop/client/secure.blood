@@ -119,7 +119,10 @@ priv fn exercise_security(url: str, level: str, dir: str, best: balaur.SessionCo
                         break
                     }
                 }
-                let result = try use_secured(mut s, level)
+                let result: Result<(), Broken> = try {
+                    use_secured(mut s, level)?
+                    if who is .UserName { .. } { methods(mut s, level)? }
+                }
                 let closed = s.close()
                 result?
                 if closed is .Err(e) { fail broken("$policy $mode, close", "$e") }
