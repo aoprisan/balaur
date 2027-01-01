@@ -31,8 +31,7 @@ Policies: `Basic256Sha256`, `Aes128Sha256RsaOaep`, `Aes256Sha256RsaPss`, each wi
   they close the channel, usually with `Bad_SecurityChecksFailed`, and say no more.
 - **`SessionConfig.application_uri` has to be the URI in the own certificate**, or servers answer
   `Bad_CertificateUriInvalid`. `balaur_certs.application_uri` reads it.
-- **A server certificate issued by a CA is refused by default** with `RevocationUnknown`: revocation lists
-  aren't read. `Strictness { revocation: false }` accepts it, even if the CA has revoked it.
+- **A server certificate issued by a CA needs a revocation list** of that CA, see [revocation.md](revocation.md).
 - `Strictness { host: false }` accepts a certificate with another host name; the specification leaves
   that to the client.
 - The private key stays in memory as long as the layer exists. `Identity.wipe` only helps before that.
@@ -97,12 +96,11 @@ PKCS#8, without a passphrase.
   two, ignoring the sender's certificate or the thumbprint in an OPN header, change nothing, because the signature covers both.
 - **Real servers:** [interop.md](interop.md).
 
-Not checked: timing on real hardware, memory for leftovers of keys, servers with a certificate from a CA (only with
-certificates made for the tests), and any device.
+Not checked: timing on real hardware, memory for leftovers of keys, and any device.
 
 ## Left out
 
-- Revocation lists, and logging in with a user certificate or an issued token.
+- Logging in with a user certificate or an issued token.
 - Choosing the best endpoint: the caller names policy and mode. `get_endpoints` shows what there is.
 - Linux x64 only: the package pins the AWS-LC archive for that target.
 

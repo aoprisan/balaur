@@ -1,0 +1,112 @@
+/// Reads the lists of certificates that a CA has revoked (RFC 5280, 5; OPC UA Part 6, 6.2.5).
+namespace balaur_certs
+
+/// Longest list in bytes. That's room for about 28 000 certificates.
+pub const MAX_LIST: u64 = 1_048_576
+
+/// Only the changes to another list, and only some of the certificates.
+priv const EXT_DELTA: u8 = 27
+priv const EXT_PART: u8 = 28
+
+/// What a list says about itself. Whether the CA has signed it is found out in `check`.
+@derive(Eq)
+pub struct RevocationList {
+    priv signed: Vec<u8>
+    priv algorithm: Signed
+    priv signature: Vec<u8>
+    priv issuer: Vec<u8>
+    /// When it was made, and when the next one is due, in seconds since 1970.
+    pub from: i64
+    pub until: i64
+    priv serials: Vec<Vec<u8>>
+}
+
+/// Refuses what would be wrong to take for a complete list: changes to another list, lists for only some
+/// certificates, and anything critical that this reader doesn't understand.
+pub fn RevocationList.parse(der: [u8]) -> RevocationList fails { Malformed } {
+    if der.len() > MAX_LIST { fail Malformed {} }
+    parse_list(der) catch { _ => fail Malformed {} }
+}
+
+/// How many certificates are on it.
+pub fn RevocationList.count(l: RevocationList) -> u64 { l.serials.len() }
+
+priv fn parse_list(der: [u8]) -> RevocationList fails { tls.BadDer } {
+    let bad = tls.BadDer { at: 0 }
+    let top = tls.DerReader.new(der)
+    let whole = top.expect(der, SEQUENCE)?
+    top.finish()?
+    let r = top.enter(whole)?
+    let tbs = r.expect(der, SEQUENCE)?
+    let outer = r.expect(der, SEQUENCE)?
+    let signature_item = r.expect(der, BIT_STRING)?
+    let signature = tls.der_bits(der, signature_item)?
+    r.finish()?
+    if signature.unused != 0 { fail bad }
+
+    let t = r.enter(tbs)?
+    // Version 2 if it's there. Version 1 has no extensions, but says the same.
+    let extended = t.peek(der) == .Some(INTEGER)
+    if extended {
+        let version = t.next(der)?
+        if tls.der_u64(der, version)? != 1 { fail bad }
+    }
+    let inner = t.expect(der, SEQUENCE)?
+    if at(der, inner.whole) != at(der, outer.whole) { fail bad }
+    let issuer = t.expect(der, SEQUENCE)?
+    let from = t.next(der)?
+    // RFC 5280, 5.1.2.5: the next date always has to be there. Without it nobody would notice that
+    // a list is outdated. `der_time` refuses anything that isn't a time.
+    let until = t.next(der)?
+    let serials: Vec<Vec<u8>> = []
+    if t.peek(der) == .Some(SEQUENCE) {
+        let revoked = t.next(der)?
+        let list = t.enter(revoked)?
+        while !list.done() {
+            let item = list.expect(der, SEQUENCE)?
+            let e = list.enter(item)?
+            let serial = e.expect(der, INTEGER)?
+            serials.push(at(der, tls.der_int(der, serial)?))
+            let date = e.next(der)?
+            tls.der_time(der, date)?
+            if !e.done() {
+                if !extended { fail bad }
+                let extensions = e.expect(der, SEQUENCE)?
+                e.finish()?
+                refuse_critical(der, e.enter(extensions)?)?
+            }
+        }
+    }
+    if !t.done() {
+        if !extended { fail bad }
+        let wrapped = t.expect(der, tls.der_context(0, true))?
+        t.finish()?
+        let e = t.enter(wrapped)?
+        let list = e.expect(der, SEQUENCE)?
+        e.finish()?
+        refuse_critical(der, e.enter(list)?)?
+    }
+    RevocationList {
+        signed: at(der, tbs.whole), algorithm: algorithm_of(der, r, inner)?, signature: at(der, signature.bytes),
+        issuer: at(der, issuer.whole), from: tls.der_time(der, from)?, until: tls.der_time(der, until)?, serials,
+    }
+}
+
+/// Every extension that changes what a list means is critical (RFC 5280, 5.2 and 5.3).
+priv fn refuse_critical(der: [u8], move list: tls.DerReader) fails { tls.BadDer } {
+    while !list.done() {
+        let item = list.expect(der, SEQUENCE)?
+        let bad = tls.BadDer { at: item.whole.off.to_u64() }
+        let x = list.enter(item)?
+        let name = x.expect(der, OID)?
+        let oid = at(der, tls.der_oid(der, name)?)
+        if x.peek(der) == .Some(BOOLEAN) {
+            let flag = x.next(der)?
+            if tls.der_bool(der, flag)? { fail bad }
+        }
+        x.expect(der, OCTET_STRING)?
+        x.finish()?
+        // Should somebody forget to call them critical.
+        if oid.len() == 3 && oid[0..2].to_vec() == OID_EXTENSION.to_vec() && (oid[2] == EXT_DELTA || oid[2] == EXT_PART) { fail bad }
+    }
+}

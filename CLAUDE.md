@@ -3,7 +3,7 @@
 OPC UA client library in Blood (blood-lang.org). `solomonar` is a separate SOAP library; don't mix
 them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
-override the original brief: `docs/phase0.md` to `docs/phase6.md`.
+override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocation.md`.
 
 ## Ground rules
 
@@ -63,7 +63,8 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
   before looking at the padding.
 - In `balaur_experimental_crypto` nothing may branch on a secret or use one as an index. Blood's overflow check on
   `+`, `-` and `*` is a branch too. Run `just check-timing` after a change, and compare with AWS-LC in `interop/client`.
-- Unknown certificates are rejected by default.
+- Unknown certificates are rejected by default. A certificate on its CA's newest revocation list is always refused, and a
+  list that can't be used is an error, never ignored (`docs/revocation.md`).
 - A package's `caps` have to list everything it `needs`, and dependents pass that on. The workspace doesn't notice when one is missing; `just outside` does.
 - Closures that capture can't be stored: notifications are pull-based, not callbacks.
 

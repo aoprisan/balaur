@@ -95,3 +95,14 @@ Sequence numbers that wrap, abort chunks, Error messages, use of the old token a
 renewals that fail, and responses that come out of order. These have unit tests with a simulated
 server only. The same goes for late and wrong answers in a session, and for lost and late notifications. No server disagreed, so nothing
 was captured with Wireshark.
+
+## Revocation lists
+
+asyncua and open62541 run once more with a certificate that `openssl` issued from a CA. The client trusts only
+the CA. Milo makes its own certificate, so it doesn't take part.
+
+1. Without a list the server is refused.
+2. With a list that doesn't name the server, the client logs in and looks up a node.
+3. With a list that names it, it is refused, also without `Strictness.revocation`.
+
+Last run: 2027-01-01, passed.

@@ -12,13 +12,19 @@ priv fn c_ask(chain: Vec<u8>) -> balaur.CertificateQuestion {
 }
 
 priv fn c_check(sent: [str], trusted: [str], issuers: [str], strict: Strictness = Strictness {}) -> Option<balaur.TrustError> {
+    c_check_lists(sent, trusted, issuers, [], strict)
+}
+
+priv fn c_check_lists(sent: [str], trusted: [str], issuers: [str], lists: [str], strict: Strictness) -> Option<balaur.TrustError> {
     let chain: Vec<u8> = []
     for s in sent { chain.append_move(c_der(s)) }
     let good: Vec<Certificate> = []
     for t in trusted { good.push(c_cert(t) ?? { continue }) }
     let helpers: Vec<Certificate> = []
     for i in issuers { helpers.push(c_cert(i) ?? { continue }) }
-    match (try check(c_ask(chain), good, helpers, strict)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+    let revoked: Vec<RevocationList> = []
+    for l in lists { revoked.push(RevocationList.parse(c_der(l)) ?? { continue }) }
+    match (try check(c_ask(chain), good, helpers, revoked, strict)) { .Ok(_) => .None, .Err(e) => .Some(e) }
 }
 
 test "a certificate's contents are read" {
@@ -61,13 +67,13 @@ test "host and application URI have to match" {
         ("192.0.2.8", false), ("other.example", false), ("example", false), ("192.0.2.7.", false), ("0xc0000207", false), ("", false)] {
         let q = c_ask(c_der(C_SELF))
         q.host = host.clone()
-        assert (try check(q, own, [])) == (if good { .Ok(()) } else { .Err(.WrongHost) })
-        assert (try check(q, own, [], Strictness { host: false })) == .Ok(())
+        assert (try check(q, own, [], [])) == (if good { .Ok(()) } else { .Err(.WrongHost) })
+        assert (try check(q, own, [], [], Strictness { host: false })) == .Ok(())
     }
     for uri in [Option<str>.None, .Some(""), .Some("urn:sample:SERVER"), .Some("urn:sample:server ")] {
         let q = c_ask(c_der(C_SELF))
         q.application_uri = uri.clone()
-        assert (try check(q, own, [], Strictness { host: false, revocation: false })) == .Err(.WrongApplicationUri)
+        assert (try check(q, own, [], [], Strictness { host: false, revocation: false })) == .Err(.WrongApplicationUri)
     }
 }
 
@@ -96,6 +102,87 @@ test "chains are followed up to the root" {
     assert c_check([C_SELF, C_ROOT], [C_ROOT], [], loose) == .Some(.Untrusted)
 }
 
+test "a certificate from a CA needs lists that are up to date" {
+    let strict = Strictness {}
+    let loose = Strictness { revocation: false }
+    let ok = Option<balaur.TrustError>.None
+    let unknown = Option<balaur.TrustError>.Some(.RevocationUnknown)
+    let revoked = Option<balaur.TrustError>.Some(.Revoked)
+    let cases: Vec<(Vec<str>, Option<balaur.TrustError>, Option<balaur.TrustError>)> = [
+        ([L_ROOT, L_MIDDLE], ok, ok),
+        ([L_MIDDLE, L_ROOT], ok, ok),
+        ([L_MIDDLE_EXTRA, L_ROOT], ok, ok),
+        // One is missing.
+        ([], unknown, ok), ([L_ROOT], unknown, ok), ([L_MIDDLE], unknown, ok),
+        ([L_ROOT, L_MIDDLE_NAMES_LEAF], revoked, revoked),
+        ([L_ROOT, L_MIDDLE_V1], revoked, revoked),
+        ([L_ROOT_NAMES_MIDDLE, L_MIDDLE], revoked, revoked),
+        // Found, although the other list is missing.
+        ([L_MIDDLE_NAMES_LEAF], unknown, revoked), ([L_ROOT_NAMES_MIDDLE], unknown, revoked),
+        // The newest one counts, wherever it is. With the same date, all do.
+        ([L_ROOT, L_MIDDLE_NAMES_LEAF, L_MIDDLE_NEWER], ok, ok),
+        ([L_MIDDLE_NEWER, L_MIDDLE_NAMES_LEAF, L_ROOT], ok, ok),
+        ([L_ROOT, L_MIDDLE, L_MIDDLE_OUTDATED], ok, ok),
+        ([L_ROOT, L_MIDDLE, L_MIDDLE_NAMES_LEAF], revoked, revoked),
+        ([L_ROOT, L_MIDDLE_NAMES_LEAF, L_MIDDLE], revoked, revoked),
+        // Outdated or from the future, but signed by the CA.
+        ([L_ROOT, L_MIDDLE_OUTDATED], unknown, revoked), ([L_ROOT, L_MIDDLE, L_MIDDLE_FUTURE], unknown, revoked),
+        // Anybody could have written this one.
+        ([L_ROOT, L_MIDDLE_FORGED], unknown, ok), ([L_ROOT, L_MIDDLE, L_MIDDLE_FORGED], ok, ok),
+        // Another CA with the same key, and its own serial numbers.
+        ([L_ROOT, L_MIDDLE, L_SAME_KEY], ok, ok),
+    ]
+    for (lists, expected, expected_loose) in cases {
+        for trusted in [[C_ROOT], [C_MIDDLE], [C_LEAF]] {
+            assert c_check_lists([C_LEAF], trusted, [C_MIDDLE, C_ROOT], lists, strict) == expected
+            assert c_check_lists([C_LEAF, C_MIDDLE, C_ROOT], trusted, [], lists, loose) == expected_loose
+        }
+    }
+    // This CA isn't allowed to sign lists.
+    assert c_check_lists([C_LEAF, C_MIDDLE_NO_LISTS], [C_ROOT], [], [L_ROOT, L_MIDDLE], strict) == unknown
+    // Nobody has to vouch for a certificate without a CA.
+    assert c_check_lists([C_SELF], [C_SELF], [], [], strict) is .None
+    // The checks before this one still come first.
+    assert c_check_lists([C_LEAF, C_MIDDLE, C_ROOT], [], [], [L_ROOT, L_MIDDLE_NAMES_LEAF], strict) == .Some(.Untrusted)
+}
+
+test "a revocation list's contents are read" {
+    let l = RevocationList.parse(c_der(L_MIDDLE_NAMES_LEAF))?
+    assert l.count() == 3 && l.serials[1] == c_cert(C_LEAF)?.serial && l.issuer == c_cert(C_LEAF)?.issuer
+    assert l.from == 1_861_920_000 && l.until == 1_924_992_000
+    assert RevocationList.parse(c_der(L_ROOT))?.count() == 0 && RevocationList.parse(c_der(L_MIDDLE_V1))?.count() == 1
+    for bad in [L_BAD_CRITICAL, L_BAD_DELTA, L_BAD_DELTA_QUIET, L_BAD_PART, L_BAD_ENTRY, L_BAD_NO_NEXT, C_ROOT] {
+        assert (try RevocationList.parse(c_der(bad))) is .Err(_)
+    }
+    assert (try RevocationList.parse(Vec.filled(MAX_LIST + 1, 0x30u8))) is .Err(_)
+}
+
+test "a damaged revocation list never helps, and nothing traps" {
+    let good = c_der(L_MIDDLE_NAMES_LEAF)
+    let chain = [c_cert(C_LEAF)?, c_cert(C_MIDDLE)?, c_cert(C_ROOT)?]
+    let root = RevocationList.parse(c_der(L_ROOT))?
+    let q = c_ask(c_der(C_LEAF))
+    for i in 0..good.len() {
+        assert (try RevocationList.parse(good[0..i])) is .Err(_)
+        for bit in [0u8, 6] {
+            let bad = good.clone()
+            bad[i] ^= 1u8 << bit
+            let l = RevocationList.parse(bad) ?? { continue }
+            assert (try check(q, chain, [], [root.clone(), l])) == .Err(.RevocationUnknown)
+        }
+    }
+    let more = good.clone()
+    more.push(0)
+    assert (try RevocationList.parse(more)) is .Err(_)
+    verify.property(seed: 9, trials: 2000) { mut t =>
+        let bad = good.clone()
+        for _ in 0..t.uint_span(1, 6) { bad[t.uint_span(0, bad.len() - 1)] = t.draw<u8>() }
+        bad.truncate(t.uint_span(0, bad.len()))
+        let _ = try RevocationList.parse(bad)
+        true
+    }
+}
+
 test "damaged certificates are refused and nothing traps" {
     let good = c_der(C_SELF)
     let own = [c_cert(C_SELF)?]
@@ -103,7 +190,7 @@ test "damaged certificates are refused and nothing traps" {
         for bit in [0u8, 3, 7] {
             let bad = good.clone()
             bad[i] ^= 1u8 << bit
-            assert (try check(c_ask(bad), own, [])) is .Err(_)
+            assert (try check(c_ask(bad), own, [], [])) is .Err(_)
         }
         assert (try Certificate.parse(good[0..i])) is .Err(_)
     }
@@ -169,6 +256,55 @@ test "the folder remembers whom it refused, until somebody moves the file" {
             assert std.sys.Fs.list("$dir/rejected")?.len() == MAX_REJECTED + 2
         }
         provide { Folder("$dir/missing", Strictness {}) } { assert (try balaur.Trust.check(q)) == .Err(.Unavailable) }
+    }
+}
+
+test "the folder finds revocation lists, and ignores none that it can't use" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.join("pki")?
+        std.sys.Fs.create_dir(dir)?
+        let q = c_ask(c_der(C_LEAF))
+        for strict in [Strictness {}, Strictness { revocation: false }] {
+            provide { Folder("$dir", strict) } {
+                let _ = try balaur.Trust.check(q)
+                std.sys.Fs.write("$dir/trusted/root.der", c_der(C_ROOT))?
+                std.sys.Fs.write("$dir/issuers/middle.der", c_der(C_MIDDLE))?
+                let none: Result<(), balaur.TrustError> = if strict.revocation { .Err(.RevocationUnknown) } else { .Ok(()) }
+                assert (try balaur.Trust.check(q)) == none
+
+                std.sys.Fs.write("$dir/crl/root.crl", c_der(L_ROOT))?
+                std.sys.Fs.write("$dir/crl/readme.txt", std.bytes.of_str("hello"))?
+                let clean = to_pem("X509 CRL", c_der(L_MIDDLE))
+                std.sys.Fs.write("$dir/crl/middle.crl", std.bytes.of_str(clean))?
+                assert (try balaur.Trust.check(q)) == .Ok(())
+                let named = to_pem("X509 CRL", c_der(L_MIDDLE_NAMES_LEAF))
+                std.sys.Fs.write("$dir/crl/middle.crl", std.bytes.of_str(named))?
+                assert (try balaur.Trust.check(q)) == .Err(.Revoked)
+                // It isn't an unknown server, so nobody is asked to trust it.
+                assert std.sys.Fs.list("$dir/rejected")?.len() == 1
+
+                // Two in one file, broken ones, and one that can't be used.
+                for bad in [std.bytes.of_str("$clean$named").clone(), std.bytes.of_str(clean)[0..200].to_vec(),
+                    c_der(L_MIDDLE)[0..200].to_vec(), c_der(L_BAD_DELTA)] {
+                    std.sys.Fs.write("$dir/crl/middle.crl", bad)?
+                    assert (try balaur.Trust.check(q)) == .Err(.Unavailable)
+                }
+                // Nothing of this matters to a server without a CA.
+                std.sys.Fs.write("$dir/trusted/self.der", c_der(C_SELF))?
+                assert (try balaur.Trust.check(c_ask(c_der(C_SELF)))) == .Ok(())
+                std.sys.Fs.remove("$dir/crl/middle.crl")?
+
+                std.sys.Fs.create_dir("$dir/crl/folder")?
+                assert (try balaur.Trust.check(q)) == .Err(.Unavailable)
+                std.sys.Fs.remove_tree("$dir/crl/folder")?
+                for i in 0..MAX_LISTS { std.sys.Fs.write("$dir/crl/$i", [])? }
+                assert (try balaur.Trust.check(q)) == .Err(.Unavailable)
+                for i in 0..MAX_LISTS { std.sys.Fs.remove("$dir/crl/$i")? }
+                for name in ["crl/root.crl", "trusted/root.der", "trusted/self.der", "issuers/middle.der"] { std.sys.Fs.remove("$dir/$name")? }
+            }
+        }
     }
 }
 

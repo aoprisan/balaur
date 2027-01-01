@@ -10,14 +10,17 @@ pub struct Strictness {
     /// The certificate has to name the host in the URL. The specification lets a client ignore this one,
     /// and many devices behind address translation need that. The application URI is always checked.
     pub host: bool = true
-    /// Refuse certificates issued by a CA, because this library can't read revocation lists. Without
-    /// this, a certificate that its CA has revoked is still accepted.
+    /// Refuse a certificate issued by a CA unless there's a list, not outdated, of those that the CA has
+    /// revoked. Without this a missing or outdated list is no problem. A certificate on the newest list is
+    /// always refused.
     pub revocation: bool = true
 }
 
-/// `trusted` are the applications and CAs to trust; `issuers` only help to complete a chain.
+/// `trusted` are the applications and CAs to trust; `issuers` only help to complete a chain. `lists` can be
+/// of any CAs: those not signed by an issuer in the chain are ignored.
 pub fn check(
-    q: balaur.CertificateQuestion, trusted: [Certificate], issuers: [Certificate], strict: Strictness = Strictness {}
+    q: balaur.CertificateQuestion, trusted: [Certificate], issuers: [Certificate], lists: [RevocationList],
+    strict: Strictness = Strictness {}
 ) fails { balaur.TrustError } {
     let sent = parse_chain(q.certificate) catch { Malformed {} => fail .Malformed }
     let chain = build_chain(q.policy, sent, trusted, issuers)?
@@ -32,7 +35,32 @@ pub fn check(
     if own.uris.len() != 1 || q.application_uri != .Some(own.uris[0].clone()) { fail .WrongApplicationUri }
     if !usable(own) { fail .WrongUsage }
     for i in 1..chain.len() { if !may_issue(chain[i], i - 1) { fail .WrongUsage } }
-    if strict.revocation && chain.len() > 1 { fail .RevocationUnknown }
+
+    // For all of them before looking into any. Nobody can revoke the root.
+    let newest: Vec<Vec<u64>> = []
+    for i in 1..chain.len() {
+        let found = newest_lists(chain[i], lists)
+        if strict.revocation && !found.any({ n => lists[n].from <= now && now <= lists[n].until }) { fail .RevocationUnknown }
+        newest.push(move found)
+    }
+    for i in 0..newest.len() {
+        if newest[i].any({ n => lists[n].serials.contains(chain[i].serial) }) { fail .Revoked }
+    }
+}
+
+/// Which of `lists` is the newest from `issuer`, also if it's outdated. More than one if they have the same date.
+priv fn newest_lists(issuer: Certificate, lists: [RevocationList]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // RFC 5280, 6.3.3 (f).
+    if issuer.usage is .Some(bits) && bits & CRL_SIGN == 0 { return out }
+    for n in 0..lists.len() {
+        if lists[n].issuer != issuer.subject { continue }
+        if out.len() > 0 && lists[n].from < lists[out[0]].from { continue }
+        if !verifies(issuer, lists[n].algorithm, lists[n].signed, lists[n].signature) { continue }
+        if out.len() > 0 && lists[n].from > lists[out[0]].from { out.clear() }
+        out.push(n)
+    }
+    out
 }
 
 /// The application's certificate and its issuers up to the root, with each signature checked.
@@ -64,15 +92,17 @@ priv fn build_chain(
     chain
 }
 
-priv fn is_signed_by(c: Certificate, issuer: Certificate) -> bool {
+priv fn is_signed_by(c: Certificate, issuer: Certificate) -> bool { verifies(issuer, c.algorithm, c.signed, c.signature) }
+
+priv fn verifies(issuer: Certificate, algorithm: Signed, signed: [u8], signature: [u8]) -> bool {
     let n = issuer.modulus
     let e = issuer.exponent
     // This also bounds how long a hostile key can keep the client busy.
-    if !tls.rsa_key_ok(n, e) || n.len() > 512 || c.signature.len() != n.len() { return false }
-    let done = match c.algorithm {
-        .Sha256 => try tls.rsa_pkcs1_verify(n, e, .Sha256, std.crypto.sha256(c.signed), c.signature)
-        .Sha384 => try tls.rsa_pkcs1_verify(n, e, .Sha384, std.crypto.sha384(c.signed), c.signature)
-        .Sha512 => try tls.rsa_pkcs1_verify(n, e, .Sha512, std.crypto.sha512(c.signed), c.signature)
+    if !tls.rsa_key_ok(n, e) || n.len() > 512 || signature.len() != n.len() { return false }
+    let done = match algorithm {
+        .Sha256 => try tls.rsa_pkcs1_verify(n, e, .Sha256, std.crypto.sha256(signed), signature)
+        .Sha384 => try tls.rsa_pkcs1_verify(n, e, .Sha384, std.crypto.sha384(signed), signature)
+        .Sha512 => try tls.rsa_pkcs1_verify(n, e, .Sha512, std.crypto.sha512(signed), signature)
         .Otherwise => return false
     }
     done is .Ok(_)

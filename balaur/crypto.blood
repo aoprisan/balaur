@@ -115,6 +115,8 @@ pub enum TrustError {
     WrongUsage
     /// Issued by a CA, and nobody can say whether it was revoked.
     RevocationUnknown
+    /// The CA took this certificate back, or the one of an issuer.
+    Revoked
     /// The trust list can't be read.
     Unavailable
 }

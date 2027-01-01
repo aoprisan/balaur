@@ -22,6 +22,7 @@ priv const DIGITAL_SIGNATURE: u16 = 1
 priv const KEY_ENCIPHERMENT: u16 = 4
 priv const DATA_ENCIPHERMENT: u16 = 8
 priv const KEY_CERT_SIGN: u16 = 32
+priv const CRL_SIGN: u16 = 64
 
 priv const OID_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
 /// Followed by 11 for SHA-256, 12 for SHA-384 and 13 for SHA-512.
@@ -49,7 +50,8 @@ pub struct Certificate {
     priv signed: Vec<u8>
     priv algorithm: Signed
     priv signature: Vec<u8>
-    /// Encoded names, which are only ever compared.
+    /// As encoded, like the names below: they are only ever compared.
+    priv serial: Vec<u8>
     priv issuer: Vec<u8>
     priv subject: Vec<u8>
     /// In seconds since 1970, both ends included.
@@ -139,7 +141,7 @@ priv fn parse(der: [u8]) -> Certificate fails { tls.BadDer } {
     if tls.der_u64(der, number)? != 2 { fail bad }
     v.finish()?
     let serial = t.expect(der, INTEGER)?
-    tls.der_int(der, serial)?
+    let serial_bytes = at(der, tls.der_int(der, serial)?)
     let inner = t.expect(der, SEQUENCE)?
     // The signature covers one of them and is checked with the other (RFC 5280, 4.1.1.2).
     if at(der, inner.whole) != at(der, outer.whole) { fail bad }
@@ -156,7 +158,7 @@ priv fn parse(der: [u8]) -> Certificate fails { tls.BadDer } {
 
     let c = Certificate {
         der: der.to_vec(), signed: at(der, tbs.whole), algorithm: algorithm_of(der, t, inner)?,
-        signature: at(der, signature.bytes), issuer: at(der, issuer.whole), subject: at(der, subject.whole),
+        signature: at(der, signature.bytes), serial: serial_bytes, issuer: at(der, issuer.whole), subject: at(der, subject.whole),
         not_before: tls.der_time(der, from)?, not_after: tls.der_time(der, to)?, modulus, exponent,
         uris: [], dns_names: [], addresses: [], usage: .None, purposes: .None, is_ca: false, path_len: .None,
         constrains_names: false, unknown_critical: false,
