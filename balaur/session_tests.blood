@@ -181,7 +181,7 @@ test "a session timeout that can't be kept is refused" {
 test "a server without limits, or one that takes a single node, still works" {
     // One refuses the read of the limits altogether, the other takes one item at a time.
     for (config, expected, requests) in [
-        (ToyConfig { mischief: .Some((2, .Fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code))) }, OperationLimits {}, OPENING),
+        (ToyConfig { mischief: .Some((2, .Fault(balaur.status.BAD_SERVICE_UNSUPPORTED.code))) }, OperationLimits {}, OPENING + 1),
         (ToyConfig { limits: OperationLimits { read: 1, browse: 9 } }, OperationLimits { read: 1, browse: 9 }, OPENING + 8),
     ] {
         provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(config.clone()) } {

@@ -39,11 +39,14 @@ pub struct Reconnected {
     pub same_session: bool = true
     pub attempts: u32 = 0
     /// True if namespace indices mean something else now, as they can after a restart. Everything that is watched
-    /// has been moved to its new index. Node ids that the caller keeps need `Namespaces.moved`, and a `TypeBook` has to
+    /// goes by the URI of its namespace, so it's in the right one. Node ids that the caller keeps need `Namespaces.moved`, and a `TypeBook` has to
     /// be made anew.
     pub namespaces_changed: bool = false
     pub subscriptions: Vec<SubscriptionFate> = []
     pub dropped: Vec<DroppedItem> = []
+    /// Items that were created anew in namespaces whose URIs the server never gave. They have their old indices,
+    /// which may mean other nodes now.
+    pub unplaced: Vec<u32> = []
 }
 
 /// Most messages to fetch for one subscription before listening again.
@@ -123,7 +126,7 @@ priv fn attempt(mut s: Session, identity: Identity, mut out: Reconnected)
         .Err(.Fault(_)) => {
             let before = s.namespaces.clone()
             establish(mut s, identity)?
-            if move_items(mut s, before) { out.namespaces_changed = true }
+            if is_renumbered(before, s.namespaces) { out.namespaces_changed = true }
             out.same_session = false
             for i in 0..s.feed.all.len() { s.feed.all[i].attached = false }
         }
@@ -218,15 +221,23 @@ priv fn restore_items(mut s: Session, key: Subscription, mut out: Reconnected) n
     let i = s.feed.all.find_index({ x => x.key == key }) ?? { return }
     let items: Vec<MonitorItem> = []
     let handles: Vec<u32> = []
+    let waiting: Vec<ItemState> = []
+    let indices = indices_of(s.namespaces)
     let kept: Vec<ItemState> = []
     for x in s.feed.all[i].items.clone() {
-        if x.id is .Some(_) { kept.push(x.clone()) } else {
-            items.push(x.item.clone())
-            handles.push(x.handle)
+        if x.id is .Some(_) { kept.push(x.clone()); continue }
+        let index = index_now(s, indices, x) ?? {
+            out.dropped.push(DroppedItem { subscription: key, handle: x.handle, status: balaur.status.BAD_NODE_ID_UNKNOWN })
+            continue
         }
+        let item = x.item.clone()
+        item.target.node_id.namespace_index = index
+        items.push(item)
+        handles.push(x.handle)
+        waiting.push(x.clone())
     }
-    if items.len() == 0 { return }
     s.feed.all[i].items = kept
+    if items.len() == 0 { return }
     let done: Vec<Monitored> = []
     let error: Option<ClientError> = .None
     match move (try monitor_as(mut s, key, items, handles)) {
@@ -236,14 +247,16 @@ priv fn restore_items(mut s: Session, key: Subscription, mut out: Reconnected) n
             error = .Some(e.error.clone())
         }
     }
-    for d in done {
+    for n in 0..done.len() {
+        let d = done[n].clone()
+        if !d.status.is_bad() && waiting[n].home is .None && items[n].target.node_id.namespace_index != 0 { out.unplaced.push(d.handle) }
         if d.status.is_bad() { out.dropped.push(DroppedItem { subscription: key, handle: d.handle, status: d.status }) }
     }
     if error is .Some(e) {
         // The rest is for the next attempt.
         if s.feed.all.find_index({ x => x.key == key }) is .Some(i) {
             for n in done.len()..items.len() {
-                s.feed.all[i].items.push(ItemState { handle: handles[n], id: .None, item: items[n].clone() })
+                s.feed.all[i].items.push(waiting[n].clone())
             }
         }
         fail e.clone()

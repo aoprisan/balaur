@@ -298,7 +298,7 @@ priv fn begin(mut s: Session, identity: Identity) needs { Link, UaCrypto, Trust,
     activate(mut s, identity)?
     let (limits, namespaces) = read_limits(mut s)?
     // Going on without them could mean watching other nodes than before.
-    if s.namespaces.uris.len() > 0 && namespaces.uris.len() == 0 { fail .BadResponse }
+    if namespaces.uris.len() == 0 && s.feed.all.any({ x => x.items.any({ i => i.home is .Some(_) }) }) { fail .BadResponse }
     s.limits = limits
     s.namespaces = namespaces
 }
@@ -560,7 +560,11 @@ priv fn read_limits(mut s: Session) -> (OperationLimits, Namespaces) needs { Lin
         }
         .Err(e) => fail e.clone()
     }
-    if found.len() != nodes.len() { return (OperationLimits {}, Namespaces {}) }
+    if found.len() != nodes.len() {
+        // The server refused all of them together. Perhaps only the limits were too much.
+        let alone = read_if_possible(mut s, [nodes[nodes.len() - 1].clone()])?
+        return (OperationLimits {}, namespaces_in(alone[0]))
+    }
     let n: Vec<u32> = []
     for v in found { n.push(limit_in(v)) }
     let limits = OperationLimits {

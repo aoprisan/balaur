@@ -69,36 +69,57 @@ pub fn Namespaces.moved(n: Namespaces, old: Namespaces, id: NodeId) -> Option<No
     .Some(NodeId { namespace_index: index, id: id.id.clone() })
 }
 
+/// Longest URI that counts. Each item that is watched keeps one.
+priv const MAX_URI: u64 = 4096
+
 /// What the variable NamespaceArray says. Anything but a list of texts is none.
 priv fn namespaces_in(v: DataValue) -> Namespaces {
     let out = Namespaces {}
     if v.status.is_bad() { return out }
     let .Array(a) = v.value else { return out }
     let .Text(all) = a.values else { return out }
-    for t in all ?? [] { out.uris.push(t.clone() ?? "") }
+    for t in all ?? [] {
+        // No index leads further.
+        if out.uris.len() > 65_535 { break }
+        let uri = t.clone() ?? ""
+        out.uris.push(if uri.len() > MAX_URI { "" } else { uri })
+    }
     out
 }
 
 /// The server's namespaces, from when the session began. A server may add some while it runs: see `read_namespaces`.
 pub fn Session.namespaces(s: Session) -> Namespaces { s.namespaces.clone() }
 
-/// Asks for the namespaces again. Do it before watching nodes in a namespace that is newer than the session:
-/// otherwise `reconnect` can't tell what their index meant, and drops them if the namespaces changed.
+/// Asks for the namespaces again. `Session.monitor` does so by itself
+/// for a node in a namespace that it doesn't know.
 pub fn Session.read_namespaces(mut s: Session) -> Namespaces needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
     let found = namespaces_in(s.read_value(NodeId.numeric(0, balaur.ids.SERVER_NAMESPACE_ARRAY))?)
     if found.uris.len() > 0 { s.namespaces = found.clone() }
     found
 }
 
-/// Gives everything that is watched its new index. What is in no namespace any more gets a null id, which every
-/// server refuses, so it ends up in `Reconnected.dropped` if the subscription has to be created anew.
-priv fn move_items(mut s: Session, old: Namespaces) -> bool {
-    if old.uris.len() == 0 || old == s.namespaces { return false }
-    for i in 0..s.feed.all.len() {
-        for k in 0..s.feed.all[i].items.len() {
-            s.feed.all[i].items[k].item.target.node_id = s.namespaces.moved(old, s.feed.all[i].items[k].item.target.node_id) ?? NodeId {}
-        }
-    }
-    for i in 0..old.uris.len() { if i >= s.namespaces.uris.len() || old.uris[i] != s.namespaces.uris[i] { return true } }
+/// The URI of a node's namespace, which a new session goes by. None in namespace 0, which never moves, and if it isn't known.
+priv fn home_of(n: Namespaces, id: NodeId) -> Option<str> { if id.namespace_index == 0 { .None } else { n.uri_of(id.namespace_index) } }
+
+/// True if an index of the old list means something else now.
+priv fn is_renumbered(old: Namespaces, new: Namespaces) -> bool {
+    if old.uris.len() == 0 || new.uris.len() == 0 { return false }
+    for i in 0..old.uris.len() { if i >= new.uris.len() || old.uris[i] != new.uris[i] { return true } }
     false
+}
+
+/// The index of each URI, the first if there are several. Looking through a long list for each item would take long.
+priv fn indices_of(n: Namespaces) -> Map<str, u16> {
+    let out: Map<str, u16> = Map.new()
+    for i in 0..n.uris.len() { if i <= 65_535 && !n.uris[i].is_empty() && !out.contains(n.uris[i]) { out.insert(n.uris[i].clone(), i.to_u16()) } }
+    out
+}
+
+/// Today's index of an item that has to be created anew; none if its namespace is gone.
+priv fn index_now(s: Session, indices: Map<str, u16>, x: ItemState) -> Option<u16> {
+    let index = x.item.target.node_id.namespace_index
+    let .Some(home) = x.home else { return .Some(index) }
+    if s.namespaces.uri_of(index) == .Some(home.clone()) { return .Some(index) }
+    let .Some(now) = indices.get_view(home) else { return .None }
+    .Some(now)
 }
