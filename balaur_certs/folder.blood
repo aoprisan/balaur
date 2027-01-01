@@ -4,10 +4,18 @@ namespace balaur_certs
 /// The most files read from one folder, and the most kept in `rejected`.
 priv const MAX_FILES: u64 = 1000
 priv const MAX_REJECTED: u64 = 100
+/// The most revocation lists, and the most bytes of them, as they are all in memory at once.
+priv const MAX_LISTS: u64 = 100
+priv const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024
 
 /// Trusts what is in `<dir>/trusted`: certificates of servers, or of CAs. `<dir>/issuers` has CAs that
 /// complete a chain but aren't trusted themselves. Files are DER or PEM, with one certificate each;
 /// others are ignored.
+///
+/// `<dir>/crl` has the revocation lists of all these CAs, one in each file, as DER or PEM. They are only
+/// read if the server's certificate comes from a CA. A list there that can't be used makes the answer
+/// `Unavailable`, because it could name the certificate. Nothing is downloaded: whoever runs the CA has to
+/// replace the file before the list is outdated, best by renaming a new file to the old name.
 ///
 /// An unknown certificate is refused and saved as `<dir>/rejected/<SHA-1>.der`. To trust that server,
 /// compare the file with the certificate on the server itself, then move it to `trusted`. The folder is
@@ -16,10 +24,11 @@ priv const MAX_REJECTED: u64 = 100
 /// `dir` has to exist; the folders in it are created. Anybody who can write there decides whom to trust.
 pub layer Folder(move dir: str, strict: Strictness): balaur.Trust needs { std.sys.Fs } {
     fn check(question: balaur.CertificateQuestion) fails { balaur.TrustError } {
-        for name in ["trusted", "issuers", "rejected"] { make_folder("$dir/$name")? }
+        for name in ["trusted", "issuers", "crl", "rejected"] { make_folder("$dir/$name")? }
         let trusted = read_folder("$dir/trusted")?
         let issuers = read_folder("$dir/issuers")?
-        check(question, trusted, issuers, strict) catch {
+        let lists: Vec<RevocationList> = if from_ca(question.certificate) { read_lists("$dir/crl")? } else { [] }
+        check(question, trusted, issuers, lists, strict) catch {
             e => {
                 if e == .Untrusted || e == .ChainIncomplete { reject("$dir/rejected", question.certificate)? }
                 fail e
@@ -43,6 +52,37 @@ priv fn read_folder(path: str) -> Vec<Certificate> needs { std.sys.Fs } fails { 
         let raw = bytes.into_vec()
         let der = if raw.len() > 0 && raw[0] == SEQUENCE { raw } else { from_pem("CERTIFICATE", raw) ?? { continue } }
         out.push(Certificate.parse(der) ?? { continue })
+    }
+    out
+}
+
+/// Whether somebody else signed the server's certificate.
+priv fn from_ca(chain: [u8]) -> bool {
+    let sent = try parse_chain(chain)
+    sent is .Ok(c) && c[0].issuer != c[0].subject
+}
+
+/// Files that don't even look like a list are ignored, but nothing that could be one.
+priv fn read_lists(path: str) -> Vec<RevocationList> needs { std.sys.Fs } fails { balaur.TrustError } {
+    let entries = std.sys.Fs.list_lossless(path) catch { _ => fail .Unavailable }
+    // Names that aren't UTF-8 can't be opened here.
+    if entries.invalid.len() > 0 || entries.entries.len() > MAX_LISTS { fail .Unavailable }
+    let out: Vec<RevocationList> = []
+    let total: u64 = 0
+    for e in entries.entries {
+        // PEM is a third longer.
+        let bytes = std.sys.Fs.read_regular_bounded("$path/${e.name}", 2 * MAX_LIST) ?? { fail .Unavailable }
+        let raw = bytes.into_vec()
+        total += raw.len()
+        if total > MAX_LIST_BYTES { fail .Unavailable }
+        let binary = raw.len() > 0 && raw[0] == SEQUENCE
+        let header = std.bytes.of_str("-----BEGIN X509 CRL-----")
+        let last = std.bytes.rfind(raw, header)
+        if !binary && last is .None { continue }
+        // Of several only the first one would be read.
+        if !binary && last != .Some(std.bytes.find(raw, 0, raw.len(), header)) { fail .Unavailable }
+        let der = if binary { raw } else { from_pem("X509 CRL", raw) ?? { fail .Unavailable } }
+        out.push(RevocationList.parse(der) ?? { fail .Unavailable })
     }
     out
 }

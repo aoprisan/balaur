@@ -87,3 +87,8 @@ Findings: `docs/phase5.md`. Milo accepted the transfer; asyncua and open62541 di
 - [x] Blinding and constant-time arithmetic; differential tests against the AWS-LC layer
 
 AWS-LC stays the one to use. Results and limits: `docs/phase6.md`. Nothing was proposed upstream.
+
+## After the phases
+
+- [x] 0.1.1: usable as a dependency; `just outside`
+- [x] 0.2.0: revocation lists (`docs/revocation.md`)

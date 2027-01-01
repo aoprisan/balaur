@@ -106,7 +106,7 @@ pub fn main() -> u8 {
                 run_secured(args)?
             } else {
                 std.sys.Stdio.eprintln("usage: interop_client URL channel SECONDS | session PATH | restart PATH")
-                std.sys.Stdio.eprintln("       interop_client URL secure PATH DIR | secure-restart PATH DIR [experimental]")
+                std.sys.Stdio.eprintln("       interop_client URL secure|secure-restart|revocation PATH DIR [experimental]")
                 std.sys.Stdio.eprintln("       interop_client openssl make|check BITS DIR [experimental]")
                 return 2
             }

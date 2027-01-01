@@ -72,10 +72,41 @@ make_own() { # name uri bits
     openssl x509 -in "$dir/server.pem" -outform DER -out "$dir/server.der"
 }
 
+# The same with a certificate from a CA, which the client trusts, and two revocation lists of that CA.
+make_ca_own() { # name uri
+    local dir=$work/$1-ca-own client=$work/$1-ca-client ca=$work/$1-ca
+    rm -rf "$dir" "$client" "$ca"
+    mkdir -p "$dir/trusted" "$client/pki/trusted" "$ca"
+    cp "$work/client-own/own.der" "$dir/trusted/client.der"
+    cp "$work/client-own/own.pem" "$work/client-own/own.key" "$client/"
+    openssl req -x509 -newkey rsa:3072 -noenc -sha256 -days 365 -keyout "$ca/ca.key" -out "$client/pki/trusted/ca.pem" \
+        -subj "/O=Example/CN=$1 CA" -addext "keyUsage=critical,keyCertSign,cRLSign" 2> /dev/null
+    openssl req -newkey rsa:2048 -noenc -sha256 -keyout "$dir/server.key" -out "$ca/server.csr" -subj "/O=Example/CN=$1" 2> /dev/null
+    printf '%s\n' "subjectAltName=URI:$2,DNS:localhost,IP:127.0.0.1" "basicConstraints=critical,CA:FALSE" \
+        "extendedKeyUsage=serverAuth,clientAuth" "authorityKeyIdentifier=keyid" \
+        "keyUsage=critical,digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment" > "$ca/server.ext"
+    openssl x509 -req -in "$ca/server.csr" -CA "$client/pki/trusted/ca.pem" -CAkey "$ca/ca.key" -days 365 -sha256 \
+        -extfile "$ca/server.ext" -out "$dir/server.pem" 2> /dev/null
+    openssl x509 -in "$dir/server.pem" -outform DER -out "$dir/server.der"
+
+    printf '%s\n' "[ca]" "default_ca=it" "[it]" "database=$ca/index" "crlnumber=$ca/number" "default_md=sha256" \
+        "default_crl_days=30" "crl_extensions=ext" "[ext]" "authorityKeyIdentifier=keyid" > "$ca/ca.cnf"
+    touch "$ca/index"
+    echo 01 > "$ca/number"
+    local sign=(openssl ca -config "$ca/ca.cnf" -cert "$client/pki/trusted/ca.pem" -keyfile "$ca/ca.key")
+    "${sign[@]}" -gencrl -out "$client/clean.crl" 2> /dev/null
+    "${sign[@]}" -revoke "$dir/server.pem" -crl_reason keyCompromise 2> /dev/null
+    "${sign[@]}" -gencrl -out "$client/revoked.crl" 2> /dev/null
+}
+
 prepare() { # name
     case $1 in
-        asyncua) make_own asyncua urn:freeopcua:python:server 2048 ;;
-        open62541) make_own open62541 urn:localhost:open62541 4096 ;;
+        asyncua)
+            make_own asyncua urn:freeopcua:python:server 2048
+            make_ca_own asyncua urn:freeopcua:python:server ;;
+        open62541)
+            make_own open62541 urn:localhost:open62541 4096
+            make_ca_own open62541 urn:localhost:open62541 ;;
         milo)
             # It makes its own certificate, once.
             make_own milo urn:unused 2048
@@ -156,6 +187,15 @@ restart() { # name part...
     return $result
 }
 
+# The server once more, with its certificate from a CA. Milo makes its own, so it can't take part.
+revocation() { # name
+    kill "${pids[0]}"
+    wait "${pids[0]}" 2>/dev/null || true
+    pids=()
+    start "$1" "$port" "${command[@]/%$1-own/$1-ca-own}"
+    timeout 60 "$work/client" "$url" revocation "$level" "$work/$1-ca-client" "${layer[@]}"
+}
+
 # Everything for one server, in a subshell of its own. The last client watches the server restart.
 exercise() { # name
     pids=()
@@ -174,6 +214,7 @@ exercise() { # name
     cat "$work/$1-channel.txt" "$work/$1-session.txt" "$work/$1-secure.txt"
     restart "$1" restart "$level" || result=1
     restart "$1" secure-restart "$level" "$work/$1-client" "${layer[@]}" || result=1
+    [ "$1" = milo ] || revocation "$1" || result=1
     return $result
 }
 

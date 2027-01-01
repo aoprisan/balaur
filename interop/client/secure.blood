@@ -54,6 +54,7 @@ priv fn run_with(args: [str])
     let (url, part, extra, dir) = (args[0].clone(), args[1].clone(), args[2].clone(), args[3].clone())
     let own = balaur.UaCrypto.certificate() catch { e => fail broken("own.pem", "$e") }
     let uri = balaur_certs.application_uri(own) catch { e => fail broken("own.pem", "$e") }
+    if part == "revocation" { return exercise_revocation(url, extra, dir, secured(.Basic256Sha256, .SignAndEncrypt, uri))? }
     provide { balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}) } {
         if part == "secure" { exercise_security(url, extra, dir, secured(.Basic256Sha256, .SignAndEncrypt, uri))? } else {
             survive_restart(url, extra, Access { config: secured(.Basic256Sha256, .SignAndEncrypt, uri), who: user(PASSWORD) })?
@@ -131,6 +132,37 @@ priv fn exercise_security(url: str, level: str, dir: str, best: balaur.SessionCo
     calmer.channel.lifetime_ms = 10_000
     let fate = exercise_subscriptions(url, level, Access { config: calmer, who: user(PASSWORD) })?
     say("TransferSubscriptions: ${if fate == .Transferred { "accepted" } else { "not used, $fate" }}")
+}
+
+/// The server's certificate comes from a CA that is trusted. DIR has two lists of it: one that names the
+/// server's certificate, and one that doesn't.
+priv fn exercise_revocation(url: str, level: str, dir: str, config: balaur.SessionConfig)
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken } {
+    for strict in [balaur_certs.Strictness {}, balaur_certs.Strictness { revocation: false }] {
+        let how = if strict.revocation { "" } else { ", also without `revocation`" }
+        provide { balaur_certs.Folder("$dir/pki", strict) } {
+            if strict.revocation {
+                let e = failure(url, user(PASSWORD), config)
+                if e != .Some(.NotTrusted(.RevocationUnknown)) { fail broken("no revocation list", "$e") }
+                say("no revocation list: ok, refused")
+            }
+            put_list(dir, "clean.crl")?
+            let s = balaur.Session.open(url, user(PASSWORD), config) catch { e => fail broken("with a list", "$e") }
+            let found = try find(mut s, level)
+            let _ = s.close()
+            found?
+            say("not on the list: ok, accepted$how")
+            put_list(dir, "revoked.crl")?
+            let e = failure(url, user(PASSWORD), config)
+            if e != .Some(.NotTrusted(.Revoked)) { fail broken("revoked", "$e") }
+            say("revoked: ok, refused$how")
+        }
+    }
+}
+
+priv fn put_list(dir: str, name: str) needs { std.sys.Fs } fails { Broken } {
+    let bytes = std.sys.Fs.read("$dir/$name") catch { e => fail broken(name, "$e") }
+    std.sys.Fs.write("$dir/pki/crl/ca.crl", bytes) catch { e => fail broken(name, "$e") }
 }
 
 priv fn use_secured(mut s: balaur.Session, level: str)
