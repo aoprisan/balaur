@@ -96,7 +96,7 @@ test "every attribute that a node has can be read, and no other" {
 test "the Server object has a value or a reason everywhere" {
     provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
         let s = t_server(t_config())?
-        let call = Call { now: balaur.Now { ns: 0 }, line: 0, header: balaur.ua.RequestHeader {} }
+        let call = Call { now: balaur.Now { ns: 0 }, line: 0, request: 0, header: balaur.ua.RequestHeader {} }
         let who = Caller { session: balaur.NodeId {}, user: .Anonymous }
         let values: u64 = 0
         for i in 0..s.space.nodes.len() {

@@ -6,6 +6,8 @@ priv struct Call {
     priv now: balaur.Now
     /// Index of its line.
     priv line: u64
+    /// The number that the channel gave it.
+    priv request: u32
     priv header: balaur.ua.RequestHeader
 }
 
@@ -45,23 +47,35 @@ priv fn peek(body: [u8], limits: balaur.Limits) -> (balaur.NodeId, balaur.ua.Req
 }
 
 /// Every request gets an answer, if only a fault.
-priv fn handle(mut s: Server, now: balaur.Now, line: u64, move body: Vec<u8>) -> Vec<u8> needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } {
+priv fn handle(mut s: Server, now: balaur.Now, line: u64, move body: Vec<u8>, request: u32 = 0) -> Vec<u8> needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } {
     s.requests += 1
-    let call = Call { now, line, header: balaur.ua.RequestHeader {} }
+    let call = Call { now, line, request, header: balaur.ua.RequestHeader {} }
     let (kind, header) = peek(body, limits_of(s)) catch {
         balaur.DecodeError { .. } => return fault(call, balaur.status.BAD_DECODING_ERROR)
     }
     call.header = header
     let number = if kind.namespace_index == 0 && kind.id is .Numeric(n) { n } else { 0 }
-    let bytes = serve(mut s, call, number, move body) catch { status => return fault(call, status) }
+    let bytes = serve(mut s, call, number, move body) catch { status => { if s.fate == .Later { s.fate = .Now }; return fault(call, status) } }
+    if s.fate == .Later { return bytes }
     // Better a fault than an aborted message, because it has the handle of the request.
-    if !s.lines[line].channel.fits(bytes.len()) { return fault(call, balaur.status.BAD_RESPONSE_TOO_LARGE) }
+    if !s.lines[line].channel.fits(bytes.len()) || bytes.len() > most_for(s, line) { return fault(call, balaur.status.BAD_RESPONSE_TOO_LARGE) }
     bytes
 }
 
 priv fn serve(mut s: Server, call: Call, kind: u32, move body: Vec<u8>) -> Vec<u8> needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } fails { balaur.StatusCode } {
     if kind == id_of<balaur.ua.ReadRequest>() { return read(mut s, call, asked(s, move body)?)? }
     if kind == id_of<balaur.ua.WriteRequest>() { return write(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.PublishRequest>() { return publish(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.CreateMonitoredItemsRequest>() { return create_items(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.ModifyMonitoredItemsRequest>() { return modify_items(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.SetMonitoringModeRequest>() { return set_monitoring(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.DeleteMonitoredItemsRequest>() { return delete_items(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.CreateSubscriptionRequest>() { return create_subscription(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.ModifySubscriptionRequest>() { return modify_subscription(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.SetPublishingModeRequest>() { return set_publishing(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.DeleteSubscriptionsRequest>() { return delete_subscriptions(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.RepublishRequest>() { return republish(mut s, call, asked(s, move body)?)? }
+    if kind == id_of<balaur.ua.TransferSubscriptionsRequest>() { return transfer(mut s, call, asked(s, move body)?)? }
     if kind == id_of<balaur.ua.BrowseRequest>() { return browse(mut s, call, asked(s, move body)?)? }
     if kind == id_of<balaur.ua.BrowseNextRequest>() { return browse_next(mut s, call, asked(s, move body)?)? }
     if kind == id_of<balaur.ua.TranslateBrowsePathsToNodeIdsRequest>() { return translate(mut s, call, asked(s, move body)?)? }
@@ -69,7 +83,7 @@ priv fn serve(mut s: Server, call: Call, kind: u32, move body: Vec<u8>) -> Vec<u
     if kind == id_of<balaur.ua.UnregisterNodesRequest>() { return unregister_nodes(mut s, call, asked(s, move body)?)? }
     if kind == id_of<balaur.ua.CreateSessionRequest>() { return create_session(mut s, call, asked(s, move body)?)? }
     if kind == id_of<balaur.ua.ActivateSessionRequest>() { return activate_session(mut s, call, asked(s, move body)?)? }
-    if kind == id_of<balaur.ua.CloseSessionRequest>() { return close_session(mut s, call)? }
+    if kind == id_of<balaur.ua.CloseSessionRequest>() { return close_session(mut s, call, asked(s, move body)?)? }
     if kind == id_of<balaur.ua.GetEndpointsRequest>() { return get_endpoints(s, call, asked(s, move body)?)? }
     if kind == id_of<balaur.ua.FindServersRequest>() { return find_servers(s, call, asked(s, move body)?)? }
     fail balaur.status.BAD_SERVICE_UNSUPPORTED

@@ -87,7 +87,7 @@ test "what the server doesn't know or can't read gets a fault with the request's
 
 test "endpoints are filtered by transport, servers by their URI" {
     let s = t_server(t_config())?
-    let call = Call { now: balaur.Now { ns: 0 }, line: 0, header: balaur.ua.RequestHeader {} }
+    let call = Call { now: balaur.Now { ns: 0 }, line: 0, request: 0, header: balaur.ua.RequestHeader {} }
     let lists: Vec<(Vec<Option<str>>, u64)> = [([.Some(TRANSPORT_PROFILE)], 1), ([.Some("http://opcfoundation.org/UA-Profile/Transport/https-uabinary")], 0), ([], 1)]
     for (uris, n) in lists {
         let q = balaur.ua.GetEndpointsRequest { profile_uris: .Some(uris.clone()) }

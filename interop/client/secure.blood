@@ -146,7 +146,6 @@ priv fn exercise_security(url: str, level: str, dir: str, best: balaur.SessionCo
     // The password, encrypted for a certificate that is trusted, on a channel without security.
     say("a password without a secured channel: ${outcome(failure(url, user(PASSWORD), balaur.SessionConfig {}))}")
 
-    if !everything { return }
     // The writer only looks at its connection once a second, too seldom for tokens of 2 s.
     let calmer = best.clone()
     calmer.channel.lifetime_ms = 10_000

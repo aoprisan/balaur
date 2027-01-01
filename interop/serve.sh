@@ -78,6 +78,10 @@ step session-asyncua "$work/venv/bin/python" interop/clients/asyncua_session.py 
 step session-open62541 "$work/open62541_session" "$url"
 step session-milo java -cp "$work/milo-lib/*" interop/clients/MiloSession.java "$url"
 
+step subscriptions-asyncua "$work/venv/bin/python" interop/clients/asyncua_subscriptions.py "$url"
+step subscriptions-open62541 "$work/open62541_subscriptions" "$url"
+step subscriptions-milo java -cp "$work/milo-lib/*" interop/clients/MiloSubscriptions.java "$url"
+
 step secure-balaur "$work/client" "$safe" secure-services 1:Numbers/1:Level "$guest"
 step secure-asyncua "$work/venv/bin/python" interop/clients/asyncua_secure.py "$safe" "$guest"
 step secure-open62541 "$work/open62541_secure" "$safe" "$guest"

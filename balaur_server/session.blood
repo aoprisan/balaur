@@ -21,6 +21,9 @@ priv struct Session {
     priv nonce: Vec<u8>
     priv points: std.VecDeque<Point>
     priv last_point: u32
+    /// Publish requests without an answer so far.
+    priv waiting: std.VecDeque<Waiting>
+    priv farewells: std.VecDeque<Farewell>
 }
 
 priv fn caller(x: Session) -> Caller { Caller { session: x.id.clone(), user: x.user.clone() } }
@@ -39,6 +42,13 @@ priv fn secret(n: u64) -> Vec<u8> needs { std.sys.Random } fails { balaur.Status
     std.sys.Random.bytes(n) catch { _ => fail balaur.status.BAD_INTERNAL_ERROR }
 }
 
+/// The longest response for the session on this line.
+priv fn most_for(s: Server, line: u64) -> u64 {
+    let id = s.lines[line].channel.id()
+    let i = s.sessions.find_index({ x => x.line == id }) ?? { return std.u64.MAX }
+    if s.sessions[i].max_response == 0 { std.u64.MAX } else { s.sessions[i].max_response }
+}
+
 /// The session that a request names.
 priv fn session_at(mut s: Server, call: Call) -> u64 fails { balaur.StatusCode } {
     // The request may be here before the tick that would have ended the session.
@@ -53,7 +63,7 @@ priv fn active_session(mut s: Server, call: Call) -> u64 fails { balaur.StatusCo
     let i = session_at(mut s, call)?
     if s.sessions[i].line != s.lines[call.line].channel.id() { fail balaur.status.BAD_SECURE_CHANNEL_ID_INVALID }
     // Part 4, 5.7.3.1 wants it closed then.
-    if !s.sessions[i].active { end_session(mut s, i); fail balaur.status.BAD_SESSION_NOT_ACTIVATED }
+    if !s.sessions[i].active { end_session(mut s, call.now, i, true); fail balaur.status.BAD_SESSION_NOT_ACTIVATED }
     touch(mut s, call, i)
     i
 }
@@ -72,7 +82,7 @@ priv fn create_session(mut s: Server, call: Call, q: balaur.ua.CreateSessionRequ
     if s.sessions.len() >= s.config.max_sessions {
         // Part 4, 5.7.2.1: one that was never used makes room.
         let oldest = s.sessions.find_index({ x => !x.active }) ?? { fail balaur.status.BAD_TOO_MANY_SESSIONS }
-        end_session(mut s, oldest)
+        end_session(mut s, call.now, oldest, true)
     }
     let asked = q.requested_session_timeout
     let min = s.config.min_session_timeout_ms.to_f64()
@@ -86,7 +96,7 @@ priv fn create_session(mut s: Server, call: Call, q: balaur.ua.CreateSessionRequ
         id: balaur.NodeId.numeric(1, s.last_session), token: secret(TOKEN_LEN)?, line: channel, active: false, timeout_ns,
         deadline: std.u64.saturating_add(call.now.ns, timeout_ns), max_response: q.max_response_message_size.to_u64(),
         security: s.lines[call.line].channel.security(), user: .Anonymous,
-        certificate: s.lines[call.line].channel.client_certificate(), nonce: secret(TOKEN_LEN)?, points: std.VecDeque.new(), last_point: 0,
+        certificate: s.lines[call.line].channel.client_certificate(), nonce: secret(TOKEN_LEN)?, points: std.VecDeque.new(), last_point: 0, waiting: std.VecDeque.new(), farewells: std.VecDeque.new(),
     }
     let out = balaur.ua.CreateSessionResponse {
         response_header: good(call), session_id: made.id.clone(),
@@ -152,6 +162,8 @@ priv fn activate_session(mut s: Server, call: Call, q: balaur.ua.ActivateSession
     let next = secret(TOKEN_LEN)?
     s.sessions[i].nonce = next.clone()
     s.sessions[i].user = user
+    // Requests from the old channel can't be answered there any more.
+    if moving { release_all(mut s, call, i, balaur.status.BAD_SECURE_CHANNEL_CLOSED) }
     s.sessions[i].line = channel
     s.sessions[i].active = true
     touch(mut s, call, i)
@@ -159,14 +171,18 @@ priv fn activate_session(mut s: Server, call: Call, q: balaur.ua.ActivateSession
     answer(s, balaur.ua.ActivateSessionResponse { response_header: good(call), server_nonce: .Some(next) })?
 }
 
-priv fn close_session(mut s: Server, call: Call) -> Vec<u8> fails { balaur.StatusCode } {
+priv fn close_session(mut s: Server, call: Call, q: balaur.ua.CloseSessionRequest) -> Vec<u8> fails { balaur.StatusCode } {
     let i = session_at(mut s, call)?
     if s.sessions[i].line != s.lines[call.line].channel.id() { fail balaur.status.BAD_SECURE_CHANNEL_ID_INVALID }
-    end_session(mut s, i)
+    end_session(mut s, call.now, i, q.delete_subscriptions)
     answer(s, balaur.ua.CloseSessionResponse { response_header: good(call) })?
 }
 
-priv fn end_session(mut s: Server, i: u64) {
+/// `delete`: also its subscriptions. Otherwise they wait for somebody to take them over.
+priv fn end_session(mut s: Server, now: balaur.Now, i: u64, delete: bool) {
+    let call = Call { now, line: 0, request: 0, header: balaur.ua.RequestHeader {} }
+    release_all(mut s, call, i, balaur.status.BAD_SESSION_CLOSED)
+    leave_subscriptions(mut s, s.sessions[i].id.clone(), delete)
     let gone = s.sessions.remove(i) ?? { return }
     std.mem.volatile_zero(mut gone.token)
 }
@@ -176,6 +192,6 @@ priv fn expire_sessions(mut s: Server, now: balaur.Now) {
     let i = s.sessions.len()
     while i > 0 {
         i -= 1
-        if now.ns >= s.sessions[i].deadline { end_session(mut s, i) }
+        if now.ns >= s.sessions[i].deadline { end_session(mut s, now, i, false) }
     }
 }

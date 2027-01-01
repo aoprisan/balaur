@@ -49,8 +49,7 @@ priv fn read_item(s: Server, call: Call, who: Caller, item: balaur.ua.ReadValueI
     let v = attribute(s, call, who, item) catch { status => balaur.DataValue { status } }
     let is_value = item.attribute_id == balaur.ids.ATTRIBUTE_VALUE
     if v.server_timestamp == balaur.DATE_TIME_MIN { v.server_timestamp = call.now.wall }
-    if times is .Source | .Neither { v.server_timestamp = balaur.DATE_TIME_MIN; v.server_picoseconds = 0 }
-    if !is_value || times is .Server | .Neither { v.source_timestamp = balaur.DATE_TIME_MIN; v.source_picoseconds = 0 }
+    trim_times(mut v, is_value, times)
     v
 }
 

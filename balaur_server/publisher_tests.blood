@@ -1,0 +1,123 @@
+/// The state table against a shorter way to say the same: how long it has been quiet, and whether something is owed.
+namespace balaur_server
+
+priv const P_ALIVE: u8 = 3
+priv const P_LIFE: u8 = 9
+
+@derive(Eq, Hash, Copy, Show)
+priv struct Quiet {
+    priv dead: bool = false
+    priv fresh: bool = true
+    priv on: bool = true
+    priv news: bool = false
+    /// There's a Publish request.
+    priv asked: bool = false
+    /// Something was due when there was none.
+    priv owing: bool = false
+    /// Cycles since the last message, without anything due.
+    priv quiet: u8 = 0
+    /// Cycles without a request.
+    priv alone: u8 = 0
+    /// What the last step said.
+    priv said: Said = .Nothing
+}
+
+@derive(Eq, Hash, Copy, Show)
+priv enum Said { Nothing, News, Alive, End }
+
+@derive(Eq, Hash, Copy, Show)
+priv enum QuietAct { Cycle, Ask, Change, Switch }
+
+@derive(Copy)
+priv struct QuietModel {}
+
+priv fn q_speak(mut n: Quiet) {
+    n.said = if n.on && n.news { .News } else { .Alive }
+    if n.said == .News { n.news = false }
+    n.fresh = false
+    n.quiet = 0
+}
+
+impl verify.Model<Quiet, QuietAct> for QuietModel {
+    fn init(_m: Self, mut out: Vec<Quiet>) { out.push(Quiet {}) }
+    fn actions(_m: Self, _s: Quiet, mut out: Vec<QuietAct>) { for a in [QuietAct.Cycle, .Ask, .Change, .Switch] { out.push(a) } }
+    fn step(_m: Self, s: Quiet, a: QuietAct) -> Option<Quiet> {
+        if s.dead { return .Some(s) }
+        let n = s
+        n.said = .Nothing
+        match a {
+            .Cycle => {
+                n.alone = if s.asked { 0 } else { s.alone + 1 }
+                if n.alone == P_LIFE { return .Some(Quiet { dead: true, said: .End }) }
+                if s.owing { return .Some(n) }
+                if s.fresh || s.on && s.news || s.quiet + 1 >= P_ALIVE {
+                    if s.asked { q_speak(mut n); n.asked = false } else { n.owing = true; n.quiet = 0 }
+                } else { n.quiet += 1 }
+            }
+            .Ask => if s.owing { q_speak(mut n); n.owing = false; n.alone = 0 } else { n.asked = true }
+            .Change => n.news = true
+            .Switch => { n.on = !s.on; n.alone = 0 }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Quiet, mut out: Vec<verify.FailureId>) {
+        if s.owing && s.asked { out.push(verify.FailureId.invariant("publisher", verify.FailureKind.Custom("a request lies around while something is due"))) }
+    }
+}
+
+impl verify.Named<QuietAct> for QuietModel { fn action_name(_m: Self, a: QuietAct) -> str { "$a" } }
+
+@derive(Copy)
+priv struct QuietSut { priv p: Publisher, priv s: Quiet }
+
+impl verify.Sut<Quiet, QuietAct> for QuietSut {
+    fn reset(mut sut: Self) {
+        sut.p = new_publisher(P_ALIVE.to_u32(), P_LIFE.to_u32(), true)
+        sut.s = Quiet {}
+    }
+    fn observe(sut: Self) -> Quiet {
+        let (s, p) = (sut.s, sut.p)
+        if s.dead { return Quiet { dead: true, said: .End } }
+        Quiet {
+            dead: false, fresh: !p.sent, on: p.enabled, news: s.news, asked: s.asked, owing: p.mood == .Late,
+            quiet: if p.mood == .KeepAlive { P_ALIVE - p.keep_alive.to_u8() } else { 0 }, alone: P_LIFE - p.lifetime.to_u8(), said: s.said,
+        }
+    }
+    fn apply(mut sut: Self, a: QuietAct) fails { verify.Refused } {
+        if sut.s.dead { return }
+        let say = match a {
+            .Cycle => end_cycle(mut sut.p, sut.s.news, sut.s.asked)
+            .Ask => {
+                if !is_waiting(sut.p) { sut.s.asked = true }
+                take_request(mut sut.p, sut.s.news)
+            }
+            .Change => { sut.s.news = true; Say.Nothing }
+            .Switch => { enable(mut sut.p, !sut.p.enabled); Say.Nothing }
+        }
+        match say {
+            .Nothing => sut.s.said = .Nothing
+            .News => { sut.s.said = .News; sut.s.news = false; if a == .Cycle { sut.s.asked = false } }
+            .Alive => { sut.s.said = .Alive; if a == .Cycle { sut.s.asked = false } }
+            .End => sut.s.dead = true
+        }
+    }
+}
+
+test "verify: a subscription speaks when the model says so" {
+    let sp = verify.spec<QuietModel, Quiet, QuietAct>(QuietModel {})
+    let space = sp.explore(.{ name: "publisher", deadlock: false })
+    let sut = QuietSut { p: new_publisher(P_ALIVE.to_u32(), P_LIFE.to_u32(), true), s: Quiet {} }
+    sp.conform(space, mut sut, .{ name: "publisher" })
+}
+
+test "what didn't fit is sent with the next request, without waiting for a cycle" {
+    let p = new_publisher(3, 9, true)
+    assert end_cycle(mut p, true, true) == .News
+    p.more = true
+    assert is_waiting(p) && take_request(mut p, true) == .News
+    p.more = false
+    assert !is_waiting(p) && take_request(mut p, true) == .Nothing
+    p.more = true
+    enable(mut p, false)
+    assert !is_waiting(p)
+}

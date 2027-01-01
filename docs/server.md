@@ -142,10 +142,27 @@ client certificate. A client with a certificate from a CA was refused without a 
 
 ### S4: subscriptions
 
-- [ ] The state machine of Part 4, 5.14.1, pure, checked against a model; keep-alives, lifetimes, priorities
-- [ ] Monitored items: sampling, queues with overflow, deadbands, triggering left out at first
-- [ ] Publish, Republish, TransferSubscriptions; limits for everything that a client can create
-- [ ] balaur's `Feed` against it in virtual time, with broken connections
+- [x] The state machine of Part 4, 5.14.1, pure, checked against a model; keep-alives, lifetimes, priorities
+- [x] Monitored items: sampling, queues with overflow, deadbands, triggering left out at first
+- [x] Publish, Republish, TransferSubscriptions; limits for everything that a client can create
+- [x] balaur's `Feed` against it in virtual time, with broken connections
+- [x] Interop with all three clients, and with balaur's own
+
+Done: `interop/serve.sh` has balaur's client, asyncua 3.0.1, open62541 1.5.11 and Milo 1.1.8 watch a variable while it changes. Each got every change, in order.
+balaur's client also stayed away until its session had ended, and took the subscription over with the values from that time.
+
+- `publisher.blood` is the state table, `items.blood` looks at values and keeps them, `subscriptions.blood` makes the messages and answers Publish requests.
+  The conformance test compares the table with a shorter model in every state that can be reached.
+- The server looks at values, and nothing tells it about changes: what changes twice between two looks is seen once. `min_sampling_ms` is 50, and a program's
+  `Nodes.read` runs that often for each item, in the server's only thread.
+- **Values are lost only in two places, and both are marked:** in an item's queue, when it's full or the subscription has more than `max_queued_bytes` waiting, with
+  the overflow bit; and messages that were sent but not acknowledged, of which at least the last one and at most twice `max_publish_requests` are kept. The client sees a gap
+  in the numbers, and gets `Bad_MessageNotAvailable`. As the specification wants it, a queue of one isn't marked.
+- A value that doesn't fit into any message that the client takes arrives as the status `Bad_ResponseTooLarge`, so that it doesn't hold up the others.
+- Subscriptions outlive their session until their lifetime ends, at most `max_lifetime_ms`. Only the same user can take one over. Anonymous clients need
+  the same certificate for that, so without security they can't, and balaur's client creates a new one.
+- **Not there:** triggering (SetTriggering gets `Bad_ServiceUnsupported`), deadbands in percent, events and alarms. Items for events are refused rather than left silent.
+- **Found on the way:** a client's `maxResponseMessageSize` was stored but not applied. Now a longer response becomes `Bad_ResponseTooLarge`.
 
 ### S5: hardening, then a release
 

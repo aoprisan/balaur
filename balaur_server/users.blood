@@ -119,7 +119,7 @@ priv fn is_locked(s: Server, call: Call) -> bool {
 
 /// Makes the answer to this request wait, and remembers who it was.
 priv fn punish(mut s: Server, call: Call) {
-    s.hold = .Some(std.u64.saturating_add(call.now.ns, s.config.login_delay_ms.to_u64() * 1_000_000))
+    s.fate = .At(std.u64.saturating_add(call.now.ns, s.config.login_delay_ms.to_u64() * 1_000_000))
     let who = client_of(s, call.line) ?? { return }
     let until = std.u64.saturating_add(call.now.ns, s.config.lockout_ms.to_u64() * 1_000_000)
     let i = s.strikes.find_index({ x => x.client == who }) ?? {

@@ -44,6 +44,26 @@ pub struct ServerConfig {
     pub max_references: u32 = 10_000
     /// For each session, so many results of Browse can wait for their rest.
     pub max_continuation_points: u16 = 10
+    /// Subscriptions for each session. Those of sessions that are gone count for all sessions together.
+    pub max_subscriptions: u32 = 20
+    /// Publish requests that one session can have waiting. With more subscriptions than that it's one more than these.
+    pub max_publish_requests: u32 = 40
+    /// Limits for the publishing interval, which clients ask for. The server looks at values no more often than `min_sampling_ms`.
+    pub min_publishing_ms: u32 = 50
+    pub max_publishing_ms: u32 = 3_600_000
+    pub min_sampling_ms: u32 = 50
+    /// The longest time that a subscription waits for a client that doesn't ask, but at least three intervals.
+    pub max_lifetime_ms: u32 = 3_600_000
+    /// Monitored items for each subscription, and for all together.
+    pub max_items: u32 = 10_000
+    pub max_all_items: u32 = 100_000
+    /// Most values that wait in the queue of one item.
+    pub max_queue: u32 = 1000
+    /// About how many bytes of values may wait for the client of one subscription, and as many for sending them again. Beyond that values are discarded as if the
+    /// item's queue were full.
+    pub max_queued_bytes: u64 = 4_194_304
+    /// The same for all subscriptions together.
+    pub max_all_bytes: u64 = 268_435_456
     /// Everything about one connection. Its `securities` are those above.
     pub channel: balaur.ServerChannelConfig = balaur.ServerChannelConfig {}
 }
@@ -89,6 +109,21 @@ priv struct Line {
     priv channel: balaur.ServerChannel
 }
 
+/// When a request gets its answer.
+@derive(Copy, Eq)
+priv enum Fate {
+    Now
+    At(u64)
+    /// Through `Server.ready`.
+    Later
+}
+
+priv struct Ready {
+    priv line: u32
+    priv request: u32
+    priv body: Vec<u8>
+}
+
 pub struct Server {
     priv config: ServerConfig
     priv certificate: Vec<u8>
@@ -105,8 +140,14 @@ pub struct Server {
     /// Answers that wait for their time.
     priv late: Vec<Late>
     priv strikes: Vec<Strike>
-    /// Until when the answer to the request in hand has to wait.
-    priv hold: Option<u64>
+    /// What becomes of the answer to the request in hand.
+    priv fate: Fate
+    /// Answers to earlier requests, on their way.
+    priv ready: std.VecDeque<Ready>
+    priv subscriptions: Vec<Watch>
+    priv last_subscription: u32
+    /// Counts messages of subscriptions.
+    priv turns: u64
 }
 
 /// `space` has to be made with the same application URI.
@@ -122,8 +163,11 @@ pub fn Server.new(now: balaur.Now, config: ServerConfig, move space: AddressSpac
     if (config.passwords || config.certificates) && config.securities.len() == 0 { fail .NoCertificate }
     if space.uris[1] != config.application_uri { fail .NoUri }
     let c = config
-    let some = [c.max_connections, c.max_sessions, c.max_nodes.to_u64(), c.max_references.to_u64(), c.max_continuation_points.to_u64()]
+    let some = [c.max_connections, c.max_sessions, c.max_nodes.to_u64(), c.max_references.to_u64(), c.max_continuation_points.to_u64(),
+        c.max_subscriptions.to_u64(), c.max_publish_requests.to_u64(), c.min_publishing_ms.to_u64(), c.min_sampling_ms.to_u64(), c.max_items.to_u64(), c.max_queue.to_u64(),
+        c.max_lifetime_ms.to_u64()]
     if some.any({ n => n == 0 }) || !c.channel.is_valid() { fail .BadLimit }
+    if c.min_publishing_ms > c.max_publishing_ms { fail .BadLimit }
     if c.min_session_timeout_ms == 0 || c.min_session_timeout_ms > c.max_session_timeout_ms { fail .BadLimit }
     let certificate: Vec<u8> = []
     if config.securities.len() > 0 { certificate = balaur.UaCrypto.certificate() catch { _ => fail .NoCertificate } }
@@ -132,7 +176,7 @@ pub fn Server.new(now: balaur.Now, config: ServerConfig, move space: AddressSpac
     // Otherwise a client from before a restart could take a new channel for its old one (Part 6, 6.7.2.2).
     Server {
         config: own, certificate, lines: [], last_line: random_u32()?, space, sessions: [], last_session: random_u32()?, started: now.wall, requests: 0,
-        late: [], strikes: [], hold: .None,
+        late: [], strikes: [], fate: .Now, ready: std.VecDeque.new(), subscriptions: [], last_subscription: random_u32()?, turns: 0,
     }
 }
 
@@ -171,6 +215,7 @@ pub fn Server.receive(mut s: Server, now: balaur.Now, line: u32, move bytes: Vec
     needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } {
     let i = line_at(s, line) ?? { return }
     drive(mut s, now, i, .Received(move bytes), mut out)
+    deliver(mut s, now, mut out)
     sweep(mut s)
 }
 
@@ -194,6 +239,19 @@ pub fn Server.tick(mut s: Server, now: balaur.Now, mut out: Vec<Output>) needs {
     }
     sweep(mut s)
     expire_sessions(mut s, now)
+    run_subscriptions(mut s, now)
+    deliver(mut s, now, mut out)
+    sweep(mut s)
+}
+
+/// Sends answers that became ready while something else was going on.
+priv fn deliver(mut s: Server, now: balaur.Now, mut out: Vec<Output>) needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random } {
+    while s.ready.pop_front() is .Some(x) {
+        // Without the line nobody waits for it any more.
+        let i = line_at(s, x.line) ?? { continue }
+        if s.lines[i].channel.is_closed() { continue }
+        drive(mut s, now, i, .Respond { id: x.request, body: x.body.clone() }, mut out)
+    }
 }
 
 /// Ends all connections and tells the clients.
@@ -207,6 +265,7 @@ pub fn Server.next_deadline(s: Server) -> Option<u64> {
     for x in s.lines { first = earlier(first, x.channel.next_deadline()) }
     for x in s.sessions { first = earlier(first, .Some(x.deadline)) }
     for x in s.late { first = earlier(first, .Some(x.due)) }
+    first = earlier(first, next_subscription(s))
     first
 }
 
@@ -228,13 +287,19 @@ priv fn drive(mut s: Server, now: balaur.Now, i: u64, move input: balaur.Channel
             .Transmit(bytes) => out.push(.Send { line, bytes })
             .Opened | .Renewed => {}
             .Request { id, body } => {
-                let answer = handle(mut s, now, i, move body)
-                if s.hold.take() is .Some(due) { s.late.push(Late { due, line, request: id, body: answer }); continue }
+                s.fate = .Now
+                let answer = handle(mut s, now, i, move body, id)
+                match s.fate {
+                    .Now => {}
+                    .At(due) => { s.late.push(Late { due, line, request: id, body: answer }); continue }
+                    .Later => continue
+                }
                 // One level deep: an answer never brings a request.
                 drive(mut s, now, i, .Respond { id, body: answer }, mut out)
             }
             .Closed(_) => {
                 s.late.retain({ x => x.line != line })
+                forget_waiting(mut s, line)
                 out.push(.Close { line })
             }
         }
