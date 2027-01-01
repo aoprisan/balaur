@@ -22,10 +22,10 @@ blood run examples.browse.main -- opc.tcp://localhost:4840
 It prints the nodes below Objects, three levels deep, with the values of the variables.
 
 ```sh
-blood run examples.subscribe.main -- opc.tcp://localhost:4840 60 0:Server/0:ServerStatus/0:CurrentTime
+blood run examples.subscribe.main -- opc.tcp://localhost:4840 60 /0:Server/0:ServerStatus/0:CurrentTime
 ```
 
-It prints each change for a minute, and reconnects if the connection breaks.
+It prints each change for a minute, and reconnects if the connection breaks. Node ids such as `"ns=2;s=Pump"` work, too.
 
 ```sh
 mkdir me && OPCUA_PASSWORD=... blood run examples.secure.main -- opc.tcp://localhost:4840 me miha
