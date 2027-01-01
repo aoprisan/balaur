@@ -12,7 +12,7 @@ namespace examples.write
 @derive(Eq, Show)
 priv struct Failed { priv why: str }
 
-priv fn failed(e: balaur.ClientError) -> Failed { Failed { why: "$e" } }
+priv fn failed(e: balaur.ClientError) -> Failed { Failed { why: e.message() } }
 
 priv fn parse(book: balaur.TypeBook, type: balaur.NodeId, text: str) -> balaur.Variant fails { Failed } {
     book.parse(type, text) catch { e => fail not_read(e, text, type) }

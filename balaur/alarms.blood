@@ -3,6 +3,7 @@
 ///     let key = s.subscribe()?
 ///     s.monitor(key, [balaur.watch_alarms(server)])
 ///     s.refresh_conditions(key)?
+///     let book = balaur.AlarmBook.new()
 ///     // then, for each event of each `Notice.Events`: book.take(event)
 namespace balaur
 
@@ -50,7 +51,8 @@ pub fn alarm_fields() -> Vec<balaur.ua.SimpleAttributeOperand> {
     let out: Vec<balaur.ua.SimpleAttributeOperand> = []
     for name in ["EventId", "EventType", "SourceNode", "SourceName", "Time", "Message", "Severity"] { out.push(value_field([QualifiedName.new(0, name)])) }
     // Part 9, Table 10: the id of the condition is the NodeId attribute of the event itself.
-    out.push(balaur.ua.SimpleAttributeOperand { type_definition_id: NodeId.numeric(0, balaur.ids.CONDITION_TYPE), attribute_id: balaur.ids.ATTRIBUTE_NODE_ID })
+    // The path is empty and not null, because asyncua can't answer that.
+    out.push(balaur.ua.SimpleAttributeOperand { type_definition_id: NodeId.numeric(0, balaur.ids.CONDITION_TYPE), browse_path: .Some([]), attribute_id: balaur.ids.ATTRIBUTE_NODE_ID })
     for name in ["BranchId", "ConditionName", "Retain", "Comment"] { out.push(condition_field(balaur.ids.CONDITION_TYPE, [QualifiedName.new(0, name)])) }
     for (type_id, name) in [
         (balaur.ids.CONDITION_TYPE, "EnabledState"), (balaur.ids.ALARM_CONDITION_TYPE, "ActiveState"),
@@ -111,22 +113,23 @@ pub fn Session.refresh_conditions(mut s: Session, subscription: Subscription) ->
     s.call_method(object, NodeId.numeric(0, balaur.ids.CONDITION_TYPE_CONDITION_REFRESH), [.UInt32(id)])?.status_code
 }
 
-/// Says that somebody has seen this state. An empty `comment` leaves the condition's comment as it is.
-pub fn Session.acknowledge(mut s: Session, alarm: Alarm, comment: str = "") -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
-    remark(mut s, alarm, balaur.ids.ACKNOWLEDGEABLE_CONDITION_TYPE_ACKNOWLEDGE, comment)?
+/// Says that somebody has seen this state. An empty `comment` leaves the condition's comment as it is. Give the comment's
+/// language, such as "en", if you can: open62541 1.5.11 silently ignores a comment without one.
+pub fn Session.acknowledge(mut s: Session, alarm: Alarm, comment: str = "", locale: str = "") -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    remark(mut s, alarm, balaur.ids.ACKNOWLEDGEABLE_CONDITION_TYPE_ACKNOWLEDGE, comment, locale)?
 }
 
 /// Says that somebody has dealt with it. Not all servers ask for that.
-pub fn Session.confirm(mut s: Session, alarm: Alarm, comment: str = "") -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
-    remark(mut s, alarm, balaur.ids.ACKNOWLEDGEABLE_CONDITION_TYPE_CONFIRM, comment)?
+pub fn Session.confirm(mut s: Session, alarm: Alarm, comment: str = "", locale: str = "") -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    remark(mut s, alarm, balaur.ids.ACKNOWLEDGEABLE_CONDITION_TYPE_CONFIRM, comment, locale)?
 }
 
-pub fn Session.add_comment(mut s: Session, alarm: Alarm, comment: str) -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
-    remark(mut s, alarm, balaur.ids.CONDITION_TYPE_ADD_COMMENT, comment)?
+pub fn Session.add_comment(mut s: Session, alarm: Alarm, comment: str, locale: str = "") -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    remark(mut s, alarm, balaur.ids.CONDITION_TYPE_ADD_COMMENT, comment, locale)?
 }
 
-priv fn remark(mut s: Session, alarm: Alarm, method: u32, comment: str) -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
-    let text = if comment.is_empty() { LocalizedText {} } else { LocalizedText { text: .Some(comment.clone()) } }
+priv fn remark(mut s: Session, alarm: Alarm, method: u32, comment: str, locale: str) -> StatusCode needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let text = if comment.is_empty() { LocalizedText {} } else { LocalizedText { locale: if locale.is_empty() { .None } else { .Some(locale.clone()) }, text: .Some(comment.clone()) } }
     s.call_method(alarm.condition, NodeId.numeric(0, method), [.ByteString(.Some(alarm.event_id.clone())), .LocalizedText(text)])?.status_code
 }
 
@@ -138,9 +141,11 @@ pub struct AlarmBook {
     priv running: Map<u32, u64> = Map.new()
     priv refreshes: u64 = 0
     priv stale: bool = true
-    /// Most conditions to remember. A server with more leaves the book incomplete.
-    pub most: u64 = 10_000
+    priv most: u64 = 10_000
 }
+
+/// `most` is how many conditions it remembers. A server with more leaves the book incomplete.
+pub fn AlarmBook.new(most: u64 = 10_000) -> AlarmBook { AlarmBook { most } }
 
 @derive(Eq, Show)
 priv struct Kept {

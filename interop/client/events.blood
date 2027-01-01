@@ -1,0 +1,139 @@
+/// Methods, events and alarms.
+namespace interop_client
+
+/// Calls a method next to the variable `level`.
+priv fn use_method(mut s: balaur.Session, level: str, name: str, arguments: [balaur.Variant]) -> balaur.ua.CallMethodResult
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
+    // Milo has its methods one level higher.
+    let folder = if level.starts_with("2:") { "2:HelloWorld" } else { "1:Numbers" }
+    let object = find(mut s, folder)?
+    let method = find(mut s, "$folder/$name")?
+    s.call_method(object, method, arguments) catch { e => fail broken(name, e.message()) }
+}
+
+priv fn works(step: str, r: balaur.ua.CallMethodResult) fails { Broken } { if !r.status_code.is_good() { fail broken(step, "$r") } }
+
+priv fn methods(mut s: balaur.Session, level: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let milo = level.starts_with("2:")
+    let (name, arguments, wanted): (str, Vec<balaur.Variant>, balaur.Variant) =
+        if milo { ("2:sqrt(x)", [balaur.Variant.Double(2.25)], .Double(1.5)) } else { ("1:add", [balaur.Variant.Int32(40), .Int32(2)], .Int32(42)) }
+    let r = use_method(mut s, level, name, arguments)?
+    works(name, r)?
+    if r.output_arguments != .Some([wanted.clone()]) { fail broken(name, "$r") }
+    let method = find(mut s, "${if milo { "2:HelloWorld" } else { "1:Numbers" }}/$name")?
+    let known = s.method_signature(method) catch { e => fail broken("signature", e.message()) }
+    if known.inputs.len() != arguments.len() || known.outputs.len() != 1 || wanted.data_type() != .Some(known.outputs[0].data_type.clone()) { fail broken("signature", "$known") }
+    let few = use_method(mut s, level, name, [])?
+    let wrong = use_method(mut s, level, name, [.Text(.Some("x")), .Text(.Some("x"))])?
+    if !few.status_code.is_bad() || !wrong.status_code.is_bad() { fail broken("wrong arguments", "$few, $wrong") }
+    say("methods: ok, $name gave $wanted; without arguments ${few.status_code}, with wrong ones ${wrong.status_code}")
+}
+
+/// The events that come within some time. Stops when it has `most`.
+priv fn listen(mut s: balaur.Session, most: u64, ms: u64) -> Vec<balaur.ServerEvent> needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
+    let out: Vec<balaur.ServerEvent> = []
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while out.len() < most && std.sys.Clock.now() < until {
+        match s.next_notice(100) catch { e => fail broken("events", e.message()) } {
+            .None => ()
+            .Some(.Events(l)) => out.append_move(l.events.clone())
+            .Some(n) => fail broken("events", "$n")
+        }
+    }
+    out
+}
+
+priv fn subscribe_to(mut s: balaur.Session, item: balaur.MonitorItem) -> balaur.Subscription needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
+    let key = s.subscribe(FAST) catch { e => fail broken("subscribe", e.message()) }
+    let made = s.monitor(key, [item.clone()]) catch { balaur.MonitorError { error, .. } => fail broken("monitor", error.message()) }
+    if !made[0].status.is_good() { fail broken("monitor", "$made") }
+    key
+}
+
+priv fn events(mut s: balaur.Session, level: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let milo = level.starts_with("2:")
+    let server = balaur.NodeId.numeric(0, balaur.ids.SERVER)
+    let fields: Vec<balaur.ua.SimpleAttributeOperand> = []
+    for f in ["Severity", "Message", "Nothing"] { fields.push(balaur.event_field(f) catch { _ => fail broken("events", f) }) }
+    let severe: balaur.EventTest = .Compare { field: fields[0].clone(), operator: .GreaterThanOrEqual, value: .UInt16(if milo { 1 } else { 500 }) }
+    let condition: balaur.EventTest = .OfType(balaur.NodeId.numeric(0, balaur.ids.CONDITION_TYPE))
+    let item = balaur.watch_events(server, fields, .All([severe, .Not(Box.new(condition))])) catch { e => fail broken("events", "$e") }
+    let key = subscribe_to(mut s, item)?
+    if milo {
+        // It gives the event a severity of its own, and may send others by itself.
+        works("event", use_method(mut s, level, "2:generateEvent(eventTypeId)", [.NodeId(balaur.NodeId.numeric(0, balaur.ids.BASE_EVENT_TYPE))])?)?
+    } else {
+        for n in [100u16, 700, 499, 500] { works("event", use_method(mut s, level, "1:raise", [.UInt16(n)])?)? }
+    }
+    let got = listen(mut s, 5, 1000)?
+    let shown: Vec<str> = []
+    for e in got {
+        if e.fields.len() != 4 || e.fields[2] is .Text(_) || e.fields[3] is .Empty || e.overflow { fail broken("events", "$got") }
+        shown.push("${e.fields[0]}")
+    }
+    let wanted = if milo { shown.len() > 0 } else { got.len() == 2 && got[0].fields[0] == .UInt16(700) && got[1].fields[0] == .UInt16(500) }
+    if !wanted { fail broken("events", "$got") }
+    s.unsubscribe([key]) catch { e => fail broken("unsubscribe", e.message()) }
+    say("events: ok, ${std.text.join(shown, ", ")}")
+}
+
+/// Files what comes until the book says what it should.
+priv fn until_known(mut s: balaur.Session, mut b: balaur.AlarmBook, step: str, done: balaur.AlarmBook -> bool)
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
+    for _ in 0..50 {
+        if done(b) { return }
+        for e in listen(mut s, 1, 100)? { b.take(e) }
+    }
+    fail broken(step, "$b")
+}
+
+priv fn refresh(mut s: balaur.Session, mut b: balaur.AlarmBook, key: balaur.Subscription) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock } fails { Broken } {
+    b.mark_incomplete()
+    let status = s.refresh_conditions(key) catch { e => fail broken("refresh", e.message()) }
+    if !status.is_good() { fail broken("refresh", "$status") }
+    until_known(mut s, mut b, "refresh", { b => !b.is_incomplete() })?
+}
+
+priv fn alarms(mut s: balaur.Session, level: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let item = balaur.watch_alarms(balaur.NodeId.numeric(0, balaur.ids.SERVER)) catch { e => fail broken("alarms", "$e") }
+    let key = subscribe_to(mut s, item)?
+    if level.starts_with("2:") {
+        let status = s.refresh_conditions(key) catch { e => fail broken("refresh", e.message()) }
+        say("alarms: this server has none, refresh: $status")
+        return
+    }
+    let b = balaur.AlarmBook.new()
+    refresh(mut s, mut b, key)?
+    if b.alarms().len() != 0 { fail broken("alarms", "$b") }
+    works("alarm", use_method(mut s, level, "1:alarm", [.Boolean(true)])?)?
+    until_known(mut s, mut b, "alarm", { b => b.alarms().len() == 1 })?
+    // A new book has to learn of it from a refresh.
+    let b = balaur.AlarmBook.new()
+    refresh(mut s, mut b, key)?
+    if b.alarms().len() != 1 { fail broken("refresh", "$b") }
+    let first = b.alarms()[0].clone()
+    let seen = s.acknowledge(first, "seen", "en") catch { e => fail broken("acknowledge", e.message()) }
+    if seen.is_good() {
+        until_known(mut s, mut b, "acknowledge", { b => b.alarms().len() == 1 && b.alarms()[0].acknowledged == .Some(true) })?
+        let old = s.acknowledge(first) catch { e => fail broken("acknowledge", e.message()) }
+        let now = b.alarms()[0].clone()
+        if !old.is_bad() || now.comment.text != .Some("seen") { fail broken("acknowledge", "$old, $now") }
+        let confirmed = s.confirm(now) catch { e => fail broken("confirm", e.message()) }
+        if !confirmed.is_good() { fail broken("confirm", "$confirmed") }
+        until_known(mut s, mut b, "confirm", { b => b.alarms().len() == 0 || b.alarms()[0].confirmed == .Some(true) })?
+    }
+    works("alarm", use_method(mut s, level, "1:alarm", [.Boolean(false)])?)?
+    until_known(mut s, mut b, "end of the alarm", { b => b.alarms().len() == 0 })?
+    say("alarms: ok, ${first.name ?? "?"} with severity ${first.severity}, active ${first.active}, acknowledging: $seen")
+}
+
+priv fn exercise_events(url: str, level: str) needs { balaur.Link, balaur.UaCrypto, balaur.Trust, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let s = open(url, balaur.SessionConfig {}, .Anonymous)?
+    let result: Result<(), Broken> = try {
+        methods(mut s, level)?
+        events(mut s, level)?
+        alarms(mut s, level)?
+    }
+    let _ = s.close()
+    result?
+}

@@ -86,10 +86,10 @@ while true {
 
 ## Left out
 
-- SetMonitoringMode, SetTriggering and events. The brief doesn't ask for them. A notification that isn't a
+- SetMonitoringMode, SetTriggering and events (the latter since 0.4.0, see [events](events.md)). The brief doesn't ask for them. A notification that isn't a
   data change comes out as `Notice.Other`.
 - The method ResendData, which 6.7 offers as an alternative to reading the values after a loss: methods
-  are out of scope.
+  were out of scope until 0.4.0.
 - Durable subscriptions (6.8).
 
 ## Open points
@@ -112,8 +112,8 @@ without saying so. With asyncua the old id led to another variable after such a 
 - Watching a node in a namespace that the session doesn't know reads the list again, because a server may add some.
 - If the server doesn't tell its namespaces, `reconnect` uses the old indices and lists the items in `unplaced`. If it told them
   before and doesn't now, `reconnect` fails with `BadResponse`, unless nothing outside namespace 0 is watched.
-- Indices elsewhere aren't moved: in the `data_encoding` of an item, and in filters with node ids, such as for a vendor's own
-  aggregate. The standard's are in namespace 0.
+- Since 0.4.0 the same holds for the `data_encoding` of an item and for everything in a filter for events. Indices in other filters aren't
+  moved, such as for a vendor's own aggregate. The standard's are in namespace 0.
 - Node ids that the program keeps are its own matter: `Namespaces.moved` translates them, and `Namespaces.parse` and `text_of`
   read and write the form with the URI, `nsu=http://widgets.com/;s=Pump`, which is the one for files.
 

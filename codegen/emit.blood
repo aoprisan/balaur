@@ -3,8 +3,7 @@ namespace codegen
 
 /// What the client services need. Types that these refer to are added on their own.
 ///
-/// Events and alarms are out of scope, so an EventNotificationList stays an undecoded
-/// ExtensionObject.
+/// Historical access is out of scope.
 priv const ROOTS: [str; 68] = [
     "ServiceFault"
     "OpenSecureChannelRequest"
@@ -77,7 +76,7 @@ priv const ROOTS: [str; 68] = [
 ]
 
 /// Well-known nodes, by their name in NodeIds.csv.
-priv const NODES: [str; 52] = [
+priv const NODES: [str; 55] = [
     "References"
     "HierarchicalReferences"
     "NonHierarchicalReferences"
@@ -108,6 +107,9 @@ priv const NODES: [str; 52] = [
     "Server_ServerStatus"
     "Server_ServerStatus_State"
     "Server_ServerStatus_CurrentTime"
+    "Server_ServerStatus_BuildInfo_ManufacturerName"
+    "Server_ServerStatus_BuildInfo_ProductName"
+    "Server_ServerStatus_BuildInfo_SoftwareVersion"
     "Server_ServerCapabilities_MaxBrowseContinuationPoints"
     "Server_ServerCapabilities_OperationLimits_MaxNodesPerRead"
     "Server_ServerCapabilities_OperationLimits_MaxNodesPerWrite"

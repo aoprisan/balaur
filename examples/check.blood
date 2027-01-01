@@ -1,0 +1,123 @@
+/// Tries a device and prints a report for whoever maintains balaur. It only reads:
+///
+///     blood run examples.check.main -- opc.tcp://192.168.0.10:4840
+///
+/// The report names the product, its software version, and what it supports. It has no names of nodes, no values and no addresses. Still, read
+/// it before you pass it on. It opens a session without security; if the device doesn't allow that, the report ends there.
+namespace examples.check
+
+/// Most nodes to look at, in case the server is large.
+priv const MAX_NODES: u64 = 2000
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${examples.text.printable(line, 300)}\n") ?? () }
+
+/// The last part of a text, such as the name of a policy in its URI.
+priv fn last(text: str, separator: str) -> str {
+    let parts = text.split(separator)
+    parts[parts.len() - 1].clone()
+}
+
+priv fn endpoints(url: str) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { balaur.ClientError } {
+    for e in balaur.get_endpoints(url, balaur.SessionConfig {})? {
+        let logins: Vec<str> = []
+        for t in e.user_identity_tokens ?? [] {
+            let kind = last("${t.token_type}", ".")
+            if !logins.contains(kind) { logins.push(kind) }
+        }
+        say("endpoint: ${last(e.security_policy_uri ?? "?", "#")}, ${last("${e.security_mode}", ".")}, login ${std.text.join(logins, " ")}")
+    }
+}
+
+priv fn about(mut s: balaur.Session) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { balaur.ClientError } {
+    for (name, id) in [
+        ("maker", balaur.ids.SERVER_SERVER_STATUS_BUILD_INFO_MANUFACTURER_NAME), ("product", balaur.ids.SERVER_SERVER_STATUS_BUILD_INFO_PRODUCT_NAME),
+        ("version", balaur.ids.SERVER_SERVER_STATUS_BUILD_INFO_SOFTWARE_VERSION), ("state", balaur.ids.SERVER_SERVER_STATUS_STATE),
+    ] {
+        let v = s.read_value(balaur.NodeId.numeric(0, id))?
+        say("$name: ${if v.status.is_good() { examples.text.text_of(v.value) } else { "${v.status}" }}")
+    }
+    say("limits: ${s.limits()}, session timeout ${s.timeout_ms()} ms")
+}
+
+/// Walks the nodes, reads every variable, and counts what came of it.
+priv fn nodes(mut s: balaur.Session) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { balaur.ClientError } {
+    let root = balaur.NodeId.numeric(0, balaur.ids.OBJECTS_FOLDER)
+    let seen: Set<balaur.NodeId> = Set.new()
+    seen.insert(root.clone())
+    let level: Vec<balaur.NodeId> = [root]
+    let variables: Vec<balaur.ua.ReadValueId> = []
+    let (methods, refused): (u64, u64) = (0, 0)
+    while level.len() > 0 && seen.len() < MAX_NODES {
+        let ask: Vec<balaur.ua.BrowseDescription> = []
+        for n in level { ask.push(balaur.children_of(n)) }
+        level = []
+        for found in s.browse(ask)? {
+            if found.status.is_bad() { refused += 1 }
+            for r in found.references {
+                if r.node_id.server_index != 0 || r.node_id.namespace_uri is .Some(_) || seen.contains(r.node_id.node) || seen.len() >= MAX_NODES { continue }
+                // Reading it crashes open62541 1.5.11 in some cases, see docs/interop.md.
+                if r.browse_name.name == .Some("SubscriptionDiagnosticsArray") { continue }
+                seen.insert(r.node_id.node.clone())
+                level.push(r.node_id.node.clone())
+                if r.node_class == .Method { methods += 1 }
+                if r.node_class == .Variable { variables.push(balaur.value_of(r.node_id.node)) }
+            }
+        }
+    }
+    say("nodes: ${seen.len()}${if seen.len() >= MAX_NODES { " (stopped there)" } else { "" }}, $methods methods, $refused can't be browsed")
+    let values = s.read(variables)?
+    let statuses: Map<str, u64> = Map.new()
+    let structures: Vec<balaur.Variant> = []
+    for v in values {
+        let key = "${v.status}"
+        let before = statuses.lookup(key) ?? 0
+        statuses.insert(key, before + 1)
+        if v.value is .ExtensionObject(_) { structures.push(v.value.clone()) }
+    }
+    for (status, n) in statuses.entries() { say("values: $n $status") }
+    let book = balaur.TypeBook.new()
+    s.learn_values(mut book, structures)?
+    let known: u64 = 0
+    for v in structures { if v is .ExtensionObject(x) && (try book.decode(x, balaur.Limits {})) is .Ok(_) { known += 1 } }
+    say("structures: $known of ${structures.len()} can be read")
+}
+
+/// The server's clock for three seconds.
+priv fn changes(mut s: balaur.Session) needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Stdio } fails { balaur.ClientError } {
+    let key = s.subscribe()?
+    say("subscription: ${s.terms(key)?}")
+    let clock = balaur.watch(balaur.NodeId.numeric(0, balaur.ids.SERVER_SERVER_STATUS_CURRENT_TIME))
+    let made = s.monitor(key, [clock]) catch { balaur.MonitorError { error, .. } => fail error }
+    say("watching the clock: ${made[0].status}, sampled every ${made[0].sampling_ms} ms")
+    let n: u64 = 0
+    let until = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < until { if s.next_notice(500)? is .Some(.Data(d)) { n += d.values.len() } }
+    say("changes of the clock in 3 s: $n")
+    let item = balaur.watch_alarms(balaur.NodeId.numeric(0, balaur.ids.SERVER)) catch { _ => return }
+    let made = s.monitor(key, [item]) catch { balaur.MonitorError { error, .. } => fail error }
+    say("events and alarms: ${made[0].status}")
+}
+
+/// One part that fails doesn't spoil the others.
+priv fn part(name: str, result: Result<(), balaur.ClientError>) -> bool needs { std.sys.Stdio } {
+    if result is .Err(e) { say("$name: FAILED: ${e.message()}"); false } else { true }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, balaur.Link.Tcp } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: check opc.tcp://host:port/path")
+            return 2
+        }
+        let ok = part("endpoints", try endpoints(args[0]))
+        try {
+            let s = balaur.Session.open(args[0], .Anonymous, balaur.SessionConfig {})?
+            ok = part("server", try about(mut s)) && ok
+            ok = part("nodes", try nodes(mut s)) && ok
+            ok = part("changes", try changes(mut s)) && ok
+            ok = part("end", s.close()) && ok
+        } catch { e => { say("session: FAILED: ${e.message()}"); ok = false } }
+        if ok { 0 } else { 1 }
+    }
+}

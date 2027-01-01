@@ -4,7 +4,7 @@
 /// and nothing falls back to it.
 Package {
     name: "balaur_experimental_crypto"
-    version: "0.3.0"
+    version: "0.4.0"
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Env, .Random]
     deps: [

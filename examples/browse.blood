@@ -36,6 +36,8 @@ priv fn collect(mut s: balaur.Session, depth: u64) -> Vec<Entry>
             for r in found[k].references {
                 // A node of another server, or one that already has its place: the hierarchy can loop.
                 if r.node_id.server_index != 0 || r.node_id.namespace_uri is .Some(_) || seen.contains(r.node_id.node) { continue }
+                // Reading it crashes open62541 1.5.11 in some cases, see docs/interop.md.
+                if r.browse_name.name == .Some("SubscriptionDiagnosticsArray") { continue }
                 if all.len() == MAX_NODES { return all }
                 seen.insert(r.node_id.node.clone(), true)
                 all[level[k]].children.push(all.len())
@@ -124,7 +126,7 @@ pub fn main() -> u8 {
             0
         } catch {
             std.sys.IoError { .. } => 1
-            e => { std.sys.Stdio.eprintln("${args[0]}: ${examples.text.printable("$e", 500)}"); 1 }
+            e => { std.sys.Stdio.eprintln("${args[0]}: ${e.message()}"); 1 }
         }
     }
 }

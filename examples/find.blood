@@ -24,7 +24,7 @@ pub fn nodes(mut s: balaur.Session, texts: [str]) -> Vec<balaur.NodeId>
             balaur.NodeTextError.UnknownNamespace { uri } => fail NotFound { why: "$t: the server has no namespace $uri" }
         }) }
     }
-    let found = s.translate(paths) catch { e => fail NotFound { why: "$e" } }
+    let found = s.translate(paths) catch { e => fail NotFound { why: e.message() } }
     for i in 0..found.len() {
         let targets = found[i].targets ?? []
         if targets.len() == 0 { fail NotFound { why: "${texts[places[i]]}: ${found[i].status_code}" } }

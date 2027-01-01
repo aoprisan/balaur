@@ -29,7 +29,7 @@ override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocat
 | `balaur_awslc/` | `UaCrypto` layer over AWS-LC (needs `allow_ffi`) |
 | `balaur_experimental_crypto/` | `UaCrypto` in pure Blood. An unaudited experiment: never a default, a fallback or in an example. No FFI |
 | `codegen/` | generates `balaur/ua/` from the official schemas in `codegen/schemas/` |
-| `examples/` | browse, subscribe, secure |
+| `examples/` | browse, subscribe, write, call, alarms, secure; `check` reports about a device and only reads |
 | `interop/` | `simulator.py` runs asyncua against the test server; `run.sh` builds and starts reference servers, `client/` is the program that runs against them; `timing/` looks for timing leaks |
 | `docs/phase0-probe/` | throwaway AWS-LC probe, its own workspace; not part of the build |
 
@@ -47,6 +47,8 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
   `toy_socket_tests.blood` puts that server behind a socket. It stays test code: a real server would be a package of its own.
 - `TypeBook` in `records.blood` decodes structures that the server defines. Decoding is pure; `Session.learn_*` asks.
   Definitions are hostile input, too: every structure and field counts against `Limits.max_elements` (`docs/types.md`).
+- `message()` (`messages.blood`) is for people, one line without control characters; `Show` is for developers and can hold text from the server.
+- `events.blood` makes the filters and reads the events, `alarms.blood` is Part 9 on top: `AlarmBook` is pure, and says itself when it's incomplete.
 - `Feed` in `subscription.blood` holds a session's subscriptions, and `Sequencer` (pure) the order of their
   messages. Every sequence number leaves it as a message or as lost.
 
@@ -75,7 +77,7 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 
 ## Out of scope
 
-Server side, PubSub, historical access, alarms and conditions, methods, HTTPS/WebSocket transport,
+Server side, PubSub, historical access, HTTPS/WebSocket transport,
 JSON/XML encoding, ECC policies, Basic128Rsa15, Basic256. Leave room, but don't build them.
 
 ## Commands

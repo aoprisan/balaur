@@ -41,7 +41,7 @@ test "an alarm is read from its fields, and a strange one is none" {
 }
 
 test "the book shows what a refresh showed, and what came since" {
-    let b = AlarmBook {}
+    let b = AlarmBook.new()
     b.take(a_event(a_state(1, 1, 10, 100, true))?)
     b.take(a_event(a_state(2, 2, 20, 900, true))?)
     assert b.is_incomplete() && a_severities(b) == [900, 100]
@@ -68,7 +68,7 @@ test "the book shows what a refresh showed, and what came since" {
 }
 
 test "a book has a limit, and says when it was reached" {
-    let b = AlarmBook { most: 3 }
+    let b = AlarmBook.new(3)
     b.take(a_kind(balaur.ids.REFRESH_START_EVENT_TYPE)?)
     for n in 0..5u32 { b.take(a_event(a_state(n, 1, 10, 100, true))?) }
     b.take(a_kind(balaur.ids.REFRESH_END_EVENT_TYPE)?)

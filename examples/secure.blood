@@ -59,9 +59,9 @@ priv fn run(url: str, dir: str, who: balaur.Identity)
                     .Unavailable => ". Look at the files in $dir/pki"
                     _ => ". See $dir/pki/rejected"
                 }
-                fail Stopped { why: "the server isn't trusted ($e)$hint" }
+                fail Stopped { why: "${e.message()}$hint" }
             }
-            e => fail Stopped { why: examples.text.printable("$e", 500) }
+            e => fail Stopped { why: e.message() }
         }
         std.sys.Stdio.write_out("the server's clock: ${examples.text.printable(examples.text.text_of(clock.value), 80)}\n") ?? ()
     }
