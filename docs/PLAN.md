@@ -92,7 +92,7 @@ AWS-LC stays the one to use. Results and limits: `docs/phase6.md`. Nothing was p
 
 - [x] 0.1.1: usable as a dependency; `just outside`
 - [x] 0.2.0: revocation lists (`docs/revocation.md`)
-- [x] The test server over TCP, also checked by asyncua (`docs/interop.md`). A real server stays out of scope.
+- [x] The test server over TCP, also checked by asyncua (`docs/interop.md`). A real server was out of scope; there is a proposal now: [server.md](server.md).
 - [x] Node ids and paths from text; deadband filters
 - [x] Login with a user certificate (`docs/phase5.md`)
 - [x] Structures, enumerations and option sets that the server defines (`docs/types.md`)
