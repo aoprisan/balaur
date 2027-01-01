@@ -85,7 +85,16 @@ New in 0.4.0:
 - `e.message()` says in one readable, safe line what went wrong. **Fixed:** the examples printed the server's whole answer when a login was refused.
 - The example `check` tries a device and prints a report.
 
-What may need a change in your program: a `match` on `Notice` needs the new `.Events`.
+- `SessionConfig.server_uri` says which server is expected: [phase5](docs/phase5.md).
+- **Fixed:** what three security reviews found, see [audit](docs/audit.md).
+
+What may need a change in your program or its folders:
+
+- A `match` on `Notice` needs the new `.Events`.
+- A file in the trust list's `crl` folder that can't be used is an error now (`Unavailable`), and so is a list with a signature that
+  can't be verified. Before, some were ignored. Notes can stay if they're named `*.txt` or `*.md`: [revocation](docs/revocation.md).
+- `reconnect` fails with `NotTheServer` if the server's application URI isn't the one from before. If that change was intended,
+  open a new session.
 
 New in 0.3.0:
 
