@@ -484,6 +484,10 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
                 return t_fault(balaur.status.BAD_APPLICATION_SIGNATURE_INVALID.code)
             }
         }
+        if (try q.user_identity_token.decode_as<balaur.ua.X509IdentityToken>(Limits {})) is .Ok(token) {
+            if token.certificate_data != .Some(toy_user()) { return t_fault(balaur.status.BAD_IDENTITY_TOKEN_REJECTED.code) }
+            if !toy_user_signed(t, q.user_token_signature) { return t_fault(balaur.status.BAD_USER_SIGNATURE_INVALID.code) }
+        }
         let kept: Vec<ToyAsk> = []
         for a in t.feed.asks { if a.connection == t.connection { kept.push(a.clone()) } }
         t.feed.asks = kept
@@ -632,4 +636,13 @@ priv fn toy_page(mut t: Toy, node: u64, from: u64, page: u64) -> balaur.ua.Brows
 
 priv fn toy_reference(node: u64, k: u64) -> balaur.ua.ReferenceDescription {
     balaur.ua.ReferenceDescription { node_id: ExpandedNodeId { node: NodeId.numeric(2, (node * 1000 + k).to_u32()) } }
+}
+
+/// Whether `toy_user` signed the server's certificate and its last nonce.
+priv fn toy_user_signed(t: Toy, proof: balaur.ua.SignatureData) -> bool {
+    let data = proof_data(t.config.certificate, t.session_nonce)
+    for p in X_POLICIES {
+        if proof.algorithm == .Some(signature_uri(p)) && proof.signature == .Some(toy_signature(p, toy_user(), data)) { return true }
+    }
+    false
 }

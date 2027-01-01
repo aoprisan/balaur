@@ -991,6 +991,29 @@ impl balaur.Structure for UserNameIdentityToken {
 }
 
 @derive(Eq, Show)
+pub struct X509IdentityToken {
+    pub policy_id: Option<str> = .None
+    pub certificate_data: Option<Vec<u8>> = .None
+}
+
+impl balaur.Codec for X509IdentityToken {
+    fn encode(x: X509IdentityToken, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.policy_id, mut e)?
+        balaur.Codec.encode(x.certificate_data, mut e)?
+    }
+    fn decode(mut d: balaur.Decoder) -> X509IdentityToken fails { balaur.DecodeError } {
+        let out = X509IdentityToken {}
+        out.policy_id = balaur.Codec.decode(mut d)?
+        out.certificate_data = balaur.Codec.decode(mut d)?
+        out
+    }
+}
+
+impl balaur.Structure for X509IdentityToken {
+    fn binary_id() -> u32 { 327 }
+}
+
+@derive(Eq, Show)
 pub struct ViewDescription {
     pub view_id: balaur.NodeId = balaur.NodeId {}
     pub timestamp: balaur.DateTime = balaur.DATE_TIME_MIN

@@ -79,6 +79,8 @@ priv layer ToyCrypto(move own: Vec<u8>): UaCrypto {
     fn asymmetric_verify(policy: SecurityPolicy, certificate: [u8], data: [u8], signature: [u8]) fails { CryptoError } {
         if signature.to_vec() != toy_signature(policy, certificate, data) { fail .Failed }
     }
+    fn user_certificate() -> Vec<u8> fails { CryptoError } { toy_user() }
+    fn user_sign(policy: SecurityPolicy, data: [u8]) -> Vec<u8> fails { CryptoError } { toy_signature(policy, toy_user(), data) }
     fn asymmetric_encrypt(policy: SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
         toy_blocks(policy, certificate, plain)
     }
@@ -100,4 +102,6 @@ priv layer ToyCrypto(move own: Vec<u8>): UaCrypto {
 }
 
 priv fn toy_client() -> Vec<u8> { toy_certificate("client", 256) }
+/// Another size than the client's.
+priv fn toy_user() -> Vec<u8> { toy_certificate("user", 384) }
 priv fn toy_server() -> Vec<u8> { toy_certificate("server", 256) }

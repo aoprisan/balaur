@@ -2,7 +2,8 @@
 ///
 /// `experimental` after DIR takes `balaur_experimental_crypto` instead of AWS-LC, to try it out.
 ///
-/// DIR has `own.pem` and `own.key`, the client's certificate and key, and `pki`, its trust list.
+/// DIR has `own.pem` and `own.key`, the client's certificate and key, and `pki`, its trust list. For `secure` it
+/// also has the same for two users: `user`, whom the server knows, and `stranger`.
 namespace interop_client
 
 /// In the server's configuration.
@@ -13,18 +14,18 @@ priv fn user(password: str) -> balaur.Identity {
     .UserName { name: USER.clone(), password: balaur.Password.new(std.bytes.of_str(password)) }
 }
 
-priv fn load(dir: str) -> balaur_awslc.Identity needs { std.sys.Fs, balaur_awslc.Sys } fails { Broken } {
-    let certificate = std.sys.Fs.read("$dir/own.pem") catch { e => fail broken("own.pem", "$e") }
-    let text = std.sys.Fs.read("$dir/own.key") catch { e => fail broken("own.key", "$e") }
-    let key = balaur_awslc.PrivateKey.parse(text) catch { e => fail broken("own.key", "$e") }
-    balaur_awslc.Identity.new(certificate, key) catch { e => fail broken("own.pem", "$e") }
+priv fn load(dir: str, name: str) -> balaur_awslc.Identity needs { std.sys.Fs, balaur_awslc.Sys } fails { Broken } {
+    let certificate = std.sys.Fs.read("$dir/$name.pem") catch { e => fail broken("$name.pem", "$e") }
+    let text = std.sys.Fs.read("$dir/$name.key") catch { e => fail broken("$name.key", "$e") }
+    let key = balaur_awslc.PrivateKey.parse(text) catch { e => fail broken("$name.key", "$e") }
+    balaur_awslc.Identity.new(certificate, key) catch { e => fail broken("$name.pem", "$e") }
 }
 
-priv fn load_experimental(dir: str) -> balaur_experimental_crypto.Identity needs { std.sys.Fs } fails { Broken } {
-    let certificate = std.sys.Fs.read("$dir/own.pem") catch { e => fail broken("own.pem", "$e") }
-    let text = std.sys.Fs.read("$dir/own.key") catch { e => fail broken("own.key", "$e") }
-    let key = balaur_experimental_crypto.PrivateKey.parse(text) catch { e => fail broken("own.key", "$e") }
-    balaur_experimental_crypto.Identity.new(certificate, key) catch { e => fail broken("own.pem", "$e") }
+priv fn load_experimental(dir: str, name: str) -> balaur_experimental_crypto.Identity needs { std.sys.Fs } fails { Broken } {
+    let certificate = std.sys.Fs.read("$dir/$name.pem") catch { e => fail broken("$name.pem", "$e") }
+    let text = std.sys.Fs.read("$dir/$name.key") catch { e => fail broken("$name.key", "$e") }
+    let key = balaur_experimental_crypto.PrivateKey.parse(text) catch { e => fail broken("$name.key", "$e") }
+    balaur_experimental_crypto.Identity.new(certificate, key) catch { e => fail broken("$name.pem", "$e") }
 }
 
 /// `args` as on the command line.
@@ -35,17 +36,25 @@ priv fn run_secured(args: [str])
     if url == "openssl" {
         if part == "make" { make_files(extra, dir)? }
         if experimental {
-            provide { balaur_experimental_crypto.Pure(load_experimental(dir)?) } { use_files(part, dir)? }
+            provide { balaur_experimental_crypto.Pure(load_experimental(dir, "own")?) } { use_files(part, dir)? }
         } else {
-            provide { balaur_awslc.AwsLc(load(dir)?) } { use_files(part, dir)? }
+            provide { balaur_awslc.AwsLc(load(dir, "own")?) } { use_files(part, dir)? }
         }
         return
     }
     if experimental {
         say("EXPERIMENTAL cryptography in pure Blood")
-        provide { balaur_experimental_crypto.Pure(load_experimental(dir)?) } { run_with(args)? }
+        provide { balaur_experimental_crypto.Pure(load_experimental(dir, "own")?) } { run_with(args)? }
+        if part == "secure" { for name in USERS {
+            let both = load_experimental(dir, "own")?.with_user(load_experimental(dir, name)?)
+            provide { balaur_experimental_crypto.Pure(both) } { exercise_certificate(args, name)? }
+        } }
     } else {
-        provide { balaur_awslc.AwsLc(load(dir)?) } { run_with(args)? }
+        provide { balaur_awslc.AwsLc(load(dir, "own")?) } { run_with(args)? }
+        if part == "secure" { for name in USERS {
+            let both = load(dir, "own")?.with_user(load(dir, name)?)
+            provide { balaur_awslc.AwsLc(both) } { exercise_certificate(args, name)? }
+        } }
     }
 }
 
@@ -132,6 +141,40 @@ priv fn exercise_security(url: str, level: str, dir: str, best: balaur.SessionCo
     calmer.channel.lifetime_ms = 10_000
     let fate = exercise_subscriptions(url, level, Access { config: calmer, who: user(PASSWORD) })?
     say("TransferSubscriptions: ${if fate == .Transferred { "accepted" } else { "not used, $fate" }}")
+}
+
+priv const USERS: [str; 2] = ["user", "stranger"]
+
+/// Logs in with a certificate. The server is trusted by now.
+priv fn exercise_certificate(args: [str], name: str)
+    needs { balaur.Link, balaur.UaCrypto, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Broken } {
+    let (url, level, dir) = (args[0].clone(), args[2].clone(), args[3].clone())
+    let own = balaur.UaCrypto.certificate() catch { e => fail broken("own.pem", "$e") }
+    let uri = balaur_certs.application_uri(own) catch { e => fail broken("own.pem", "$e") }
+    provide { balaur_certs.Folder("$dir/pki", balaur_certs.Strictness {}) } {
+        if name == "stranger" {
+            let e = failure(url, .Certificate, secured(.Basic256Sha256, .SignAndEncrypt, uri))
+            say("an unknown user's certificate: ${outcome(e)}")
+            return
+        }
+        for policy in [balaur.SecurityPolicy.Basic256Sha256, .Aes128Sha256RsaOaep, .Aes256Sha256RsaPss] {
+            let s = match move (try balaur.Session.open(url, .Certificate, secured(policy, .SignAndEncrypt, uri))) {
+                .Ok(s) => move s
+                .Err(e) => {
+                    if e != .EndpointNotOffered { fail broken("$policy, user's certificate", "$e") }
+                    continue
+                }
+            }
+            let found = try find(mut s, level)
+            // Once more, with a new nonce.
+            let report = try s.reconnect(.Certificate)
+            let _ = s.close()
+            found?
+            if report is .Err(e) { fail broken("$policy, user's certificate again", "$e") }
+            say("$policy: ok, with a user's certificate")
+        }
+        say("a user's certificate without a secured channel: ${outcome(failure(url, .Certificate, balaur.SessionConfig {}))}")
+    }
 }
 
 /// The server's certificate comes from a CA that is trusted. DIR has two lists of it: one that names the

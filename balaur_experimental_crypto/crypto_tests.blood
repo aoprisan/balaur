@@ -208,6 +208,8 @@ priv layer SameNonce(move own: Identity): balaur.UaCrypto needs { std.sys.Random
     fn asymmetric_verify(policy: balaur.SecurityPolicy, certificate: [u8], data: [u8], signature: [u8]) fails { balaur.CryptoError } {
         { let c = parsed(certificate)?; rsa_verify(policy, c.modulus, c.exponent, data, signature)? }
     }
+    fn user_certificate() -> Vec<u8> fails { balaur.CryptoError } { fail .Unsupported }
+    fn user_sign(_policy: balaur.SecurityPolicy, _data: [u8]) -> Vec<u8> fails { balaur.CryptoError } { fail .Unsupported }
     fn asymmetric_encrypt(policy: balaur.SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
         { let c = parsed(certificate)?; oaep_encrypt(policy, c.modulus, c.exponent, plain)? }
     }
@@ -284,6 +286,23 @@ test "messages are read and written as asyncua does it, Aes256Sha256RsaPss" {
         for n in [2u64, 5] {
             let id = t_identity(n)?
             provide { SameNonce(id) } { t_message(n, .Aes256Sha256RsaPss)? }
+        }
+    }
+}
+
+test "a user has a certificate and a key of their own" {
+    provide { std.sys.Random.Live } {
+        let (own, user) = (t_identity(0)?, t_identity(3)?)
+        let (client_der, user_der) = (own.certificate(), user.certificate())
+        provide { Pure(own) } { assert (try balaur.UaCrypto.user_certificate()) == .Err(.Unsupported) && (try balaur.UaCrypto.user_sign(.Basic256Sha256, [1])) == .Err(.Unsupported) }
+        let both = t_identity(0)?.with_user(user)
+        provide { Pure(both) } {
+            assert balaur.UaCrypto.certificate()? == client_der && balaur.UaCrypto.user_certificate()? == user_der && client_der != user_der
+            for policy in [balaur.SecurityPolicy.Basic256Sha256, .Aes256Sha256RsaPss] {
+                let signature = balaur.UaCrypto.user_sign(policy, [1, 2])?
+                balaur.UaCrypto.asymmetric_verify(policy, user_der, [1, 2], signature)?
+                assert (try balaur.UaCrypto.asymmetric_verify(policy, client_der, [1, 2], signature)) == .Err(.Failed)
+            }
         }
     }
 }

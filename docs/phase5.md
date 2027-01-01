@@ -100,10 +100,23 @@ Not checked: timing on real hardware, memory for leftovers of keys, and any devi
 
 ## Left out
 
-- Logging in with a user certificate or an issued token.
+- Logging in with an issued token. Logging in with a user certificate came later, see below.
 - Choosing the best endpoint: the caller names policy and mode. `get_endpoints` shows what there is.
 - Linux x64 only: the package pins the AWS-LC archive for that target.
 
 ## Open points
 
 - `Identity.self_signed` makes a second copy of the private key for a moment, and it isn't wiped.
+
+## Added later: a user with a certificate
+
+`Identity.Certificate` logs in with the certificate that the `UaCrypto` layer has for the user:
+`AwsLc(own.with_user(user))`, where both are `balaur_awslc.Identity`. The key stays in the layer, like the client's.
+
+- The signature covers the server's certificate and its last nonce (Part 4, table 102), made with the policy of
+  the login, or the channel's if the login names none.
+- The spec lets a server take a certificate without a signature, with policy None. balaur doesn't log in that
+  way, because it proves nothing: `LoginNotOffered`.
+- On a channel without security the user signs only if `Trust` accepts the server's certificate. The spec asks
+  for that only before encrypting something for the server. But the signed bytes start with what the server sent, so without
+  the check anybody could choose what a user signs.

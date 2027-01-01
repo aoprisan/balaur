@@ -158,6 +158,82 @@ test "an encrypted password without a secured channel needs a trusted certificat
     }
 }
 
+/// The certificate login that the server got: the policy's id, the certificate, and how it was signed.
+priv fn y_certificate() -> Option<(str, Vec<u8>, str)> needs { ToyLog } {
+    for body in ToyLog.requests() {
+        let q = t_decoded<balaur.ua.ActivateSessionRequest>(body) ?? { continue }
+        let token = q.user_identity_token.decode_as<balaur.ua.X509IdentityToken>(Limits {}) ?? { return .None }
+        return .Some((token.policy_id ?? "", token.certificate_data ?? [], q.user_token_signature.algorithm ?? ""))
+    }
+    .None
+}
+
+test "a user logs in with a certificate, signed with the policy that the server names" {
+    let pss = SecurityPolicy.Aes256Sha256RsaPss
+    for (secured, offers, used) in [
+        (Y_SECURED, [Option<str>.None].to_vec(), Y_SECURED.0),
+        ((pss, SecurityMode.Sign), [Option<str>.Some("")].to_vec(), pss),
+        (Y_SECURED, [Option<str>.Some(pss.uri())].to_vec(), pss),
+        // Those that can't prove anything or that nobody here knows are passed over.
+        (Y_SECURED, [Option<str>.Some(SecurityPolicy.None.uri()), .Some("http://opcfoundation.org/UA/SecurityPolicy#ECC_nistP256"), .Some(pss.uri())].to_vec(), pss),
+    ] {
+        let logins: Vec<balaur.ua.UserTokenPolicy> = []
+        for o in offers { logins.push(login(.Certificate, o)) }
+        for i in 0..logins.len() { logins[i].policy_id = .Some("id$i") }
+        let config = ToyConfig { secured: .Some(secured), secured_logins: logins }
+        provide { std.sys.Clock.Test, std.sys.Net.Live, ToyCrypto(toy_client()), Trust.Toy, ToyLink(config) } {
+            assert y_open(.Certificate, y_config(secured)) is .None
+            assert y_certificate() == .Some(("id${offers.len() - 1}", toy_user(), signature_uri(used)))
+        }
+    }
+}
+
+test "a certificate login that proves nothing isn't used" {
+    for offer in [login(.Certificate, .Some(SecurityPolicy.None.uri())), login(.Certificate, .Some("urn:new")), login(.UserName, .None)] {
+        let offers: Vec<balaur.ua.UserTokenPolicy> = [offer.clone()]
+        provide { std.sys.Clock.Test, std.sys.Net.Live, ToyCrypto(toy_client()), Trust.Toy, ToyLink(ToyConfig { secured: .Some(Y_SECURED), secured_logins: offers }) } {
+            assert y_open(.Certificate, y_config(Y_SECURED)) == .Some(.LoginNotOffered)
+            assert ToyLog.requests().all({ r => t_decoded<balaur.ua.ActivateSessionRequest>(r) is .None })
+        }
+    }
+    // Without a policy of its own, the login has the channel's, and that is None here.
+    provide { std.sys.Clock.Test, std.sys.Net.Live, ToyCrypto(toy_client()), Trust.Toy, ToyLink(ToyConfig { logins: [login(.Certificate, .None)] }) } {
+        assert y_open(.Certificate, SessionConfig {}) == .Some(.LoginNotOffered)
+    }
+}
+
+test "without a secured channel a user signs only for a trusted server" {
+    let config = ToyConfig { secured: .Some(Y_SECURED), logins: [login(.Certificate, .Some(SecurityPolicy.Basic256Sha256.uri()))] }
+    for lie in [ToyLie.NoCertificate, .Nothing] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, ToyCrypto(toy_client()), Trust.Toy, ToyLink(ToyConfig { lie, ..config.clone() }) } {
+            assert y_open(.Certificate, SessionConfig {}) is .None
+            assert y_certificate() is .Some(_)
+        }
+    }
+    for lie in [ToyLie.OtherCertificate, .ShortNonce, .LongNonce] {
+        provide { std.sys.Clock.Test, std.sys.Net.Live, ToyCrypto(toy_client()), Trust.Toy, ToyLink(ToyConfig { lie, ..config.clone() }) } {
+            assert y_open(.Certificate, SessionConfig {}) == .Some(if lie == .OtherCertificate { .NotTrusted(.Untrusted) } else { .BadResponse })
+            assert y_certificate() is .None
+        }
+    }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Toy, ToyLink(config.clone()) } {
+        assert y_open(.Certificate, SessionConfig {}) == .Some(.LoginNotOffered)
+    }
+}
+
+test "a session of a user with a certificate gets over a broken connection" {
+    for ops in [[ToyOp.Cut].to_vec(), [ToyOp.Cut, .DropSession].to_vec()] {
+        let config = ToyConfig { secured: .Some(Y_SECURED), secured_logins: [login(.Certificate, .None)] }
+        provide { std.sys.Clock.Test, ToyRandom(3), std.sys.Net.Live, ToyCrypto(toy_client()), Trust.Toy, ToyLink(config) } {
+            let s = Session.open(T_URL, .Certificate, y_config(Y_SECURED))?
+            for op in ops { let _ = ToyLog.act(op) }
+            let report = try s.reconnect(.Certificate)
+            let _ = s.close()
+            assert report?.same_session == (ops.len() == 1)
+        }
+    }
+}
+
 test "passwords over 64 bytes are refused where they have to be encrypted" {
     for n in [0u64, 64, 65, 1000] {
         let config = ToyConfig { secured: .Some(Y_SECURED), secured_logins: [login(.UserName, .None)] }

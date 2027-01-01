@@ -17,7 +17,8 @@ pub enum ClientError {
     Decode(DecodeError)
     /// The response can be decoded but breaks the rules, for example with too few results.
     BadResponse
-    /// The server has no endpoint for this channel that accepts this kind of login.
+    /// The server has no endpoint for this channel that accepts this kind of login, or only with a policy that
+    /// this side doesn't have.
     LoginNotOffered
     /// The server asks for the password in clear text on a channel without encryption. The password
     /// was not sent.
@@ -64,6 +65,9 @@ pub enum Identity {
     Anonymous
     /// The password goes out encrypted, or not at all: see `ClientError.PasswordNotEncrypted`.
     UserName { name: str, password: Password }
+    /// The user's certificate that the `UaCrypto` layer has. The server gets it with a signature, and the key
+    /// stays where it is.
+    Certificate
 }
 
 @derive(Eq, Show)
@@ -281,7 +285,7 @@ priv fn begin(mut s: Session, identity: Identity) needs { Link, UaCrypto, Trust,
 
 /// Logs in, or moves the session to the channel in use. `s.nonce` is the server's last one.
 priv fn activate(mut s: Session, identity: Identity) needs { Link, UaCrypto, Trust, std.sys.Clock } fails { ClientError } {
-    let token = identity_token(s, identity)?
+    let (token, proof) = identity_token(s, identity)?
     let policy = s.config.channel.policy
     let signature = balaur.ua.SignatureData {}
     if s.connection.channel.peers is .Some(peers) {
@@ -295,6 +299,7 @@ priv fn activate(mut s: Session, identity: Identity) needs { Link, UaCrypto, Tru
         client_signature: signature,
         locale_ids: .Some(locales),
         user_identity_token: token,
+        user_token_signature: proof,
     })?
     s.nonce = activated.server_nonce ?? []
     if policy != .None && !good_nonce(s.nonce) { fail .BadResponse }
@@ -303,8 +308,8 @@ priv fn activate(mut s: Session, identity: Identity) needs { Link, UaCrypto, Tru
 /// Part 4, 5.7.2: from 32 to 128 bytes.
 priv fn good_nonce(nonce: [u8]) -> bool { nonce.len() >= 32 && nonce.len() <= 128 }
 
-/// The login for ActivateSession, by the rules of Part 4, 7.40.
-priv fn identity_token(s: Session, identity: Identity) -> ExtensionObject
+/// The login for ActivateSession and the proof that it's the user's, by the rules of Part 4, 7.40.
+priv fn identity_token(s: Session, identity: Identity) -> (ExtensionObject, balaur.ua.SignatureData)
     needs { UaCrypto, Trust, std.sys.Clock } fails { ClientError } {
     let limits = s.config.channel.limits
     match identity {
@@ -312,7 +317,8 @@ priv fn identity_token(s: Session, identity: Identity) -> ExtensionObject
             let policies = offered(.Anonymous, s.config.channel, s.endpoints)
             if policies.len() == 0 { fail .LoginNotOffered }
             let token = balaur.ua.AnonymousIdentityToken { policy_id: policies[0].policy_id.clone() }
-            ExtensionObject.from(token, limits) catch { e => fail .Channel(.Encode(e)) }
+            let out = ExtensionObject.from(token, limits) catch { e => fail .Channel(.Encode(e)) }
+            (out, balaur.ua.SignatureData {})
         }
         .UserName { name, password } => {
             let (policy, cipher) = password_policy(s.config.channel, s.endpoints)?
@@ -323,7 +329,18 @@ priv fn identity_token(s: Session, identity: Identity) -> ExtensionObject
                 token.encryption_algorithm = .Some(encryption_uri(cipher))
             }
             let out = try ExtensionObject.from(token, limits)
-            match move out { .Ok(o) => o, .Err(e) => fail .Channel(.Encode(e)) }
+            match move out { .Ok(o) => (o, balaur.ua.SignatureData {}), .Err(e) => fail .Channel(.Encode(e)) }
+        }
+        .Certificate => {
+            let (offer, policy) = certificate_policy(s.config.channel, s.endpoints)?
+            if !good_nonce(s.nonce) { fail .BadResponse }
+            let certificate = UaCrypto.user_certificate() catch { e => fail .Channel(crypto_error(e)) }
+            let token = balaur.ua.X509IdentityToken { policy_id: offer.policy_id.clone(), certificate_data: .Some(certificate) }
+            let out = ExtensionObject.from(token, limits) catch { e => fail .Channel(.Encode(e)) }
+            let server = trusted_server(s, policy)?
+            // Part 4, table 102.
+            let signed = UaCrypto.user_sign(policy, proof_data(server, s.nonce)) catch { e => fail .Channel(crypto_error(e)) }
+            (out, balaur.ua.SignatureData { algorithm: .Some(signature_uri(policy)), signature: .Some(signed) })
         }
     }
 }
@@ -333,16 +350,7 @@ priv fn hide_password(s: Session, policy: SecurityPolicy, password: Password) ->
     needs { UaCrypto, Trust, std.sys.Clock } fails { ClientError } {
     if password.bytes.len() > MAX_PASSWORD { fail .PasswordTooLong }
     if !good_nonce(s.nonce) { fail .BadResponse }
-    let certificate: Vec<u8> = []
-    if s.connection.channel.peers is .Some(peers) { certificate = peers.other.clone() } else {
-        // Without security nobody has checked the certificate yet, and it decides who can read the password.
-        let chain = s.certificate.clone()
-        // Part 4, 5.7.3.1 means the one in the CreateSession response, but open62541 leaves that out
-        // and has it only in the endpoint.
-        for e in s.endpoints { if chain.is_empty() && is_like(e, s.config.channel) { chain = (e.server_certificate ?? []).clone() } }
-        ask_trust(s.url, chain, policy, s.endpoints)?
-        certificate = leaf_of(chain) ?? { fail .BadResponse }
-    }
+    let certificate = trusted_server(s, policy)?
     let plain: Vec<u8> = []
     let length = (password.bytes.len() + s.nonce.len()).to_u32()
     for i in 0u32..4 { plain.push((length >> (8 * i)).to_u8()) }
@@ -353,6 +361,31 @@ priv fn hide_password(s: Session, policy: SecurityPolicy, password: Password) ->
     let hidden = try UaCrypto.asymmetric_encrypt(policy, certificate, plain)
     wipe(mut plain)
     match move hidden { .Ok(x) => x, .Err(e) => fail .Channel(crypto_error(e)) }
+}
+
+/// The server's certificate, without its chain.
+priv fn trusted_server(s: Session, policy: SecurityPolicy) -> Vec<u8> needs { Trust, std.sys.Clock } fails { ClientError } {
+    if s.connection.channel.peers is .Some(peers) { return peers.other.clone() }
+    // Without security nobody has checked the certificate yet. It decides who can read a password, and a user
+    // shouldn't sign what just anybody sends.
+    let chain = s.certificate.clone()
+    // Part 4, 5.7.3.1 means the one in the CreateSession response, but open62541 leaves that out
+    // and has it only in the endpoint.
+    for e in s.endpoints { if chain.is_empty() && is_like(e, s.config.channel) { chain = (e.server_certificate ?? []).clone() } }
+    ask_trust(s.url, chain, policy, s.endpoints)?
+    leaf_of(chain) ?? { fail .BadResponse }
+}
+
+/// How to log in with a certificate: with the first policy that can sign here. A certificate without a
+/// signature proves nothing, so policy None doesn't count.
+priv fn certificate_policy(channel: ChannelConfig, endpoints: [balaur.ua.EndpointDescription])
+    -> (balaur.ua.UserTokenPolicy, SecurityPolicy) needs { UaCrypto } fails { ClientError } {
+    for p in offered(.Certificate, channel, endpoints) {
+        let own = p.security_policy_uri ?? ""
+        let policy = policy_of(if own.is_empty() { channel.policy.uri() } else { own })
+        if policy is .Some(known) && known != .None && (try UaCrypto.check_policy(known)) is .Ok(_) { return (p.clone(), known) }
+    }
+    fail .LoginNotOffered
 }
 
 /// The logins of one kind on endpoints like the one in use.

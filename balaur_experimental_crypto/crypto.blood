@@ -12,6 +12,8 @@ priv const MAX_DATA: u64 = 1 << 30
 pub struct Identity {
     priv certificate: Vec<u8>
     priv key: PrivateKey
+    /// None or one.
+    priv user: Vec<Identity> = []
 }
 
 impl std.Show for Identity {
@@ -37,7 +39,17 @@ pub fn Identity.new(certificate: [u8], move key: PrivateKey) -> Identity fails {
 
 pub fn Identity.certificate(i: Identity) -> Vec<u8> { i.certificate.clone() }
 
-pub fn Identity.wipe(mut i: Identity) { i.key.wipe() }
+/// The client together with a user who logs in with a certificate (`balaur.Identity.Certificate`). Such a user
+/// is made with `Identity.new`, like the client.
+pub fn Identity.with_user(move own: Identity, move user: Identity) -> Identity {
+    let Identity { certificate, key, .. } = move own
+    Identity { certificate, key, user: [user] }
+}
+
+pub fn Identity.wipe(mut i: Identity) {
+    i.key.wipe()
+    for k in 0..i.user.len() { i.user[k].wipe() }
+}
 
 /// All three RSA policies, with `own` as the client. EXPERIMENTAL AND UNAUDITED: use `balaur_awslc.AwsLc`.
 pub layer Pure(move own: Identity): balaur.UaCrypto needs { std.sys.Random } {
@@ -56,6 +68,14 @@ pub layer Pure(move own: Identity): balaur.UaCrypto needs { std.sys.Random } {
     fn asymmetric_verify(policy: balaur.SecurityPolicy, certificate: [u8], data: [u8], signature: [u8]) fails { balaur.CryptoError } {
         let c = parsed(certificate)?
         rsa_verify(policy, c.modulus, c.exponent, data, signature)?
+    }
+    fn user_certificate() -> Vec<u8> fails { balaur.CryptoError } {
+        if own.user.len() == 0 { fail .Unsupported }
+        own.user[0].certificate.clone()
+    }
+    fn user_sign(policy: balaur.SecurityPolicy, data: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
+        if own.user.len() == 0 { fail .Unsupported }
+        rsa_sign(policy, own.user[0].key, data)?
     }
     fn asymmetric_encrypt(policy: balaur.SecurityPolicy, certificate: [u8], plain: [u8]) -> Vec<u8> fails { balaur.CryptoError } {
         let c = parsed(certificate)?
