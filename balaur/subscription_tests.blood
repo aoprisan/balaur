@@ -317,6 +317,53 @@ test "items are created, changed and deleted in parts" {
     }
 }
 
+/// The numbers that one item reports until nothing comes for 1.5 s.
+priv fn numbers(mut s: Session, handle: u32, ms: u64) -> Vec<u32> needs { Link, UaCrypto, std.sys.Clock } fails { ClientError } {
+    let out: Vec<u32> = []
+    let until = std.sys.Clock.now() + ms * T_MS
+    while std.sys.Clock.now() < until {
+        let .Some(.Data(d)) = s.next_notice(100)? else { continue }
+        for v in d.values { if v.handle == handle && v.value.value is .UInt32(n) { out.push(n) } }
+    }
+    out
+}
+
+test "single items are paused, and a new subscription keeps that" {
+    let limits = OperationLimits { monitored_items: 2 }
+    provide { std.sys.Clock.Test, ToyRandom(7), std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 500, limits }) } {
+        let s = Session.open(T_URL, .Anonymous, SessionConfig {})?
+        let done: Result<(), ClientError> = try {
+            let b = start(mut s, FAST, 3)?
+            let all = b.handles.clone()
+            numbers(mut s, all[0], 1000)?
+            let before = ToyLog.requests().len()
+            assert s.set_monitoring(b.key, [all[0], 999, all[1]], .Sampling)? == [StatusCode {}, balaur.status.BAD_MONITORED_ITEM_ID_INVALID, StatusCode {}]
+            assert ToyLog.requests().len() >= before + 2
+            s.set_monitoring(b.key, [all[1]], .Disabled)?
+            while s.next_notice(0)? is .Some(_) {}
+            assert numbers(mut s, all[0], 1600)?.len() == 0 && numbers(mut s, all[2], 1600)?.len() >= 3
+            s.set_monitoring(b.key, [all[0], all[1]], .Reporting)?
+            // The first kept its values, the second starts with the current one.
+            let first: Vec<u32> = []
+            let second: Vec<u32> = []
+            let .Some(.Data(d)) = s.next_notice(1000)? else { fail ClientError.BadResponse }
+            for v in d.values {
+                if v.value.value is .UInt32(n) { if v.handle == all[0] { first.push(n) } else if v.handle == all[1] { second.push(n) } }
+            }
+            assert first.len() >= 6 && second.len() <= 1 && (second.len() == 0 || second[0] == first[first.len() - 1])
+            // The server forgets everything.
+            s.set_monitoring(b.key, [all[1]], .Disabled)?
+            ToyLog.act(.Forget)
+            let r = s.reconnect(.Anonymous)?
+            assert r.subscriptions.len() == 1
+            while s.next_notice(0)? is .Some(_) {}
+            assert numbers(mut s, all[1], 1600)?.len() == 0 && numbers(mut s, all[0], 1600)?.len() >= 3
+        }
+        let _ = s.close()
+        assert done == .Ok(())
+    }
+}
+
 test "settings change, publishing stops and goes on, and a subscription ends" {
     provide { std.sys.Clock.Test, std.sys.Net.Live, UaCrypto.Unsupported, Trust.Nobody, ToyLink(ToyConfig { change_ms: 500 }) } {
         let s = Session.open(T_URL, .Anonymous, SessionConfig {})?

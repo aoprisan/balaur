@@ -14,10 +14,22 @@ priv fn stopped(e: balaur.ClientError) -> Stopped { Stopped { why: "$e" } }
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
 
-priv fn show(notice: balaur.Notice, names: Map<u32, str>) needs { std.sys.Stdio } {
+/// The values that are structures, in case their types are new.
+priv fn structures(notice: balaur.Notice) -> Vec<balaur.Variant> {
+    let out: Vec<balaur.Variant> = []
+    if notice is .Data(change) { for v in change.values { if v.value.value is .ExtensionObject(_) { out.push(v.value.value.clone()) } } }
+    out
+}
+
+priv fn text_in(book: balaur.TypeBook, v: balaur.Variant) -> str {
+    if v is .ExtensionObject(x) && (try book.decode(x, balaur.Limits {})) is .Ok(r) { return examples.text.printable(examples.text.record_text(book, r), 200) }
+    examples.text.printable(examples.text.text_of(v), 80)
+}
+
+priv fn show(notice: balaur.Notice, names: Map<u32, str>, book: balaur.TypeBook) needs { std.sys.Stdio } {
     match notice {
         .Data(change) => for v in change.values {
-            let line = "${names.get(v.handle) ?? "?"} = ${examples.text.printable(examples.text.text_of(v.value.value), 80)}"
+            let line = "${names.get(v.handle) ?? "?"} = ${text_in(book, v.value.value)}"
             if !v.value.status.is_good() { line.push("  (${v.value.status})") }
             if v.overflow { line.push("  (the server dropped values here)") }
             if change.late { line.push("  (late)") }
@@ -44,10 +56,17 @@ priv fn follow(mut s: balaur.Session, seconds: u64, texts: [str])
         names.insert(made[i].handle, texts[i].clone())
     }
 
+    let book = balaur.TypeBook.new()
+    // For servers that have no nodes for their encodings.
+    s.learn_variables(mut book, nodes) catch { e => fail stopped(e) }
     let until = std.sys.Clock.now() + seconds * 1_000_000_000
     while std.sys.Clock.now() < until {
         match (try s.next_notice(500)) {
-            .Ok(.Some(n)) => show(n, names)
+            .Ok(.Some(n)) => {
+                // If the connection broke, the next turn says so.
+                s.learn_values(mut book, structures(n)) catch { e => say("unknown types: ${examples.text.printable("$e", 200)}") }
+                show(n, names, book)
+            }
             .Ok(.None) => ()
             .Err(e) => {
                 say("connection: ${examples.text.printable("$e", 200)}")

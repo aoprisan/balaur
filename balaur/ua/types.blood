@@ -3058,3 +3058,66 @@ impl balaur.Structure for UnregisterNodesResponse {
 impl balaur.Response for UnregisterNodesResponse {
     fn header(x: UnregisterNodesResponse) -> ResponseHeader { x.response_header.clone() }
 }
+
+@derive(Eq, Show)
+pub struct SetMonitoringModeRequest {
+    pub request_header: RequestHeader = RequestHeader {}
+    pub subscription_id: u32 = 0
+    pub monitoring_mode: MonitoringMode = .Disabled
+    pub monitored_item_ids: Option<Vec<u32>> = .None
+}
+
+impl balaur.Codec for SetMonitoringModeRequest {
+    fn encode(x: SetMonitoringModeRequest, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.request_header, mut e)?
+        balaur.Codec.encode(x.subscription_id, mut e)?
+        balaur.Codec.encode(x.monitoring_mode, mut e)?
+        e.array(x.monitored_item_ids)?
+    }
+    fn decode(mut d: balaur.Decoder) -> SetMonitoringModeRequest fails { balaur.DecodeError } {
+        let out = SetMonitoringModeRequest {}
+        out.request_header = balaur.Codec.decode(mut d)?
+        out.subscription_id = balaur.Codec.decode(mut d)?
+        out.monitoring_mode = balaur.Codec.decode(mut d)?
+        out.monitored_item_ids = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for SetMonitoringModeRequest {
+    fn binary_id() -> u32 { 769 }
+}
+
+impl balaur.Request for SetMonitoringModeRequest {
+    fn set_header(mut x: SetMonitoringModeRequest, move h: RequestHeader) { x.request_header = h }
+}
+
+@derive(Eq, Show)
+pub struct SetMonitoringModeResponse {
+    pub response_header: ResponseHeader = ResponseHeader {}
+    pub results: Option<Vec<balaur.StatusCode>> = .None
+    pub diagnostic_infos: Option<Vec<balaur.DiagnosticInfo>> = .None
+}
+
+impl balaur.Codec for SetMonitoringModeResponse {
+    fn encode(x: SetMonitoringModeResponse, mut e: balaur.Encoder) fails { balaur.EncodeError } {
+        balaur.Codec.encode(x.response_header, mut e)?
+        e.array(x.results)?
+        e.array(x.diagnostic_infos)?
+    }
+    fn decode(mut d: balaur.Decoder) -> SetMonitoringModeResponse fails { balaur.DecodeError } {
+        let out = SetMonitoringModeResponse {}
+        out.response_header = balaur.Codec.decode(mut d)?
+        out.results = d.array()?
+        out.diagnostic_infos = d.array()?
+        out
+    }
+}
+
+impl balaur.Structure for SetMonitoringModeResponse {
+    fn binary_id() -> u32 { 772 }
+}
+
+impl balaur.Response for SetMonitoringModeResponse {
+    fn header(x: SetMonitoringModeResponse) -> ResponseHeader { x.response_header.clone() }
+}

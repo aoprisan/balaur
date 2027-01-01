@@ -45,6 +45,7 @@ priv struct ToyItem {
     priv node: NodeId
     priv size: u64
     priv oldest: bool
+    priv mode: balaur.ua.MonitoringMode
     priv queue: Vec<DataValue>
 }
 
@@ -139,6 +140,7 @@ priv fn toy_advance(mut t: Toy, now: u64) {
 }
 
 priv fn toy_sample(mut i: ToyItem, counter: u32) {
+    if i.mode == .Disabled { return }
     let value = DataValue { value: .UInt32(counter) }
     if i.queue.len() == i.size {
         if i.oldest { i.queue.drop_front(1) } else { i.queue.truncate(i.size - 1) }
@@ -149,7 +151,7 @@ priv fn toy_sample(mut i: ToyItem, counter: u32) {
     i.queue.push(value)
 }
 
-priv fn toy_ready(x: ToySub) -> bool { x.status is .Some(_) || (x.publishing && x.items.any({ i => i.queue.len() > 0 })) }
+priv fn toy_ready(x: ToySub) -> bool { x.status is .Some(_) || (x.publishing && x.items.any({ i => i.mode == .Reporting && i.queue.len() > 0 })) }
 
 priv fn toy_timer(mut t: Toy, i: u64, at: u64) {
     t.feed.subs[i].next_at = at + t.feed.subs[i].interval
@@ -218,7 +220,7 @@ priv fn toy_send(mut t: Toy, i: u64, at: u64) {
 priv fn toy_collect(mut x: ToySub) -> Vec<balaur.ua.MonitoredItemNotification> {
     let out: Vec<balaur.ua.MonitoredItemNotification> = []
     for k in 0..x.items.len() {
-        while x.items[k].queue.len() > 0 && (x.max == 0 || out.len() < x.max) {
+        while x.items[k].mode == .Reporting && x.items[k].queue.len() > 0 && (x.max == 0 || out.len() < x.max) {
             let value = x.items[k].queue.remove(0) ?? { break }
             out.push(balaur.ua.MonitoredItemNotification { client_handle: x.items[k].handle, value })
         }
@@ -369,7 +371,7 @@ priv fn toy_subscription_answer(mut t: Toy, now: u64, body: [u8], move header: b
             let size = std.num.max<u32>(p.queue_size, 1)
             t.feed.subs[i].items.push(ToyItem {
                 id: t.feed.last_id, handle: p.client_handle, node: x.item_to_monitor.node_id.clone(), size: size.to_u64(), oldest: p.discard_oldest,
-                queue: [DataValue { value: .UInt32(t.feed.counter) }],
+                mode: x.monitoring_mode, queue: if x.monitoring_mode == .Disabled { [] } else { [DataValue { value: .UInt32(t.feed.counter) }] },
             })
             results.push(balaur.ua.MonitoredItemCreateResult {
                 monitored_item_id: t.feed.last_id, revised_sampling_interval: 100.0, revised_queue_size: size,
@@ -395,6 +397,21 @@ priv fn toy_subscription_answer(mut t: Toy, now: u64, body: [u8], move header: b
         }
         shorten(mut results, m)
         return .Some(t_encoded(balaur.ua.ModifyMonitoredItemsResponse { response_header: header, results: .Some(results) }))
+    }
+    if t_decoded<balaur.ua.SetMonitoringModeRequest>(body) is .Some(q) {
+        let i = match move toy_own(t, q.request_header, q.subscription_id) { .Ok(i) => i, .Err(e) => return .Some(e) }
+        let ids = q.monitored_item_ids ?? []
+        if too_many(t.config.limits.monitored_items, ids.len()) { return .Some(refused) }
+        let results: Vec<StatusCode> = []
+        for id in ids {
+            let k = t.feed.subs[i].items.find_index({ y => y.id == id }) ?? { results.push(balaur.status.BAD_MONITORED_ITEM_ID_INVALID); continue }
+            let off = t.feed.subs[i].items[k].mode == .Disabled
+            t.feed.subs[i].items[k].mode = q.monitoring_mode
+            if q.monitoring_mode == .Disabled { t.feed.subs[i].items[k].queue = [] } else if off { toy_sample(mut t.feed.subs[i].items[k], t.feed.counter) }
+            results.push(StatusCode {})
+        }
+        shorten(mut results, m)
+        return .Some(t_encoded(balaur.ua.SetMonitoringModeResponse { response_header: header, results: .Some(results) }))
     }
     if t_decoded<balaur.ua.DeleteMonitoredItemsRequest>(body) is .Some(q) {
         let i = match move toy_own(t, q.request_header, q.subscription_id) { .Ok(i) => i, .Err(e) => return .Some(e) }
