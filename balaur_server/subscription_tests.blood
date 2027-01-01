@@ -41,7 +41,7 @@ priv fn t_heard(mut c: balaur.Session, ms: u32) -> str needs { balaur.Link, bala
 priv fn t_speed(x: f64) needs { Values } { Values.set(t_id("Speed"), .Double(x)) }
 
 test "changes arrive, in order, and nothing when nothing changes" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
         provide { ServerLink(t_server(t_config())?) } {
             let c = t_open()?
             defer c.close()
@@ -63,7 +63,7 @@ test "changes arrive, in order, and nothing when nothing changes" {
 }
 
 test "a full queue says so, and a disabled item starts anew" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
         provide { ServerLink(t_server(t_config())?) } {
             let c = t_open()?
             defer c.close()
@@ -105,7 +105,7 @@ test "a full queue says so, and a disabled item starts anew" {
 }
 
 test "filters decide what is news" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
         provide { ServerLink(t_server(t_config())?) } {
             let c = t_open()?
             defer c.close()
@@ -164,7 +164,7 @@ test "news by trigger and deadband" {
 }
 
 test "after a broken connection everything that was sent comes again" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
         provide { ServerLink(t_server(t_config())?) } {
             let c = t_open()?
             defer c.close()
@@ -193,7 +193,7 @@ test "after a broken connection everything that was sent comes again" {
 }
 
 test "a subscription outlives its session, for the same user" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory(), Methods.None } {
         provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
             let server_config = t_secure_config()
             server_config.min_session_timeout_ms = 1000
@@ -227,7 +227,7 @@ test "a subscription outlives its session, for the same user" {
 }
 
 test "without security nobody could take over an anonymous subscription, so it ends with its session" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
         let server_config = t_config()
         server_config.min_session_timeout_ms = 1000
         provide { ServerLink(t_server(server_config)?) } {
@@ -249,7 +249,7 @@ test "without security nobody could take over an anonymous subscription, so it e
 }
 
 test "values that are large, many or too much" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Methods.None } {
         provide { ServerLink(t_server(t_config())?) } {
             let config = balaur.SessionConfig {}
             config.channel.limits.max_message = 20_000
@@ -298,7 +298,7 @@ priv struct Raw {
 priv const T_MS: u64 = 1_000_000
 
 /// Sends a request, and gives the number of it and the answer, unless that comes later.
-priv fn r_ask<T: balaur.Codec + balaur.Structure>(mut r: Raw, x: T) -> Vec<u8> needs { Nodes, std.sys.Random } fails { balaur.EncodeError } {
+priv fn r_ask<T: balaur.Codec + balaur.Structure>(mut r: Raw, x: T) -> Vec<u8> needs { Methods, Nodes, std.sys.Random } fails { balaur.EncodeError } {
     provide { balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody } {
         r.request += 1
         r.s.fate = .Now
@@ -311,7 +311,7 @@ priv fn r_ask<T: balaur.Codec + balaur.Structure>(mut r: Raw, x: T) -> Vec<u8> n
 priv fn r_collect(mut r: Raw) { while r.s.ready.pop_front() is .Some(x) { r.late.push((x.request, x.body.clone())) } }
 
 /// Lets time pass, in steps of 10 ms.
-priv fn r_pass(mut r: Raw, ms: u64) needs { Nodes } {
+priv fn r_pass(mut r: Raw, ms: u64) needs { Methods, Nodes } {
     for _ in 0..ms / 10 {
         r.ns += 10 * T_MS
         run_subscriptions(mut r.s, balaur.Now { ns: r.ns })
@@ -326,7 +326,7 @@ priv fn r_status(body: [u8]) -> balaur.StatusCode fails { balaur.DecodeError } {
     f.response_header.service_result
 }
 
-priv fn r_new(config: ServerConfig) -> Raw needs { Nodes, std.sys.Random } fails { ConfigError, balaur.EncodeError, balaur.DecodeError } {
+priv fn r_new(config: ServerConfig) -> Raw needs { Methods, Nodes, std.sys.Random } fails { ConfigError, balaur.EncodeError, balaur.DecodeError } {
     let s = t_server(config)?
     let out: Vec<Output> = []
     t_line(mut s, mut out)
@@ -338,7 +338,7 @@ priv fn r_new(config: ServerConfig) -> Raw needs { Nodes, std.sys.Random } fails
 }
 
 priv fn r_subscribe(mut r: Raw, interval: f64, keep_alive: u32, lifetime: u32, priority: u8 = 0) -> balaur.ua.CreateSubscriptionResponse
-    needs { Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+    needs { Methods, Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
     let q = balaur.ua.CreateSubscriptionRequest {
         request_header: r_header(r), requested_publishing_interval: interval, requested_max_keep_alive_count: keep_alive, requested_lifetime_count: lifetime,
         publishing_enabled: true, priority,
@@ -346,13 +346,13 @@ priv fn r_subscribe(mut r: Raw, interval: f64, keep_alive: u32, lifetime: u32, p
     balaur.decode_message(r_ask(mut r, q)?, balaur.Limits {})?
 }
 
-priv fn r_publish(mut r: Raw, acks: Vec<(u32, u32)>, hint: u32 = 0) -> Vec<u8> needs { Nodes, std.sys.Random } fails { balaur.EncodeError } {
+priv fn r_publish(mut r: Raw, acks: Vec<(u32, u32)>, hint: u32 = 0) -> Vec<u8> needs { Methods, Nodes, std.sys.Random } fails { balaur.EncodeError } {
     let list: Vec<balaur.ua.SubscriptionAcknowledgement> = []
     for (subscription_id, sequence_number) in acks { list.push(balaur.ua.SubscriptionAcknowledgement { subscription_id, sequence_number }) }
     r_ask(mut r, balaur.ua.PublishRequest { request_header: r_header(r, hint), subscription_acknowledgements: .Some(list) })?
 }
 
-priv fn r_watch(mut r: Raw, subscription: u32, name: str) needs { Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
+priv fn r_watch(mut r: Raw, subscription: u32, name: str) needs { Methods, Nodes, std.sys.Random } fails { balaur.EncodeError, balaur.DecodeError } {
     let item = balaur.ua.MonitoredItemCreateRequest {
         item_to_monitor: balaur.ua.ReadValueId { node_id: t_id(name), attribute_id: 13 }, monitoring_mode: .Reporting,
         requested_parameters: balaur.ua.MonitoringParameters { client_handle: 1, queue_size: 5 },
@@ -368,7 +368,7 @@ priv fn r_answers(mut r: Raw) -> Vec<balaur.ua.PublishResponse> fails { balaur.D
 }
 
 test "what the client asks for is revised" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let config = t_config()
         config.max_subscriptions = 8
         let r = r_new(config)?
@@ -388,7 +388,7 @@ test "what the client asks for is revised" {
 }
 
 test "Publish requests: none without a subscription, not too many, and none for longer than the client waits" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let config = t_config()
         config.max_publish_requests = 3
         let r = r_new(config)?
@@ -419,7 +419,7 @@ test "Publish requests: none without a subscription, not too many, and none for 
 }
 
 test "messages are numbered, kept until they're acknowledged, and sent again" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let config = t_config()
         config.max_publish_requests = 2
         let r = r_new(config)?
@@ -451,7 +451,7 @@ test "messages are numbered, kept until they're acknowledged, and sent again" {
 }
 
 test "no response is longer than the session's client takes" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let r = r_new(t_config())?
         r.s.sessions[0].max_response = 9000
         // Another session on the same connection has nothing to do with it.
@@ -471,7 +471,7 @@ test "no response is longer than the session's client takes" {
 }
 
 test "nobody asks, and the subscription says goodbye" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let r = r_new(t_config())?
         let id = r_subscribe(mut r, 100.0, 1, 5)?.subscription_id
         r_pass(mut r, 490)
@@ -489,7 +489,7 @@ test "nobody asks, and the subscription says goodbye" {
 }
 
 test "the one with the higher priority goes first, and equals take turns" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let r = r_new(t_config())?
         let ids: Vec<u32> = []
         for p in [1u8, 7, 7] { ids.push(r_subscribe(mut r, 100.0, 1, 1000, p)?.subscription_id) }
@@ -511,7 +511,7 @@ test "the one with the higher priority goes first, and equals take turns" {
 }
 
 test "limits on items" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let config = t_config()
         config.max_items = 3
         config.max_all_items = 4
@@ -537,7 +537,7 @@ test "limits on items" {
 }
 
 test "values that wait have a limit in bytes, and the last one stays" {
-    provide { std.sys.Clock.Test, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Methods.None } {
         let config = t_config()
         config.max_queued_bytes = 10_000
         let r = r_new(config)?

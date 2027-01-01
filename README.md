@@ -13,7 +13,7 @@ subscribes, calls methods, follows events and alarms, and reconnects. Unknown se
 [phase2](docs/phase2.md), [phase3](docs/phase3.md), [phase4](docs/phase4.md),
 [phase5](docs/phase5.md) and [phase6](docs/phase6.md) for what was found on the way.
 
-The server is new: sessions, browsing, reading, writing and subscriptions, unsecured or signed and encrypted, with logins. It has no methods, events
+The server is new: sessions, browsing, reading, writing and subscriptions, unsecured or signed and encrypted, with logins. It has methods, but no events
 or history. [docs/server.md](docs/server.md) has what it does and what it doesn't.
 
 ## Try it
@@ -60,7 +60,7 @@ for a minute. The third tries a device without changing anything, and prints a r
 blood run examples.serve.main -- 4840
 ```
 
-A tank that fills and empties, for everybody on this computer: watch it with `examples.subscribe.main -- opc.tcp://localhost:4840 60 "ns=2;s=Tank.Level"`.
+A tank that fills and empties, for everybody on this computer. `examples.call.main -- opc.tcp://localhost:4840 /2:Tank /2:Tank/2:Fill 10` pours something in. Watch it with `examples.subscribe.main -- opc.tcp://localhost:4840 60 "ns=2;s=Tank.Level"`.
 `examples/guarded.blood` is the same with security, a trust list and a password. A program makes an `AddressSpace`, sets values, and calls `Host.turn` in a loop.
 
 ## Use it in your project
@@ -90,6 +90,14 @@ Package {
 ```
 
 v0.1.0 doesn't work as a dependency: it didn't declare the capabilities that it needs.
+
+Not released yet:
+
+- The server has methods: `AddressSpace.method` and the service `Methods`, see [server](docs/server.md).
+
+What needs a change in a program with a server: everything that provides `balaur_server.Nodes` also has to provide `balaur_server.Methods`, which is
+`balaur_server.Methods.None` if there are none, and functions that pass it on need it in their `needs`. A `match` on `NodeKind` or `SpaceError` needs the new
+`.Method` and `.TooLarge`.
 
 New in 0.5.0:
 
@@ -146,7 +154,7 @@ Structures that only the server knows: all three, with and without security, pas
 Alarms, with refreshing: asyncua and open62541, passed; acknowledging and confirming: open62541, passed.
 A restart after which the namespaces have other indices: asyncua, passed.
 
-balaur's server, with asyncua 3.0.1, open62541 1.5.11, Eclipse Milo 1.1.8 and balaur as clients: session, browse, read, write, subscribe, all three policies
+balaur's server, with asyncua 3.0.1, open62541 1.5.11, Eclipse Milo 1.1.8 and balaur as clients: session, browse, read, write, subscribe, methods, all three policies
 in both modes, anonymously, with a password and with a user's certificate: passed. The official Compliance Test Tool has never seen it.
 
 What exactly was tested: [docs/interop.md](docs/interop.md).

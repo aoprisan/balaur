@@ -3,6 +3,7 @@ import asyncio
 import sys
 
 from asyncua import Client, ua
+from asyncua.common.methods import call_method_with_variants
 
 
 def nid(name):
@@ -80,6 +81,26 @@ async def main(url):
         [got] = await client.uaclient.read(ua.ReadParameters(NodesToRead=[part]))
         assert got.Value.Value == [[50, 6]], got
         print("  asyncua, read and write, with types, matrices and ranges: ok")
+
+        numbers = client.get_node(nid("numbers"))
+        async def call(method, *values, parent=numbers):
+            return [x.Value for x in await call_method_with_variants(parent, nid(method), [ua.Variant(v, ua.VariantType.Int32) for v in values])]
+
+        assert await call("add", 40, 2) == [42]
+        add = client.get_node(nid("add"))
+        assert await add.read_node_class() == ua.NodeClass.Method and {(await m.read_browse_name()).Name for m in await numbers.get_methods()} == {"add", "divide", "locked"}
+        inputs = await (await add.get_child_from_string("/0:InputArguments")).read_value()
+        assert [(a.Name, a.DataType, a.ValueRank) for a in inputs] == [(n, ua.NodeId(ua.ObjectIds.Int32), -1) for n in "ab"], inputs
+        await refused(ua.uaerrors.BadArgumentsMissing, call("add"))
+        await refused(ua.uaerrors.BadTooManyArguments, call("add", 1, 1, 1))
+        await refused(ua.uaerrors.BadNotExecutable, call("locked"))
+        await refused(ua.uaerrors.BadMethodInvalid, call("add", 1, 1, parent=client.nodes.server))
+        for values, status in [((1.0, "x"), ua.StatusCodes.BadTypeMismatch), ((1.0, 0.0), ua.StatusCodes.BadOutOfRange)]:
+            what = ua.CallMethodRequest(nid("numbers"), nid("divide"), [ua.Variant.from_python(v) for v in values])
+            [result] = await client.uaclient.call([what])
+            assert result.StatusCode.value == ua.StatusCodes.BadInvalidArgument
+            assert [x.value for x in result.InputArgumentResults] == [0, status], result
+        print("  asyncua, methods: ok")
 
         nodes = [client.get_node(ua.NodeId(i, 1)) for i in range(1, 1001)]
         assert await client.read_values(nodes) == list(range(1, 1001))

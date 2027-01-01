@@ -9,7 +9,7 @@ priv const URI: str = "urn:localhost:balaur:interop:server"
 priv struct Broken { priv why: str }
 
 /// Objects/Numbers with Level (Int32), Series (Int32[1000]), Speed (Double), Matrix (Int32[2,3]), Name (String, read-only), and Many with 3000 variables.
-/// In the namespace of the server itself, as the other servers here have it.
+/// Its methods are add, divide, and locked, which nobody can call. In the namespace of the server itself, as the other servers here have it.
 priv fn space() -> balaur_server.AddressSpace needs { balaur_server.Values } fails { balaur_server.SpaceError, balaur.EncodeError } {
     let s = balaur_server.AddressSpace.new(URI)
     let id = balaur.NodeId.text(1, "numbers")
@@ -27,6 +27,17 @@ priv fn space() -> balaur_server.AddressSpace needs { balaur_server.Values } fai
     balaur_server.Values.set(balaur.NodeId.text(1, "matrix"), balaur.Variant.matrix(.Int32(.Some([1, 2, 3, 4, 5, 6])), [2, 3])?)
     s.variable(numbers, balaur.NodeId.text(1, "name"), "Name", balaur_server.VariableInfo { data_type: balaur.NodeId.numeric(0, 12) })?
     balaur_server.Values.set(balaur.NodeId.text(1, "name"), .Text(.Some("Zählwerk")))
+    let int32 = balaur.NodeId.numeric(0, 6)
+    let double = balaur.NodeId.numeric(0, 11)
+    s.method(numbers, balaur.NodeId.text(1, "add"), "add", balaur_server.MethodInfo {
+        inputs: [balaur_server.Parameter { name: "a", data_type: int32.clone() }, balaur_server.Parameter { name: "b", data_type: int32.clone() }],
+        outputs: [balaur_server.Parameter { name: "sum", data_type: int32 }],
+    })?
+    s.method(numbers, balaur.NodeId.text(1, "divide"), "divide", balaur_server.MethodInfo {
+        inputs: [balaur_server.Parameter { name: "a", data_type: double.clone() }, balaur_server.Parameter { name: "b", data_type: double.clone(), description: "not 0" }],
+        outputs: [balaur_server.Parameter { name: "quotient", data_type: double }],
+    })?
+    s.method(numbers, balaur.NodeId.text(1, "locked"), "locked", balaur_server.MethodInfo { executable: false })?
     let many = s.folder(numbers, balaur.NodeId.text(1, "many"), "Many")?
     for i in 1..3001u32 {
         let node = balaur.NodeId.numeric(1, i)
@@ -36,7 +47,7 @@ priv fn space() -> balaur_server.AddressSpace needs { balaur_server.Values } fai
     s
 }
 
-priv fn run(port: u16, secured: bool) needs { balaur.UaCrypto, balaur.Trust, balaur_server.Nodes, balaur_server.Users, balaur_server.Values, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
+priv fn run(port: u16, secured: bool) needs { balaur.UaCrypto, balaur.Trust, balaur_server.Methods, balaur_server.Nodes, balaur_server.Users, balaur_server.Values, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Broken } {
     let config = balaur_server.ServerConfig {
         application_uri: URI, product_uri: "urn:balaur", name: "balaur",
         urls: ["opc.tcp://127.0.0.1:$port", "opc.tcp://localhost:$port"], unsecured: true, anonymous: true,
@@ -60,6 +71,22 @@ priv fn run(port: u16, secured: bool) needs { balaur.UaCrypto, balaur.Trust, bal
     while true { host.turn(mut server, 1_000_000_000) catch { e => fail Broken { why: "sockets: ${e.kind.message()}" } } }
 }
 
+priv layer Sums: balaur_server.Methods {
+    fn call(_caller: balaur_server.Caller, _object: balaur.NodeId, _method: balaur.NodeId, arguments: [balaur.Variant]) -> Vec<balaur.Variant>
+        fails { balaur_server.MethodError } {
+        if arguments.len() == 2 && arguments[0] is .Int32(a) && arguments[1] is .Int32(b) {
+            let sum = a.to_i64() + b.to_i64()
+            if sum > std.i32.MAX.to_i64() || sum < std.i32.MIN.to_i64() { fail .Arguments([balaur.status.BAD_OUT_OF_RANGE, balaur.status.BAD_OUT_OF_RANGE]) }
+            return [.Int32(sum.to_i32())]
+        }
+        if arguments.len() == 2 && arguments[0] is .Double(a) && arguments[1] is .Double(b) {
+            if b == 0.0 { fail .Arguments([balaur.StatusCode {}, balaur.status.BAD_OUT_OF_RANGE]) }
+            return [.Double(a / b)]
+        }
+        fail .Status(balaur.status.BAD_NOT_IMPLEMENTED)
+    }
+}
+
 /// The same user as on the other servers.
 priv layer Known(move dir: str): balaur_server.Users needs { std.sys.Clock, std.sys.Fs } {
     fn password(name: str, password: balaur.Password) -> bool { name == "user" && password.matches(std.bytes.of_str("password1")) }
@@ -79,7 +106,7 @@ priv fn load(dir: str) -> balaur_awslc.Identity needs { std.sys.Fs, balaur_awslc
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, balaur_awslc.Sys, balaur_server.Nodes.Memory() } {
+    provide { std.sys.Host, balaur_awslc.Sys, balaur_server.Nodes.Memory(), Sums } {
         let args = std.os.args()
         let port = if args.len() == 1 || args.len() == 2 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
         if port == 0 || port > 65_535 { std.sys.Stdio.eprintln("usage: server PORT [DIR]"); return 2 }

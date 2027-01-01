@@ -77,6 +77,7 @@ step channel-asyncua "$work/venv/bin/python" interop/clients/asyncua_channel.py 
 step channel-open62541 "$work/open62541_channel" "$url"
 
 step session-balaur "$work/client" "$url" services 1:Numbers/1:Level
+step methods-balaur "$work/client" "$url" methods 1:Numbers/1:Level
 step session-asyncua "$work/venv/bin/python" interop/clients/asyncua_session.py "$url"
 step session-open62541 "$work/open62541_session" "$url"
 step session-milo java -cp "$work/milo-lib/*" interop/clients/MiloSession.java "$url"

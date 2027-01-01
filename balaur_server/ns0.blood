@@ -174,9 +174,10 @@ v|3704|SoftwareCertificates||344,1,1,0|40:68|
 v|11702|MaxArrayLength||7,-1,1,|40:68|
 v|11703|MaxStringLength||7,-1,1,|40:68|
 v|12911|MaxByteStringLength||7,-1,1,|40:68|
-o|11704|OperationLimits||0|46:11705 46:11707 46:11710 46:11711 46:11712 46:11714 40:11564|
+o|11704|OperationLimits||0|46:11705 46:11707 46:11709 46:11710 46:11711 46:11712 46:11714 40:11564|
 v|11705|MaxNodesPerRead||7,-1,1,|40:68|
 v|11707|MaxNodesPerWrite||7,-1,1,|40:68|
+v|11709|MaxNodesPerMethodCall||7,-1,1,|40:68|
 v|11710|MaxNodesPerBrowse||7,-1,1,|40:68|
 v|11711|MaxNodesPerRegisterNodes||7,-1,1,|40:68|
 v|11712|MaxNodesPerTranslateBrowsePathsToNodeIds||7,-1,1,|40:68|

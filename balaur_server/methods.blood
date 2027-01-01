@@ -1,0 +1,143 @@
+/// Methods: the service that runs them, and Call (Part 4, 5.12.2).
+namespace balaur_server
+
+/// Why a method didn't work.
+@derive(Eq, Show)
+pub enum MethodError {
+    /// A bad status for the whole call.
+    Status(balaur.StatusCode)
+    /// Some arguments have the right type but a value that won't do. One status for each argument, a good one for those that are right.
+    /// `BAD_OUT_OF_RANGE` is the usual one.
+    Arguments(Vec<balaur.StatusCode>)
+    /// It didn't work, but the outputs say more, such as an error code of the device. The status has to be an uncertain one.
+    Uncertain { status: balaur.StatusCode, outputs: Vec<balaur.Variant> }
+}
+
+/// What the program's methods do. All of this runs in the server's only thread: until a method is done, everybody waits. For what takes long, start it here
+/// and show in a variable how it's going.
+pub shareable service Methods default Methods.None {
+    /// Runs a method and gives its outputs. The server has already checked that `object` has this method, that the user may call it, and that the arguments
+    /// have the number and the types that the address space says; not that their values make sense. `method` is the one in the address space that
+    /// belongs to `object`, or else the one of its type.
+    fn call(caller: Caller, object: balaur.NodeId, method: balaur.NodeId, arguments: [balaur.Variant]) -> Vec<balaur.Variant> fails { MethodError }
+    /// Whether this user may call the method.
+    fn allows(_caller: Caller, _method: balaur.NodeId) -> bool { true }
+}
+
+/// For a program without methods.
+pub layer Methods.None: Methods {
+    fn call(_caller: Caller, _object: balaur.NodeId, _method: balaur.NodeId, _arguments: [balaur.Variant]) -> Vec<balaur.Variant> fails { MethodError } {
+        fail .Status(balaur.status.BAD_NOT_IMPLEMENTED)
+    }
+    fn allows(_caller: Caller, _method: balaur.NodeId) -> bool { false }
+}
+
+/// More than the header of a response needs.
+priv const HEADER_ROOM: u64 = 64
+/// A result without lists, and what each argument adds to it at most.
+priv const RESULT_ROOM: u64 = 16
+priv const ARGUMENT_ROOM: u64 = 4
+
+/// Whether the client takes a response of this size, and the server makes it.
+priv fn has_room(s: Server, call: Call, bytes: u64) -> bool {
+    bytes <= limits_of(s).max_message && bytes <= most_for_call(s, call) && s.lines[call.line].channel.fits(bytes)
+}
+
+priv fn call_methods(mut s: Server, call: Call, q: balaur.ua.CallRequest) -> Vec<u8> needs { Methods } fails { balaur.StatusCode } {
+    let who = caller(s.sessions[active_session(mut s, call)?])
+    let calls = q.methods_to_call ?? []
+    if calls.len() == 0 { fail balaur.status.BAD_NOTHING_TO_DO }
+    if calls.len() > s.config.max_calls.to_u64() { fail balaur.status.BAD_TOO_MANY_OPERATIONS }
+    // What has run can't be taken back, so the client has to get to know about it. If not even the statuses have room, nothing runs.
+    let size = HEADER_ROOM
+    for x in calls { size += RESULT_ROOM + ARGUMENT_ROOM * (x.input_arguments ?? []).len() }
+    if !has_room(s, call, size) { fail balaur.status.BAD_RESPONSE_TOO_LARGE }
+    let results: Vec<balaur.ua.CallMethodResult> = []
+    for x in calls {
+        let result = call_one(s, who, x)
+        if result.output_arguments is .Some(_) {
+            let e = balaur.Encoder.new(limits_of(s))
+            let encoded = try balaur.Codec.encode(result, mut e)
+            if encoded is .Err(_) || !has_room(s, call, size + e.len()) { result = refused(balaur.status.BAD_RESPONSE_TOO_LARGE) } else { size += e.len() }
+        }
+        results.push(result)
+    }
+    answer(s, balaur.ua.CallResponse { response_header: good(call), results: .Some(results) })?
+}
+
+priv fn refused(status: balaur.StatusCode) -> balaur.ua.CallMethodResult { balaur.ua.CallMethodResult { status_code: status } }
+
+priv fn call_one(s: Server, who: Caller, q: balaur.ua.CallMethodRequest) -> balaur.ua.CallMethodResult needs { Methods } {
+    let at = method_at(s.space, q.object_id, q.method_id) catch { status => return refused(status) }
+    let node = s.space.nodes[at]
+    let .Method(info) = node.kind else { return refused(balaur.status.BAD_METHOD_INVALID) }
+    if !info.executable { return refused(balaur.status.BAD_NOT_EXECUTABLE) }
+    if !Methods.allows(who, node.id) { return refused(balaur.status.BAD_USER_ACCESS_DENIED) }
+    let arguments = q.input_arguments ?? []
+    if arguments.len() < info.inputs.len() { return refused(balaur.status.BAD_ARGUMENTS_MISSING) }
+    if arguments.len() > info.inputs.len() { return refused(balaur.status.BAD_TOO_MANY_ARGUMENTS) }
+    let checked: Vec<balaur.StatusCode> = []
+    for i in 0..arguments.len() {
+        let p = info.inputs[i]
+        // As for Write: a ByteString is as good as an array of Byte.
+        if p.data_type == ns0(TYPE_BYTE) && p.value_rank != -1 && arguments[i] is .ByteString(.Some(b)) { arguments[i] = balaur.Variant.array(.Byte(.Some(b.clone()))) }
+        let done = try check_parameter(s, p, arguments[i])
+        checked.push(if done is .Err(status) { status } else { balaur.StatusCode {} })
+    }
+    if checked.any({ x => x.is_bad() }) { return wrong_arguments(checked) }
+    let outputs = Methods.call(who, q.object_id, node.id, arguments) catch { e => return failed_with(s, info, arguments.len(), e) }
+    finished(s, info, balaur.StatusCode {}, outputs)
+}
+
+priv fn wrong_arguments(checked: Vec<balaur.StatusCode>) -> balaur.ua.CallMethodResult {
+    balaur.ua.CallMethodResult { status_code: balaur.status.BAD_INVALID_ARGUMENT, input_argument_results: .Some(checked.clone()) }
+}
+
+priv fn check_parameter(s: Server, p: Parameter, v: balaur.Variant) fails { balaur.StatusCode } {
+    check_type(s, VariableInfo { data_type: p.data_type.clone(), value_rank: p.value_rank, dimensions: p.dimensions.clone() }, v)?
+}
+
+/// An answer that contradicts itself is a mistake in the program, which the client can't do anything about.
+priv fn failed_with(s: Server, info: MethodInfo, given: u64, e: MethodError) -> balaur.ua.CallMethodResult {
+    match e {
+        .Status(status) => refused(if status.is_bad() { status } else { balaur.status.BAD_INTERNAL_ERROR })
+        .Arguments(list) => if list.len() == given && list.any({ x => x.is_bad() }) { wrong_arguments(list) } else { refused(balaur.status.BAD_INTERNAL_ERROR) }
+        .Uncertain { status, outputs } => if status.is_uncertain() { finished(s, info, status, outputs) } else { refused(balaur.status.BAD_INTERNAL_ERROR) }
+    }
+}
+
+/// The outputs, if they are what the address space says.
+priv fn finished(s: Server, info: MethodInfo, status: balaur.StatusCode, outputs: Vec<balaur.Variant>) -> balaur.ua.CallMethodResult {
+    if outputs.len() != info.outputs.len() { return refused(balaur.status.BAD_INTERNAL_ERROR) }
+    for i in 0..outputs.len() {
+        if (try check_parameter(s, info.outputs[i], outputs[i])) is .Err(_) { return refused(balaur.status.BAD_INTERNAL_ERROR) }
+    }
+    balaur.ua.CallMethodResult { status_code: status, output_arguments: .Some(outputs.clone()) }
+}
+
+/// The method that a client means. It can name the object's own one, or that of the object's type or of one above it.
+priv fn method_at(s: AddressSpace, object: balaur.NodeId, method: balaur.NodeId) -> u64 fails { balaur.StatusCode } {
+    let from = place(s, object) ?? { fail balaur.status.BAD_NODE_ID_UNKNOWN }
+    if !(s.nodes[from].kind is .Object { .. } | .ObjectType { .. }) { fail balaur.status.BAD_NODE_ID_INVALID }
+    let at = place(s, method) ?? { fail balaur.status.BAD_METHOD_INVALID }
+    if !(s.nodes[at].kind is .Method(_)) { fail balaur.status.BAD_METHOD_INVALID }
+    if has_method(s, from, at) { return at }
+    if s.nodes[from].kind is .ObjectType { .. } { fail balaur.status.BAD_METHOD_INVALID }
+    let above = type_of(s, from)
+    while above is .Some(t) {
+        if has_method(s, t, at) {
+            // If the object has a method of its own in its place, that one counts, with its rights.
+            for a in s.arrows[from] {
+                if a.forward && s.nodes[a.to].kind is .Method(_) && s.nodes[a.to].browse_name == s.nodes[at].browse_name && has_method(s, from, a.to) { return a.to }
+            }
+            return at
+        }
+        above = supertype(s, t)
+    }
+    fail balaur.status.BAD_METHOD_INVALID
+}
+
+/// Looks from the method's side, because an object can have very many parts.
+priv fn has_method(s: AddressSpace, object: u64, method: u64) -> bool {
+    s.arrows[method].any({ a => !a.forward && a.to == object && is_a(s, a.kind, ns0(balaur.ids.HAS_COMPONENT)) })
+}

@@ -36,7 +36,7 @@ priv fn t_try(who: balaur.Identity, config: balaur.SessionConfig) -> (Option<bal
 }
 
 test "every policy, mode and login works" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory(), Methods.None } {
         provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
             provide { ServerLink(t_secure_server(t_secure_config())?) } {
                 provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {
@@ -59,7 +59,7 @@ test "every policy, mode and login works" {
 }
 
 test "a client has to be known, and to be who it says" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory(), Methods.None } {
         provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
             provide { ServerLink(t_secure_server(t_secure_config())?) } {
                 provide { ToyCrypto(toy_certificate("stranger"), []), ToyTrust("server", .Server) } {
@@ -78,7 +78,7 @@ test "a client has to be known, and to be who it says" {
 }
 
 test "wrong logins are answered late, and five of them lock that user out for a while" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory(), Methods.None } {
         provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
             provide { ServerLink(t_secure_server(t_secure_config())?) } {
                 provide { ToyCrypto(toy_certificate("client"), toy_certificate("stranger")), ToyTrust("server", .Server) } {
@@ -109,7 +109,7 @@ test "wrong logins are answered late, and five of them lock that user out for a 
 }
 
 test "a password goes encrypted over a channel without security" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory(), Methods.None } {
         provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
             let config = t_secure_config()
             config.unsecured = true
@@ -128,7 +128,7 @@ test "a password goes encrypted over a channel without security" {
 }
 
 test "a session moves to a new channel, unless anybody could have taken it" {
-    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory() } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), Nodes.Memory(), Methods.None } {
         provide { ToyCrypto(toy_certificate("server"), []), ToyTrust("client", .Client), ToyUsers() } {
             provide { ServerLink(t_secure_server(t_secure_config())?) } {
                 provide { ToyCrypto(toy_certificate("client"), toy_certificate("user")), ToyTrust("server", .Server) } {

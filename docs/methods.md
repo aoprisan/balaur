@@ -1,5 +1,7 @@
 # Methods
 
+This is about calling them. For a server that has some, see [server](server.md), S6.
+
 ```blood
 let r = s.call_method(object, method, [.Double(2.5), .Boolean(true)])?
 if r.status_code.is_good() { /* r.output_arguments */ }

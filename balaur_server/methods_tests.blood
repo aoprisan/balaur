@@ -1,0 +1,209 @@
+/// Calling methods: what the server checks before the program runs, and what it makes of the answer.
+namespace balaur_server
+
+/// What ran, and for whom.
+priv shareable service Diary { fn entries() -> Vec<str> }
+
+priv fn m_diary() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex([]) }
+
+/// Does what its first argument says.
+priv layer Mixing(): Methods, Diary {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = m_diary()
+
+    fn entries() -> Vec<str> { seen.with_mutex { mut x => x.clone() } }
+    fn allows(_caller: Caller, method: balaur.NodeId) -> bool { method != t_id("Forbidden") }
+    fn call(caller: Caller, object: balaur.NodeId, method: balaur.NodeId, arguments: [balaur.Variant]) -> Vec<balaur.Variant> fails { MethodError } {
+        seen.with_mutex { mut x => x.push("${if caller.user == .Anonymous { "somebody" } else { "a user" }} $object $method ${arguments.len()}") }
+        if arguments.len() == 0 { return [] }
+        let speed = if arguments[0] is .Double(x) { x } else { -1.0 }
+        let good: Vec<balaur.Variant> = [arguments[0].clone(), arguments[1].clone()]
+        if speed == 2.0 { fail .Arguments([balaur.status.BAD_OUT_OF_RANGE, balaur.StatusCode {}]) }
+        if speed == 3.0 { fail .Uncertain { status: balaur.status.UNCERTAIN, outputs: good } }
+        if speed == 4.0 { fail .Status(balaur.status.BAD_NO_COMMUNICATION) }
+        // Mistakes of the program.
+        if speed == 10.0 { fail .Status(balaur.StatusCode {}) }
+        if speed == 11.0 { fail .Arguments([balaur.status.BAD_OUT_OF_RANGE]) }
+        if speed == 12.0 { fail .Arguments([balaur.StatusCode {}, balaur.StatusCode {}]) }
+        if speed == 13.0 { fail .Uncertain { status: balaur.status.BAD_TIMEOUT, outputs: good } }
+        if speed == 14.0 { return [] }
+        if speed == 15.0 { return [.Float(1.0), arguments[1].clone()] }
+        if speed == 20.0 { return [arguments[0].clone(), balaur.Variant.array(.Byte(.Some(Vec.filled(5000, 7))))] }
+        good
+    }
+}
+
+priv fn m_bytes(b: Vec<u8>) -> balaur.Variant { balaur.Variant.array(.Byte(.Some(b.clone()))) }
+
+priv fn m_mix(speed: f64) -> balaur.ua.CallMethodRequest {
+    balaur.ua.CallMethodRequest { object_id: t_id("Mixer"), method_id: t_id("Mix"), input_arguments: .Some([.Double(speed), m_bytes([1, 2])]) }
+}
+
+priv fn m_refused(status: balaur.StatusCode) -> balaur.ua.CallMethodResult { balaur.ua.CallMethodResult { status_code: status } }
+
+test "a method gets what the client sent, and the client what the method gave" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Mixing() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            assert c.limits().call == 100
+            let r = c.call_method(t_id("Mixer"), t_id("Mix"), [.Double(1.5), m_bytes([1, 2])])?
+            assert r.status_code.is_good() && r.output_arguments == .Some([.Double(1.5), m_bytes([1, 2])])
+            assert c.call_method(t_id("Mixer"), t_id("Stop"), [])?.status_code.is_good()
+            // Part 4, 5.12.2.4: a ByteString is as good as an array of Byte.
+            assert c.call_method(t_id("Mixer"), t_id("Mix"), [.Double(1.5), .ByteString(.Some([3]))])?.output_arguments == .Some([.Double(1.5), m_bytes([3])])
+            assert Diary.entries() == ["somebody ns=2;s=Mixer ns=2;s=Mix 2", "somebody ns=2;s=Mixer ns=2;s=Stop 0", "somebody ns=2;s=Mixer ns=2;s=Mix 2"]
+        }
+    }
+}
+
+test "a client can find out what a method wants" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Mixing() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            let known = c.method_signature(t_id("Mix"))?
+            assert known.inputs.len() == 2 && known.outputs.len() == 2
+            assert known.inputs[0] == balaur.ua.Argument { name: .Some("Speed"), data_type: ns0(11), value_rank: -1 }
+            assert known.inputs[1].array_dimensions == .Some([0]) && known.inputs[1].description.text == .Some("What goes in")
+            assert c.method_signature(t_id("Stop"))? == balaur.MethodSignature { inputs: [], outputs: [] }
+            let found = c.browse([balaur.children_of(t_id("Mixer"))])?
+            assert found[0].references.any({ r => r.node_id.node == t_id("Mix") && r.node_class == .Method })
+            // The server has the value, and nobody can change it.
+            let inputs = t_id("Mix.InputArguments")
+            assert t_read(mut c, inputs)?.status.is_good() && t_read(mut c, inputs, balaur.ids.ATTRIBUTE_USER_ACCESS_LEVEL)?.value == .Byte(READ)
+            assert t_write(mut c, inputs, .Empty)? == balaur.status.BAD_NOT_WRITABLE
+        }
+    }
+}
+
+test "what isn't right never reaches the program" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Mixing() } {
+        let server = t_server(t_config())?
+        server.space.method(t_id("Mixer"), t_id("Forbidden"), "Forbidden", MethodInfo {})?
+        server.space.method(t_id("Mixer"), t_id("Locked"), "Locked", MethodInfo { executable: false })?
+        provide { ServerLink(server) } {
+            let c = t_open()?
+            defer c.close()
+            for (object, method, arguments, status) in [
+                ("Nobody", "Mix", 2u64, balaur.status.BAD_NODE_ID_UNKNOWN), ("Speed", "Mix", 2, balaur.status.BAD_NODE_ID_INVALID),
+                ("Mixer", "Nobody", 2, balaur.status.BAD_METHOD_INVALID), ("Mixer", "Speed", 2, balaur.status.BAD_METHOD_INVALID), ("Many", "Mix", 2, balaur.status.BAD_METHOD_INVALID),
+                ("Mixer", "Mix", 0, balaur.status.BAD_ARGUMENTS_MISSING), ("Mixer", "Mix", 1, balaur.status.BAD_ARGUMENTS_MISSING),
+                ("Mixer", "Mix", 3, balaur.status.BAD_TOO_MANY_ARGUMENTS), ("Mixer", "Stop", 1, balaur.status.BAD_TOO_MANY_ARGUMENTS),
+                ("Mixer", "Forbidden", 0, balaur.status.BAD_USER_ACCESS_DENIED), ("Mixer", "Locked", 0, balaur.status.BAD_NOT_EXECUTABLE),
+            ] {
+                let given: Vec<balaur.Variant> = Vec.filled(arguments, balaur.Variant.Double(1.0))
+                assert c.call_method(t_id(object), t_id(method), given)? == m_refused(status)
+            }
+            let mismatch = balaur.status.BAD_TYPE_MISMATCH
+            let good = balaur.StatusCode {}
+            for (arguments, checked) in [
+                ([balaur.Variant.Float(1.0), m_bytes([])], [mismatch, good]), ([.Double(1.0), .Byte(1)], [good, mismatch]), ([.Empty, .Empty], [mismatch, mismatch]),
+            ] {
+                let r = c.call_method(t_id("Mixer"), t_id("Mix"), arguments.to_vec())?
+                assert r == balaur.ua.CallMethodResult { status_code: balaur.status.BAD_INVALID_ARGUMENT, input_argument_results: .Some(checked.to_vec()) }
+            }
+            for (method, one, user) in [("Mix", true, true), ("Forbidden", true, false), ("Locked", false, false)] {
+                assert t_read(mut c, t_id(method), balaur.ids.ATTRIBUTE_EXECUTABLE)?.value == .Boolean(one)
+                assert t_read(mut c, t_id(method), balaur.ids.ATTRIBUTE_USER_EXECUTABLE)?.value == .Boolean(user)
+            }
+            assert Diary.entries() == []
+        }
+    }
+}
+
+test "failures arrive as the method means them, and contradictions as the server's own" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Mixing() } {
+        provide { ServerLink(t_server(t_config())?) } {
+            let c = t_open()?
+            defer c.close()
+            let calls: Vec<balaur.ua.CallMethodRequest> = []
+            for n in [2.0f64, 3.0, 4.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 1.0] { calls.push(m_mix(n)) }
+            let r = c.call(calls)?
+            assert r[0] == balaur.ua.CallMethodResult { status_code: balaur.status.BAD_INVALID_ARGUMENT, input_argument_results: .Some([balaur.status.BAD_OUT_OF_RANGE, balaur.StatusCode {}]) }
+            assert r[1].status_code == balaur.status.UNCERTAIN && r[1].output_arguments == .Some([.Double(3.0), m_bytes([1, 2])])
+            assert r[2] == m_refused(balaur.status.BAD_NO_COMMUNICATION)
+            for i in 3..9 { assert r[i] == m_refused(balaur.status.BAD_INTERNAL_ERROR) }
+            assert r[9].status_code.is_good() && Diary.entries().len() == 10
+        }
+    }
+}
+
+test "objects have the methods of their type, and their own in the place of those" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Mixing() } {
+        let server = t_server(t_config())?
+        let (base, machine) = (t_id("MachineType"), t_id("PressType"))
+        let subtype = ns0(balaur.ids.HAS_SUBTYPE)
+        let component = ns0(balaur.ids.HAS_COMPONENT)
+        server.space.add(named_node(base, "MachineType", .ObjectType { is_abstract: false }), ns0(balaur.ids.BASE_OBJECT_TYPE), subtype, .None)?
+        server.space.add(named_node(machine, "PressType", .ObjectType { is_abstract: false }), base, subtype, .None)?
+        server.space.method(base, t_id("Type.Start"), "Start", MethodInfo {})?
+        for name in ["A", "B"] { server.space.add(named_node(t_id(name), name, .Object { event_notifier: 0 }), t_id("Mixer"), component, .Some(machine.clone()))? }
+        // B's own can't be called, also not by the way of the type's.
+        server.space.method(t_id("B"), t_id("B.Start"), "Start", MethodInfo { executable: false })?
+        provide { ServerLink(server) } {
+            let c = t_open()?
+            defer c.close()
+            let locked = balaur.status.BAD_NOT_EXECUTABLE
+            let (good, invalid) = (balaur.StatusCode {}, balaur.status.BAD_METHOD_INVALID)
+            for (object, method, status) in [
+                ("A", "Type.Start", good), ("B", "Type.Start", locked), ("B", "B.Start", locked), ("A", "B.Start", invalid), ("MachineType", "Type.Start", good),
+                // Only the type that defines it.
+                ("PressType", "Type.Start", invalid), ("Mixer", "Type.Start", invalid),
+            ] { assert c.call_method(t_id(object), t_id(method), [])?.status_code == status }
+            assert Diary.entries() == ["somebody ns=2;s=A ns=2;s=Type.Start 0", "somebody ns=2;s=MachineType ns=2;s=Type.Start 0"]
+        }
+    }
+}
+
+test "a client always gets to know what has run, however little it takes" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, t_random(), balaur.UaCrypto.Unsupported, balaur.Trust.Nobody, Users.Nobody, Nodes.Memory(), Mixing() } {
+        let config = t_config()
+        config.max_calls = 1000
+        config.channel.limits.max_message = 12_000
+        provide { ServerLink(t_server(config)?) } {
+            let c = t_open()?
+            defer c.close()
+            let all: Vec<balaur.ua.CallMethodRequest> = [m_mix(20.0), m_mix(20.0), m_mix(20.0), m_mix(1.0)]
+            let r = c.call(all)?
+            // The third has no room, but the fourth has.
+            assert r[0].status_code.is_good() && r[1].status_code.is_good() && r[2] == m_refused(balaur.status.BAD_RESPONSE_TOO_LARGE)
+            assert r[3].output_arguments == .Some([.Double(1.0), m_bytes([1, 2])]) && Diary.entries().len() == 4
+        }
+    }
+    // A request whose statuses alone would be too much doesn't run at all.
+    provide { std.sys.Clock.Test, t_random(), Nodes.Memory(), Mixing() } {
+        let config = h_config()
+        config.max_calls = 1000
+        let r = r_new(config)?
+        h_ready(mut r)?
+        let stop = balaur.ua.CallMethodRequest { object_id: t_id("Mixer"), method_id: t_id("Stop") }
+        for (count, most, status) in [
+            (0u64, 0u32, balaur.status.BAD_NOTHING_TO_DO), (1001, 0, balaur.status.BAD_TOO_MANY_OPERATIONS), (600, 8192, balaur.status.BAD_RESPONSE_TOO_LARGE),
+        ] {
+            for i in 0..r.s.sessions.len() { r.s.sessions[i].max_response = most.to_u64() }
+            let a = h_handle(mut r, h_bytes(balaur.ua.CallRequest { request_header: r_header(r), methods_to_call: .Some(Vec.filled(count, stop.clone())) })?)
+            assert r_status(a)? == status
+        }
+        assert Diary.entries() == []
+        let a = h_handle(mut r, h_bytes(balaur.ua.CallRequest { request_header: r_header(r), methods_to_call: .Some(Vec.filled(500, stop)) })?)
+        let done: balaur.ua.CallResponse = balaur.decode_message(a, balaur.Limits {})?
+        assert (done.results ?? []).len() == 500 && Diary.entries().len() == 500
+    }
+}
+
+test "methods have their place, and mistakes are noticed without leaving anything behind" {
+    let s = t_space()?
+    let before = s.len()
+    let wrong = MethodInfo { inputs: [Parameter { name: "x", data_type: ns0(99_999) }] }
+    let one = MethodInfo { inputs: [Parameter { name: "x", data_type: ns0(11) }] }
+    assert (try s.method(t_id("Mixer"), t_id("x"), "x", wrong)) == .Err(.Unknown)
+    assert (try s.method(t_id("Mixer"), t_id("x"), "x", MethodInfo { outputs: [Parameter { name: "x", data_type: ns0(58) }] })) == .Err(.WrongClass)
+    assert (try s.method(t_id("Speed"), t_id("x"), "x", one)) == .Err(.WrongClass)
+    assert (try s.add(named_node(t_id("x"), "x", .Method(one.clone())), t_id("Mixer"), ns0(balaur.ids.ORGANIZES), .None)) == .Err(.WrongClass)
+    assert (try s.add(named_node(t_id("x"), "x", .Method(one.clone())), t_id("Mixer"), ns0(balaur.ids.HAS_COMPONENT), .Some(ns0(58)))) == .Err(.WrongClass)
+    assert s.len() == before
+    s.variable(t_id("Mixer"), t_id("y.InputArguments"), "taken", VariableInfo {})?
+    assert (try s.method(t_id("Mixer"), t_id("y"), "y", one)) == .Err(.Duplicate) && !s.has(t_id("y"))
+    s.method(t_id("Mixer"), balaur.NodeId.numeric(T_NS, 777), "z", one)?
+    assert s.has(t_id("i=777.InputArguments"))
+}

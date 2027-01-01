@@ -77,7 +77,7 @@ pub fn Host.connections(h: Host) -> u64 { h.streams.len() }
 
 /// Waits at most `wait_ns`. Only fails if the sockets as such don't work any more: what goes wrong with one connection ends just that.
 pub fn Host.turn(mut h: Host, mut server: Server, wait_ns: u64)
-    needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    needs { balaur.UaCrypto, balaur.Trust, Methods, Nodes, Users, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let now = moment()
     let until: Option<u64> = .Some(std.u64.saturating_add(now.ns, wait_ns))
     until = earlier(earlier(until, h.paused), server.next_deadline())
@@ -106,7 +106,7 @@ pub fn Host.turn(mut h: Host, mut server: Server, wait_ns: u64)
 priv fn stream_at(h: Host, line: u32) -> Option<u64> { h.streams.find_index({ x => x.line == line }) }
 
 priv fn accept_some(mut h: Host, mut server: Server, now: balaur.Now, mut out: Vec<Output>)
-    needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    needs { balaur.UaCrypto, balaur.Trust, Methods, Nodes, Users, std.sys.Random, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     for _ in 0..ACCEPTS {
         match move (try std.sys.Net.accept_nonblocking(h.listener)) {
             .Err(e) => {
@@ -134,7 +134,7 @@ priv fn not_now(e: std.sys.IoError) -> bool {
 }
 
 priv fn read_some(mut h: Host, mut server: Server, now: balaur.Now, i: u64, mut out: Vec<Output>)
-    needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random, std.sys.Net } {
+    needs { balaur.UaCrypto, balaur.Trust, Methods, Nodes, Users, std.sys.Random, std.sys.Net } {
     if server.is_behind(h.streams[i].line) { return }
     let came = std.bytes.Bytes.new()
     let got = std.sys.Net.recv_upto(h.sockets[i], mut came, PORTION) catch {
@@ -181,7 +181,7 @@ priv fn balaur_after(ns: u64, ms: u32) -> u64 { std.u64.saturating_add(ns, ms.to
 
 /// Sends what goes, ends what is over, and says what to wait for next.
 priv fn settle(mut h: Host, mut server: Server, now: balaur.Now)
-    needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    needs { balaur.UaCrypto, balaur.Trust, Methods, Nodes, Users, std.sys.Random, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     // A lost line has nothing to send, so this is only for the server to know.
     let more: Vec<Output> = []
     let i = h.streams.len()
@@ -258,7 +258,7 @@ priv fn drop_stream(mut h: Host, i: u64) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Tells all clients that it's over, and gives them up to `linger_ms` to hear it.
-pub fn Host.close(move h: Host, mut server: Server) needs { balaur.UaCrypto, balaur.Trust, Nodes, Users, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Host.close(move h: Host, mut server: Server) needs { balaur.UaCrypto, balaur.Trust, Methods, Nodes, Users, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let now = moment()
     let out: Vec<Output> = []
     server.shut_down(now, mut out)
