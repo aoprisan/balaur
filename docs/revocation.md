@@ -19,7 +19,7 @@ This only matters for servers whose certificate comes from a CA. In the folder o
 |---|---|
 | `RevocationUnknown` | the list of one of the CAs is missing, or the newest one is outdated or from the future |
 | `Revoked` | the newest list names the server or a CA between |
-| `Unavailable` | a file in `crl` looks like a list but can't be used |
+| `Unavailable` | a file in `crl` can't be used, or no known CA has signed a list with the name of one above the server |
 
 - **Nothing is downloaded.** Somebody has to bring new lists before the old ones are outdated, or connecting stops
   working. Write a new list next to the folder and rename it, so that nobody reads half of it.
@@ -32,9 +32,12 @@ This only matters for servers whose certificate comes from a CA. In the folder o
 
 - **Only the newest list of a CA counts**, by its date, because a CA may lift a suspension. Of several with the
   same date all count. If the newest one is outdated, it still revokes.
-- **A list in the folder is never silently ignored** if it can't be read. It could be the one that names the
-  server. The same goes for two lists in one PEM file, more than 100 files, and more than 1 MiB for a list or 16 MiB
-  for all. A list that no CA in the chain has signed is ignored.
+- **A file in the folder is never silently ignored** if it can't be read, or is empty. It could be the one that names the
+  server. Only files named `*.txt`, `*.md` or with a dot first may be something else. The same goes for two lists in one PEM file, more than 100 files, and more than 1 MiB for a list or 16 MiB
+  for all.
+- **A list whose signature can't be verified is an error**, too, if it has the name of a CA above the server: a wrong signature, or
+  one with SHA-1 or PSS. If another CA in `trusted` or `issuers` with the same name has signed it, it's ignored. So after a CA has
+  changed its key, its new certificate has to be there before its new list is.
 - **Lists that aren't complete are refused**: delta lists, lists for some certificates only
   (issuingDistributionPoint), and unknown critical extensions.
 - The root isn't looked up in its own list. To stop trusting it, take it out of `trusted`.

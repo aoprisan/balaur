@@ -33,7 +33,8 @@ Policies: `Basic256Sha256`, `Aes128Sha256RsaOaep`, `Aes256Sha256RsaPss`, each wi
   `Bad_CertificateUriInvalid`. `balaur_certs.application_uri` reads it.
 - **A server certificate issued by a CA needs a revocation list** of that CA, see [revocation.md](revocation.md).
 - `Strictness { host: false }` accepts a certificate with another host name; the specification leaves
-  that to the client.
+  that to the client. Then set `SessionConfig.server_uri`, or any server on the trust list can answer in its place.
+- **`reconnect` only accepts the same server again**, by its application URI. Another one is `ClientError.NotTheServer`.
 - The private key stays in memory as long as the layer exists. `Identity.wipe` only helps before that.
 
 ## An own certificate

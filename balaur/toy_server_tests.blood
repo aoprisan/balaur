@@ -49,6 +49,7 @@ priv enum Hostility {
 }
 
 priv struct ToyConfig {
+    priv name: str = "urn:toy"
     priv hostility: Option<Hostility> = .None
     priv limits: OperationLimits = OperationLimits {}
     /// Continuation points it really has, whatever it announces.
@@ -493,7 +494,7 @@ priv fn toy_answer(mut t: Toy, now: u64, body: [u8], m: Option<Mischief>) -> Vec
         return t_encoded(balaur.ua.GetEndpointsResponse { response_header: header, endpoints: .Some(toy_endpoints(t, true)) })
     }
     if t_decoded<balaur.ua.FindServersRequest>(body) is .Some(_) {
-        let own = balaur.ua.ApplicationDescription { application_uri: .Some("urn:toy") }
+        let own = balaur.ua.ApplicationDescription { application_uri: .Some(t.config.name.clone()) }
         return t_encoded(balaur.ua.FindServersResponse { response_header: header, servers: .Some([own]) })
     }
     if toy_subscription_answer(mut t, now, body, header.clone(), m) is .Some(answer) { return answer }
@@ -665,7 +666,7 @@ priv fn toy_endpoints(t: Toy, first: bool) -> Vec<balaur.ua.EndpointDescription>
     let (policy, mode) = t.config.secured ?? { return out }
     let lie: ToyLie = if first { t.config.lie } else { .Nothing }
     let e = balaur.ua.EndpointDescription {
-        server: balaur.ua.ApplicationDescription { application_uri: .Some("urn:toy") },
+        server: balaur.ua.ApplicationDescription { application_uri: .Some(t.config.name.clone()) },
         server_certificate: .Some(t.config.certificate.clone()),
         security_mode: mode_on_wire(policy, mode),
         security_policy_uri: .Some(policy.uri()),

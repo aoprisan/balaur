@@ -5,7 +5,7 @@ In Romanian folklore a balaur is a many-headed dragon, ridden by those who learn
 
 > [!WARNING]
 > **Not for production or critical infrastructure.** Blood is pre-alpha. This library and the
-> crypto bindings it uses are unaudited.
+> crypto bindings it uses are unaudited. [docs/audit.md](docs/audit.md) has what an auditor needs, and the known limits.
 
 **Status: all planned phases finished.** It opens a session, unsecured or signed and encrypted, browses, reads, writes,
 subscribes, calls methods, follows events and alarms, and reconnects. Unknown servers are refused until somebody trusts them. See

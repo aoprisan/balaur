@@ -308,6 +308,8 @@ priv fn handle(mut c: Channel, now: Now, move event: Event, mut out: Vec<Action>
         }
         .Request { tag, body, timeout_ns } => {
             let sent = try send_request(mut c, now, tag, body, timeout_ns, mut out)
+            // It may be a login.
+            wipe(mut body)
             if sent is .Err(error) { out.push(.Failed { tag, error }) }
         }
     }
@@ -414,14 +416,17 @@ priv fn send_open(
         c.nonce = UaCrypto.random(NONCE_LEN) catch { e => fail crypto_error(e) }
         if c.nonce.len() != NONCE_LEN { fail .SecurityFailed }
     }
-    let body = encode_request(balaur.ua.OpenSecureChannelRequest {
+    let request = balaur.ua.OpenSecureChannelRequest {
         request_header: header(now, request_id, c.config.open_timeout_ms),
         client_protocol_version: PROTOCOL_VERSION,
         request_type,
         security_mode: mode_on_wire(c.config.policy, c.config.mode),
         client_nonce: if secured { .Some(c.nonce.clone()) } else { .None },
         requested_lifetime: c.config.lifetime_ms,
-    }, c.config.limits)?
+    }
+    let encoded = try encode_request(request, c.config.limits)
+    if request.client_nonce.take() is .Some(copy) { wipe(mut copy) }
+    let body = encoded?
     let sequence = Sequence { number: next_sent(mut c), request_id }
     let frame: Vec<u8> = match c.peers {
         .None => open_frame(c.id, c.config.policy.uri(), sequence, body)
@@ -479,6 +484,7 @@ priv fn send_chunks(mut c: Channel, kind: MessageKind, request_id: u32, body: [u
     if c.peer_max_message != 0 && body.len() > c.peer_max_message.to_u64() { fail .RequestTooLarge }
     if c.peer_max_chunks != 0 && chunks > c.peer_max_chunks.to_u64() { fail .RequestTooLarge }
     let bytes = std.bytes.Bytes.new()
+    let before = c.last_sent
     for i in 0..chunks {
         let from = i * room
         let to = std.num.min<u64>(from + room, body.len())
@@ -488,7 +494,8 @@ priv fn send_chunks(mut c: Channel, kind: MessageKind, request_id: u32, body: [u
         if c.config.policy == .None { put_symmetric(mut bytes, kind, flag, head, body[from..to]); continue }
         let k = c.keys.find_index({ k => k.token == token.id }) ?? { fail .SecurityFailed }
         let sealed = seal_symmetric(c.config.policy, c.config.mode, c.keys[k].send, kind, flag, head, body[from..to]) catch {
-            e => fail crypto_error(e)
+            // Nothing has gone out, so no number is used up.
+            e => { c.last_sent = before; fail crypto_error(e) }
         }
         bytes.push_bytes(sealed)
     }
@@ -551,7 +558,8 @@ priv fn receive_open(mut c: Channel, now: Now, frame: Frame, mut out: Vec<Action
     let given = answer.security_token
     if given.channel_id == 0 || given.channel_id != chunk.channel_id { fail .SecurityFailed }
     if given.revised_lifetime == 0 { fail .BadNegotiation }
-    if c.current is .Some(t) && t.id == given.token_id { fail .SecurityFailed }
+    // Nor the one before, whose keys still work.
+    if [c.current, c.previous].any({ t => t is .Some(x) && x.id == given.token_id }) { fail .SecurityFailed }
     if c.config.policy != .None {
         let theirs = answer.server_nonce ?? []
         if theirs.len() != NONCE_LEN { fail .SecurityFailed }
@@ -562,6 +570,7 @@ priv fn receive_open(mut c: Channel, now: Now, frame: Frame, mut out: Vec<Action
         })
         wipe(mut c.nonce)
         wipe(mut theirs)
+        if answer.server_nonce.take() is .Some(copy) { wipe(mut copy) }
     }
     let lifetime = given.revised_lifetime.to_u64() * 1_000_000
     c.previous = c.current

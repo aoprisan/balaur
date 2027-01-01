@@ -181,6 +181,15 @@ pub fn AlarmBook.alarms(b: AlarmBook) -> Vec<Alarm> {
 /// Files an event, and says what it was.
 pub fn AlarmBook.take(mut b: AlarmBook, e: ServerEvent) -> AlarmEvent {
     let what = read_alarm(e)
+    if e.late {
+        // Something newer may be here already, and ended conditions aren't remembered. So only a new look at all of them helps.
+        b.mark_incomplete()
+        if what is .Alarm(a) {
+            let old = b.entries.get_view((a.condition.clone(), a.branch.clone()))
+            if !(old is .Some(x) && x.alarm.time > a.time) { b.file(e.handle, a) }
+        }
+        return what
+    }
     match what {
         // Only a hostile server has that many at once.
         .RefreshStarts => if b.running.len() >= MAX_RUNNING { b.mark_incomplete() } else { b.refreshes += 1; b.running.insert(e.handle, b.refreshes) }

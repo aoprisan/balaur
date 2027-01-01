@@ -93,6 +93,8 @@ priv fn wipe_keys(mut k: Keys) {
 /// P_SHA256 of TLS 1.2 (RFC 5246, section 5; Part 6, 6.7.6).
 priv fn p_sha256(secret: [u8], seed: [u8], n: u64) -> Vec<u8> {
     let out: Vec<u8> = []
+    // Room for all of it, so that no copy stays behind when it grows.
+    out.reserve(n)
     let a = std.crypto.hmac_sha256(secret, seed)
     while out.len() < n {
         let m = std.crypto.HmacSha256.new(secret)
@@ -101,9 +103,11 @@ priv fn p_sha256(secret: [u8], seed: [u8], n: u64) -> Vec<u8> {
         let block: [u8; 32] = [0; 32]
         m.finish_into_wipe(mut block)
         let take = std.num.min<u64>(32, n - out.len())
-        out.append_copy(block[0..take].to_vec())
+        for b in block[0..take] { out.push(b) }
         std.mem.volatile_zero(mut block)
-        a = std.crypto.hmac_sha256(secret, a)
+        let next = std.crypto.hmac_sha256(secret, a)
+        std.mem.volatile_zero(mut a)
+        a = next
     }
     std.mem.volatile_zero(mut a)
     out
@@ -155,11 +159,14 @@ priv fn seal_symmetric(
     let signature: [u8; 32] = [0; 32]
     mac.finish_into_wipe(mut signature)
     plain.push_bytes(signature)
+    let length = plain.len()
     match mode {
         .Sign => out.push_bytes(plain.view_of())
         .SignAndEncrypt => {
-            let cipher = UaCrypto.symmetric_encrypt(p, keys.encrypt, keys.iv, plain.view_of())?
-            if cipher.len() != plain.len() { fail .Failed }
+            let sealed = try UaCrypto.symmetric_encrypt(p, keys.encrypt, keys.iv, plain.view_of())
+            plain.zeroize()
+            let cipher = sealed?
+            if cipher.len() != length { fail .Failed }
             out.push_bytes(cipher)
         }
     }

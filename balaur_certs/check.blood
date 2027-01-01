@@ -8,7 +8,8 @@ priv const MAX_DEPTH: u64 = 8
 @derive(Copy, Eq, Show)
 pub struct Strictness {
     /// The certificate has to name the host in the URL. The specification lets a client ignore this one,
-    /// and many devices behind address translation need that. The application URI is always checked.
+    /// and many devices behind address translation need that. Then any server with a certificate that is trusted can
+    /// answer in the place of another one, unless `SessionConfig.server_uri` says which one is meant.
     pub host: bool = true
     /// Refuse a certificate issued by a CA unless there's a list, not outdated, of those that the CA has
     /// revoked. Without this a missing or outdated list is no problem. A certificate on the newest list is
@@ -17,7 +18,8 @@ pub struct Strictness {
 }
 
 /// `trusted` are the applications and CAs to trust; `issuers` only help to complete a chain. `lists` can be
-/// of any CAs: those not signed by an issuer in the chain are ignored.
+/// of any CAs. One that has the name of an issuer in the chain but wasn't signed by it, nor by another known CA
+/// with that name, can't be used, and that is an error.
 pub fn check(
     q: balaur.CertificateQuestion, trusted: [Certificate], issuers: [Certificate], lists: [RevocationList],
     strict: Strictness = Strictness {}
@@ -39,7 +41,7 @@ pub fn check(
     // For all of them before looking into any. Nobody can revoke the root.
     let newest: Vec<Vec<u64>> = []
     for i in 1..chain.len() {
-        let found = newest_lists(chain[i], lists)
+        let found = newest_lists(chain[i], lists, { n => [trusted, issuers].any({ known => known.any({ c => signed_list(c, lists[n]) }) }) })?
         if strict.revocation && !found.any({ n => lists[n].from <= now && now <= lists[n].until }) { fail .RevocationUnknown }
         newest.push(move found)
     }
@@ -49,18 +51,27 @@ pub fn check(
 }
 
 /// Which of `lists` is the newest from `issuer`, also if it's outdated. More than one if they have the same date.
-priv fn newest_lists(issuer: Certificate, lists: [RevocationList]) -> Vec<u64> {
+/// `by_another` says whether another CA has signed one.
+priv fn newest_lists(issuer: Certificate, lists: [RevocationList], by_another: (u64) -> bool) -> Vec<u64> fails { balaur.TrustError } {
     let out: Vec<u64> = []
-    // RFC 5280, 6.3.3 (f).
-    if issuer.usage is .Some(bits) && bits & CRL_SIGN == 0 { return out }
     for n in 0..lists.len() {
         if lists[n].issuer != issuer.subject { continue }
+        if !signed_list(issuer, lists[n]) {
+            // A CA can have the name of an older one. But a list that nobody can verify could name the certificate.
+            if by_another(n) { continue }
+            fail .Unavailable
+        }
         if out.len() > 0 && lists[n].from < lists[out[0]].from { continue }
-        if !verifies(issuer, lists[n].algorithm, lists[n].signed, lists[n].signature) { continue }
         if out.len() > 0 && lists[n].from > lists[out[0]].from { out.clear() }
         out.push(n)
     }
     out
+}
+
+priv fn signed_list(issuer: Certificate, list: RevocationList) -> bool {
+    // RFC 5280, 6.3.3 (f).
+    if issuer.usage is .Some(bits) && bits & CRL_SIGN == 0 { return false }
+    issuer.subject == list.issuer && verifies(issuer, list.algorithm, list.signed, list.signature)
 }
 
 /// The application's certificate and its issuers up to the root, with each signature checked.

@@ -13,7 +13,7 @@ priv const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024
 /// others are ignored.
 ///
 /// `<dir>/crl` has the revocation lists of all these CAs, one in each file, as DER or PEM. They are only
-/// read if the server's certificate comes from a CA. A list there that can't be used makes the answer
+/// read if the server's certificate comes from a CA. A file there that can't be used makes the answer
 /// `Unavailable`, because it could name the certificate. Nothing is downloaded: whoever runs the CA has to
 /// replace the file before the list is outdated, best by renaming a new file to the old name.
 ///
@@ -62,7 +62,8 @@ priv fn from_ca(chain: [u8]) -> bool {
     sent is .Ok(c) && c[0].issuer != c[0].subject
 }
 
-/// Files that don't even look like a list are ignored, but nothing that could be one.
+/// Only a file with a name for notes (`.txt`, `.md`, or a dot first) may be something else. A list that was cut short, even
+/// to nothing, doesn't look like one any more, and it could be the one that names the server.
 priv fn read_lists(path: str) -> Vec<RevocationList> needs { std.sys.Fs } fails { balaur.TrustError } {
     let entries = std.sys.Fs.list_lossless(path) catch { _ => fail .Unavailable }
     // Names that aren't UTF-8 can't be opened here.
@@ -78,7 +79,10 @@ priv fn read_lists(path: str) -> Vec<RevocationList> needs { std.sys.Fs } fails 
         let binary = raw.len() > 0 && raw[0] == SEQUENCE
         let header = std.bytes.of_str("-----BEGIN X509 CRL-----")
         let last = std.bytes.rfind(raw, header)
-        if !binary && last is .None { continue }
+        if !binary && last is .None {
+            if e.name.starts_with(".") || e.name.ends_with(".txt") || e.name.ends_with(".md") { continue }
+            fail .Unavailable
+        }
         // Of several only the first one would be read.
         if !binary && last != .Some(std.bytes.find(raw, 0, raw.len(), header)) { fail .Unavailable }
         let der = if binary { raw } else { from_pem("X509 CRL", raw) ?? { fail .Unavailable } }

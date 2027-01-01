@@ -37,6 +37,7 @@ match book.take(e) { .RefreshNeeded => { s.refresh_conditions(key)? } .. }
 `book.alarms()` is what needs attention, the worst first. **While `book.is_incomplete()` the list may lack something.** That is so until the first
 refresh has ended, and again when the server lost events or says that a refresh is needed. The book doesn't see the connection, so call
 `mark_incomplete` and refresh again after `Notice.Lost` and `Notice.Recreated`. `examples/alarms.blood` does all of that.
+An event that comes late (`ServerEvent.late`) never replaces a newer state, and makes the book incomplete by itself.
 
 - `acknowledge`, `confirm` and `add_comment` are about one *state* of a condition. If it has changed since, the server answers `BadEventIdUnknown`
   or the like, and the newest `Alarm` has to be looked at first. That's on purpose.

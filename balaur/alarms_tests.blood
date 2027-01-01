@@ -75,6 +75,40 @@ test "a book has a limit, and says when it was reached" {
     assert b.alarms().len() == 3 && b.is_incomplete()
 }
 
+test "an alarm that comes late doesn't replace a newer one" {
+    let on = a_event(a_state(1, 1, 10, 100, true))?
+    let off = a_event(a_state(1, 1, 20, 100, false))?
+    let start = a_kind(balaur.ids.REFRESH_START_EVENT_TYPE)?
+    let end = a_kind(balaur.ids.REFRESH_END_EVENT_TYPE)?
+    for (first, second, left) in [(on.clone(), off.clone(), 0u64), (a_event(a_state(1, 1, 30, 100, true))?, off.clone(), 1)] {
+        let b = AlarmBook.new()
+        b.take(start)
+        b.take(end)
+        b.take(first)
+        assert !b.is_incomplete() && b.alarms().len() == 1
+        let late = second.clone()
+        late.late = true
+        b.take(late)
+        assert b.is_incomplete() && b.alarms().len() == left
+    }
+    // Already over, so nobody can tell that this is old. The refresh that is needed now can.
+    let b = AlarmBook.new()
+    for e in [start.clone(), end.clone(), on.clone(), off.clone()] { b.take(e) }
+    assert !b.is_incomplete()
+    let late = on.clone()
+    late.late = true
+    b.take(late)
+    assert b.is_incomplete()
+    for e in [start.clone(), end.clone()] { b.take(e) }
+    assert !b.is_incomplete() && b.alarms().len() == 0
+    // Ends of a refresh mean nothing when they're late.
+    b.take(start)
+    let late = end.clone()
+    late.late = true
+    b.take(late)
+    assert b.is_incomplete()
+}
+
 test "a hostile server can't make the book large or slow" {
     let b = AlarmBook.new()
     for n in 0..3000u32 { b.take(a_event(a_state(n, 1, 10, 100, true))?) }

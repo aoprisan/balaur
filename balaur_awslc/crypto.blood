@@ -34,12 +34,19 @@ pub enum BadIdentity {
 
 /// `certificate` is DER or PEM.
 pub fn Identity.new(certificate: [u8], move key: PrivateKey) -> Identity fails { BadIdentity } {
+    match (try checked_certificate(certificate, key)) {
+        .Ok(der) => Identity { certificate: der.clone(), key }
+        .Err(e) => { key.wipe(); fail e }
+    }
+}
+
+priv fn checked_certificate(certificate: [u8], key: PrivateKey) -> Vec<u8> fails { BadIdentity } {
     let der = if certificate.len() > 0 && certificate[0] == 0x30 { certificate.to_vec() } else {
         balaur_certs.from_pem("CERTIFICATE", certificate) ?? { fail .BadCertificate }
     }
     let c = balaur_certs.Certificate.parse(der) catch { _ => fail .BadCertificate }
     if c.public_key() != key.public { fail .OtherKey }
-    Identity { certificate: der, key }
+    der
 }
 
 /// A new self-signed certificate for `app` and `key`, valid for `days` from now.

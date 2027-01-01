@@ -3,7 +3,7 @@
 OPC UA client library in Blood (blood-lang.org). `solomonar` is a separate SOAP library; don't mix
 them up. Goal: connect to real servers over `opc.tcp`, browse, read, write and subscribe; first
 unsecured, then with the RSA security policies. Plan and progress: `docs/PLAN.md`. Findings that
-override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocation.md`.
+override the original brief: `docs/phase0.md` to `docs/phase6.md`, `docs/revocation.md`. For security: `docs/audit.md`.
 
 ## Ground rules
 
@@ -73,6 +73,7 @@ Pure functions in the middle, I/O behind services, no host access chosen by the 
 - Unknown certificates are rejected by default. A certificate on its CA's newest revocation list is always refused, and a
   list that can't be used is an error, never ignored (`docs/revocation.md`).
 - A package's `caps` have to list everything it `needs`, and dependents pass that on. The workspace doesn't notice when one is missing; `just outside` does.
+- Work and memory for what a server sends have a limit and grow no faster than its size: take from a `VecDeque`, not with `remove(0)` from a long list.
 - Closures that capture can't be stored: notifications are pull-based, not callbacks.
 
 ## Out of scope

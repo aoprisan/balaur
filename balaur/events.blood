@@ -11,6 +11,8 @@ pub struct ServerEvent {
     pub fields: Vec<Variant>
     /// This isn't an event of its own: the server had to drop some, because the queue of this item was full.
     pub overflow: bool
+    /// True if newer events have already been reported.
+    pub late: bool = false
 }
 
 @derive(Eq, Show)
@@ -132,7 +134,7 @@ priv fn read_events(key: Subscription, m: balaur.ua.NotificationMessage, late: b
     for x in n.events ?? [] {
         let fields = x.event_fields.clone() ?? []
         let overflow = fields.any({ f => f == full })
-        events.push(ServerEvent { handle: x.client_handle, fields, overflow })
+        events.push(ServerEvent { handle: x.client_handle, fields, overflow, late })
     }
     .Some(.Events(EventList { subscription: key, sequence: m.sequence_number, published: m.publish_time, late, events }))
 }
